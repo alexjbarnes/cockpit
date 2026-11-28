@@ -34,6 +34,7 @@ vi.mock("@/server/workspace-trust", () => ({
 import { setDefaults } from "@/server/defaults";
 import { addInboxMessage } from "@/server/inbox";
 import { applyIssueUpdate, applyProjectUpdate, buildIssue, buildProject, getIssue, saveIssue, saveProject } from "@/server/issue-storage";
+import { emitSessionQuestionAnswered } from "@/server/session-attention";
 import { buildRunPrompt, WORKFLOW_MAX_WORK_RUNS, WorkflowEngine } from "@/server/workflow-engine";
 import {
   agentWork,
@@ -45,71 +46,7 @@ import {
   setReusableWorkflow,
 } from "@/server/workflow-storage";
 import type { Issue, IssueActor, Project, Workflow, WorkflowRun } from "@/types";
-
-interface FakeSession {
-  id: string;
-  cwd: string;
-  name: string;
-  options: Record<string, unknown>;
-  messages: string[];
-  destroyed: boolean;
-  status?: (status: string) => void;
-  error?: (error: string) => void;
-  event?: (event: Record<string, unknown>) => void;
-  init?: (data: Record<string, unknown>) => void;
-}
-
-function makeSessions() {
-  const sessions: FakeSession[] = [];
-  const get = (id: string) => sessions.find((s) => s.id === id) as FakeSession;
-  const hook =
-    <K extends "status" | "error" | "event" | "init">(key: K) =>
-    (id: string, cb: NonNullable<FakeSession[K]>) => {
-      get(id)[key] = cb;
-      return () => {
-        get(id)[key] = undefined;
-      };
-    };
-  return {
-    sessions,
-    get,
-    createSession: vi.fn((cwd: string, name: string, options: Record<string, unknown>) => {
-      const session: FakeSession = { id: `s${sessions.length + 1}`, cwd, name, options, messages: [], destroyed: false };
-      sessions.push(session);
-      return { id: session.id, runtime: (options.runtime as string) ?? "pty" };
-    }),
-    /** A session that was used before is brought back, when it is one of ours. */
-    resumeForRun: vi.fn((id: string, _cwd: string, options: Record<string, unknown>) => {
-      const session = sessions.find((s) => s.id === id);
-      if (!session) return undefined;
-      session.destroyed = false;
-      session.options = { ...session.options, ...options, resumed: true };
-      return { id: session.id, runtime: "pty" };
-    }),
-    destroySession: vi.fn((id: string) => {
-      get(id).destroyed = true;
-    }),
-    sendMessage: vi.fn((id: string, text: string) => {
-      get(id).messages.push(text);
-      return true;
-    }),
-    setModel: vi.fn(),
-    setThinkingLevel: vi.fn(),
-    respondToPermission: vi.fn(),
-    mcpToggle: vi.fn((_id: string, _name: string, _on: boolean) => Promise.resolve()),
-    hasRunningProcess: vi.fn(() => true),
-    subscribe: hook("event"),
-    onStatus: hook("status"),
-    onError: hook("error"),
-    onInit: hook("init"),
-    onSystem: vi.fn(() => () => {}),
-    /** The session says something and its turn ends. */
-    endTurn(id: string, text = "Done.") {
-      get(id).event?.({ type: "message_done", message: { content: text } });
-      get(id).status?.("idle");
-    },
-  };
-}
+import { type FakeSession, makeSessions } from "./support/run-sessions";
 
 let dir: string;
 let repo: string;
@@ -127,16 +64,15 @@ const GATE = {
   kind: "human",
   review: "plan",
   next: [
-    { status: "Implementation Ready", label: "Approve", role: "approve" },
-    { status: "Refine Ready", label: "Send back", role: "sendBack" },
+    { status: "Implementation", label: "Approve", role: "approve" },
+    { status: "Refining", label: "Send back", role: "sendBack" },
   ],
 };
-/** Planning has a queue in front of it; building is queued and worked in one status. */
+/** Each stage is one status: an issue in it waits for an agent there. */
 const RULES: Record<string, Record<string, unknown>> = {
-  "Refine Ready": { kind: "queue", to: "Refining" },
   Refining: PLAN,
   "Plan Review": GATE,
-  "Implementation Ready": BUILD,
+  Implementation: BUILD,
 };
 
 /** The rules with the planning agent changed. */
@@ -176,14 +112,14 @@ function runActor(key: string): IssueActor {
 function oldRun(issue: Issue, id: string, over: Partial<WorkflowRun> = {}): void {
   saveWorkflowRun({
     id,
-    workStatus: "Implementation Ready",
+    workStatus: "Implementation",
     skill: "implement-issue",
     issueKey: issue.key,
     projectId: project.id,
     sessionId: `o-${id}`,
     status: "success",
     startedAt: Date.now() - 1000,
-    from: "Implementation Ready",
+    from: "Implementation",
     to: "Code Review",
     toolsUsed: [],
     messageCount: 1,
@@ -221,9 +157,9 @@ afterEach(() => {
 });
 
 describe("picking up an issue", () => {
-  it("gives an issue in a queue a session, moves it to where the agent works and names the skill in the prompt", () => {
+  it("gives an issue in an agent's status a session, leaves it there and names the skill in the prompt", () => {
     setup(plan({ model: "opus", contextSize: "1m", thinkingLevel: "high", maxDurationMinutes: 45 }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
 
     expect(sm.sessions).toHaveLength(1);
@@ -248,17 +184,10 @@ describe("picking up an issue", () => {
     expect(prompt).toContain('- "Needs Detail"');
     expect(prompt).not.toContain("Code Review");
 
-    // The engine, not the agent, moved it out of the queue, in the run's name.
-    const claimed = getIssue(issue.key) as Issue;
-    expect(claimed.status).toBe("Refining");
-    expect(claimed.activity.at(-1)).toMatchObject({
-      field: "status",
-      from: "Refine Ready",
-      to: "Refining",
-      actor: { kind: "workflow", workStatus: "Refining", skill: "plan-issue", sessionId: "s1" },
-    });
+    // The issue stays where it is: the status is the stage, and its wait.
+    expect(getIssue(issue.key)?.status).toBe("Refining");
     expect(loadWorkflowRuns(issue.key)).toMatchObject([
-      { status: "running", workStatus: "Refining", skill: "plan-issue", sessionId: "s1", from: "Refine Ready", model: "opus", cwd: repo },
+      { status: "running", workStatus: "Refining", skill: "plan-issue", sessionId: "s1", from: "Refining", model: "opus", cwd: repo },
     ]);
     expect(engine.liveRun(issue.key)?.sessionId).toBe("s1");
 
@@ -267,33 +196,15 @@ describe("picking up an issue", () => {
     expect(sm.sessions).toHaveLength(1);
   });
 
-  it("works an issue where it is when the agent's status has no queue in front", () => {
-    setup();
-    const issue = makeIssue("Implementation Ready");
-    engine.fill();
-    expect(sm.sessions[0].name).toBe(`[${issue.key}] implement-issue`);
-    expect(getIssue(issue.key)?.status).toBe("Implementation Ready");
-    expect(loadWorkflowRuns(issue.key)).toMatchObject([{ workStatus: "Implementation Ready", from: "Implementation Ready" }]);
-  });
-
   it("leaves alone an issue waiting for a person, at no rule, or in a project with no workflow", () => {
     setup();
     makeIssue("Plan Review");
     makeIssue("Backlog");
     const bare = buildProject({ name: "Bare", prefix: "BR", repoPath: repo });
     saveProject(bare);
-    makeIssue("Refine Ready", {}, bare);
+    makeIssue("Refining", {}, bare);
     engine.fill();
     expect(sm.sessions).toHaveLength(0);
-  });
-
-  it("does not start an agent on an issue put straight where the agent works, when that has a queue", () => {
-    setup();
-    const there = makeIssue("Refining");
-    engine.fill();
-    expect(sm.sessions).toHaveLength(0);
-    expect(getIssue(there.key)?.attention).toBeUndefined();
-    expect(engine.activity().queued).toEqual([]);
   });
 
   it.each([
@@ -305,7 +216,7 @@ describe("picking up an issue", () => {
     ["the project's workflow is removed", () => deleteWorkflow(project.id)],
   ])("starts nothing while %s", (_name, change) => {
     setup();
-    makeIssue("Refine Ready");
+    makeIssue("Refining");
     change();
     engine.fill();
     expect(sm.sessions).toHaveLength(0);
@@ -314,12 +225,12 @@ describe("picking up an issue", () => {
   it("holds an issue it cannot start, and says why", () => {
     setup();
     saveProject(applyProjectUpdate(project, { repoPath: path.join(dir, "gone") }));
-    const noRepo = makeIssue("Refine Ready");
+    const noRepo = makeIssue("Refining");
     engine.fill();
     expect(sm.sessions).toHaveLength(0);
-    // Held where it waits: it never left the queue.
+    // Held where it is, with the reason on it.
     expect(getIssue(noRepo.key)).toMatchObject({
-      status: "Refine Ready",
+      status: "Refining",
       attention: { workStatus: "Refining", reason: expect.stringContaining("no repository folder") },
     });
     expect(addInboxMessage).toHaveBeenCalledWith(
@@ -333,14 +244,14 @@ describe("picking up an issue", () => {
     engine.fill();
     expect(addInboxMessage).toHaveBeenCalledTimes(1);
 
-    // Retrying something held in its queue lets it go again.
+    // Retrying something held lets it go again.
     saveProject(applyProjectUpdate(project, { repoPath: repo }));
-    expect(engine.retry(noRepo.key)).toMatchObject({ status: "Refine Ready" });
+    expect(engine.retry(noRepo.key)).toMatchObject({ status: "Refining" });
     engine.fill();
     expect(sm.sessions).toHaveLength(1);
 
     modelCheck.result = { ok: false, reason: "Model gone from the catalog" };
-    const noModel = makeIssue("Refine Ready");
+    const noModel = makeIssue("Refining");
     engine.fill();
     expect(getIssue(noModel.key)?.attention?.reason).toBe("Model gone from the catalog");
     expect(sm.sessions).toHaveLength(1);
@@ -348,7 +259,7 @@ describe("picking up an issue", () => {
 
   it("holds the issue when the session cannot be created", () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     sm.createSession.mockImplementationOnce(() => {
       throw new Error("no pty left");
     });
@@ -356,34 +267,17 @@ describe("picking up an issue", () => {
     expect(getIssue(issue.key)?.attention?.reason).toContain("could not be started: no pty left");
     expect(engine.liveRun(issue.key)).toBeUndefined();
   });
-
-  it("stops the session and holds the issue when it cannot be moved to where the agent works", () => {
-    setup({ Waiting: { kind: "queue", to: "Drafting" }, Drafting: { kind: "agent", skill: "plan-issue", next: ["Done"] } });
-    // The status the agent works in is taken off the board behind the workflow's back.
-    const fresh = applyProjectUpdate(project, { customStatuses: [{ name: "Waiting" }] });
-    saveProject(fresh);
-    const issue = makeIssue("Waiting");
-    engine.fill();
-    expect(sm.sessions).toHaveLength(1);
-    expect(sm.sessions[0].destroyed).toBe(true);
-    expect(engine.liveRun(issue.key)).toBeUndefined();
-    expect(loadWorkflowRuns(issue.key)).toMatchObject([{ status: "stopped" }]);
-    expect(getIssue(issue.key)).toMatchObject({
-      status: "Waiting",
-      attention: { reason: expect.stringContaining('could not be moved to "Drafting"') },
-    });
-  });
 });
 
 describe("a skill that is not there", () => {
   it("starts nothing, holds nothing and says which status is blocked", () => {
     setup(plan({ skill: "not-written-yet" }));
-    const issue = makeIssue("Refine Ready");
-    const other = makeIssue("Implementation Ready");
+    const issue = makeIssue("Refining");
+    const other = makeIssue("Implementation");
     engine.fill();
     // The other agent's skill is there, so its issue runs.
     expect(sm.sessions.map((s) => s.name)).toEqual([`[${other.key}] implement-issue`]);
-    expect(getIssue(issue.key)).toMatchObject({ status: "Refine Ready" });
+    expect(getIssue(issue.key)).toMatchObject({ status: "Refining" });
     expect(getIssue(issue.key)?.attention).toBeUndefined();
     expect(addInboxMessage).not.toHaveBeenCalled();
     const activity = engine.activity();
@@ -391,9 +285,8 @@ describe("a skill that is not there", () => {
     expect(activity.queued).toEqual([]);
     expect(activity.statuses[project.id]).toEqual(
       expect.arrayContaining([
-        { status: "Refine Ready", kind: "queue", to: "Refining", skill: "not-written-yet", missing: true },
         { status: "Refining", kind: "agent", skill: "not-written-yet", missing: true },
-        { status: "Implementation Ready", kind: "agent", skill: "implement-issue" },
+        { status: "Implementation", kind: "agent", skill: "implement-issue" },
       ]),
     );
 
@@ -407,7 +300,7 @@ describe("a skill that is not there", () => {
 describe("how an agent's session is allowed to work", () => {
   it("answers from the rule's lists on an allowlist, and always allows the Skill tool and the cockpit tools", () => {
     setup(plan({ permission: "allowlist", allowedTools: ["Read", "Bash git"], mcpServers: ["graphene"], sandbox: true }));
-    makeIssue("Refine Ready");
+    makeIssue("Refining");
     engine.fill();
     const session = sm.sessions[0];
     expect(session.options).toMatchObject({ bypassPermissions: false, sandbox: { enabled: true } });
@@ -435,7 +328,7 @@ describe("how an agent's session is allowed to work", () => {
 
   it("leaves a prompt for the user when the rule asks", () => {
     setup(plan({ permission: "ask" }));
-    makeIssue("Refine Ready");
+    makeIssue("Refining");
     engine.fill();
     const session = sm.sessions[0];
     expect(session.options).toMatchObject({ bypassPermissions: false });
@@ -448,7 +341,7 @@ describe("how an agent's session is allowed to work", () => {
 
   it("allows everything on bypass", () => {
     setup();
-    makeIssue("Refine Ready");
+    makeIssue("Refining");
     engine.fill();
     sm.sessions[0].event?.({
       type: "permission_request",
@@ -463,19 +356,24 @@ describe("how an agent's session is allowed to work", () => {
 
   it("writes an allowlist prompt with nothing listed", () => {
     setup(plan({ permission: "allowlist" }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     const prompt = buildRunPrompt(issue, project, agentWork(workflow)[0], repo);
     expect(prompt).toContain("only the tools and MCP servers listed below are allowed");
     expect(prompt).not.toContain("Allowed tools:");
   });
 
-  it("tells the agent to ask in the issue rather than guess, and to take the cheapest route", () => {
+  it("tells the agent it may ask with AskUserQuestion, and to take the cheapest route", () => {
     setup(plan({}));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     const prompt = buildRunPrompt(issue, project, agentWork(workflow)[0], repo);
     expect(prompt).toContain("Choose the cheapest route to the goal");
-    expect(prompt).toContain("do not guess");
+    expect(prompt).toContain("AskUserQuestion");
     expect(prompt).toContain("a person must add detail");
+    expect(prompt).not.toContain("do not ask questions");
+    expect(prompt).not.toContain("no human operator");
+    // The integration mocks find a run by these two phrases.
+    expect(prompt).toContain(`workflow on issue ${issue.key},`);
+    expect(prompt).toContain('the "Refining" status of a workflow on issue');
     // The old wording was a blanket licence to assume, which is what let a
     // one-line issue become a plan built on guesses.
     expect(prompt).not.toContain("Make reasonable assumptions and proceed");
@@ -485,12 +383,12 @@ describe("how an agent's session is allowed to work", () => {
 describe("how an agent's work ends", () => {
   it("is over when its session has moved the issue on", () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     moveAs(issue.key, "Plan Review", runActor(issue.key));
     sm.endTurn("s1", "Planned.");
 
-    expect(loadWorkflowRuns(issue.key)).toMatchObject([{ status: "success", from: "Refine Ready", to: "Plan Review" }]);
+    expect(loadWorkflowRuns(issue.key)).toMatchObject([{ status: "success", from: "Refining", to: "Plan Review" }]);
     expect(sm.sessions[0].destroyed).toBe(true);
     expect(engine.liveRun(issue.key)).toBeUndefined();
     expect(getIssue(issue.key)?.attention).toBeUndefined();
@@ -498,19 +396,19 @@ describe("how an agent's work ends", () => {
 
   it("is over even when a person sends the issue straight back before the session has stopped", async () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.start();
     await settle();
     moveAs(issue.key, "Plan Review", runActor(issue.key));
-    // The reviewer is quick: back to the queue while the agent is still saying goodbye.
-    moveAs(issue.key, "Refine Ready", USER);
+    // The reviewer is quick: back into the stage while the agent is still saying goodbye.
+    moveAs(issue.key, "Refining", USER);
     expect(sm.sessions[0].destroyed).toBe(false);
     sm.endTurn("s1", "Planned.");
 
     // Not nudged, not failed: its move was the end of its work.
     expect(sm.sessions[0].messages).toHaveLength(1);
     expect(loadWorkflowRuns(issue.key)[0]).toMatchObject({ status: "success", to: "Plan Review" });
-    // And the issue, back in the queue, gets its next run.
+    // And the issue, back in the stage, gets its next run.
     await settle();
     expect(sm.sessions).toHaveLength(2);
     expect(getIssue(issue.key)?.status).toBe("Refining");
@@ -518,7 +416,7 @@ describe("how an agent's work ends", () => {
 
   it("asks once when the session stops without moving the issue, then counts it as failed", () => {
     setup(plan({ maxRetries: 0 }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     sm.endTurn("s1", "I think that is everything.");
 
@@ -531,8 +429,8 @@ describe("how an agent's work ends", () => {
     sm.endTurn("s1", "Nothing more to do.");
     expect(loadWorkflowRuns(issue.key)).toMatchObject([{ status: "failure", error: expect.stringContaining("without moving") }]);
     const held = getIssue(issue.key) as Issue;
-    // It goes back to the queue it came from, and is held.
-    expect(held.status).toBe("Refine Ready");
+    // It stays in its status, and is held.
+    expect(held.status).toBe("Refining");
     expect(held.attention).toMatchObject({ workStatus: "Refining", reason: expect.stringContaining("without moving") });
     expect(sm.sessions[0].destroyed).toBe(true);
     engine.fill();
@@ -541,7 +439,7 @@ describe("how an agent's work ends", () => {
 
   it("takes the nudge: a session that then moves the issue has finished", () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     sm.endTurn("s1");
     moveAs(issue.key, "Needs Detail", runActor(issue.key));
@@ -552,14 +450,14 @@ describe("how an agent's work ends", () => {
 
   it("runs a failed run again, as often as the rule allows, before holding the issue", async () => {
     setup(plan({ maxRetries: 1 }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.start();
     await settle();
     expect(sm.sessions).toHaveLength(1);
     sm.get("s1").error?.("CLI crashed");
     await settle();
 
-    // Back in the queue without a flag, and picked up again.
+    // Left in the stage without a flag, and picked up again.
     expect(sm.sessions).toHaveLength(2);
     expect(getIssue(issue.key)).toMatchObject({ status: "Refining" });
     expect(addInboxMessage).not.toHaveBeenCalled();
@@ -568,7 +466,7 @@ describe("how an agent's work ends", () => {
     await settle();
     expect(sm.sessions).toHaveLength(2);
     const held = getIssue(issue.key) as Issue;
-    expect(held.status).toBe("Refine Ready");
+    expect(held.status).toBe("Refining");
     expect(held.attention?.reason).toBe("CLI crashed again");
     expect(loadWorkflowRuns(issue.key).map((r) => r.status)).toEqual(["failure", "failure"]);
   });
@@ -577,7 +475,7 @@ describe("how an agent's work ends", () => {
     vi.useFakeTimers();
     try {
       setup(plan({ maxDurationMinutes: 10, maxRetries: 3 }));
-      const issue = makeIssue("Refine Ready");
+      const issue = makeIssue("Refining");
       engine.fill();
       vi.advanceTimersByTime(10 * 60_000 + 1);
       expect(loadWorkflowRuns(issue.key)).toMatchObject([{ status: "timeout" }]);
@@ -589,7 +487,7 @@ describe("how an agent's work ends", () => {
 
   it("holds an issue whose session reported it could not do the work", () => {
     setup(plan({ maxRetries: 0 }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     sm.endTurn("s1");
     sm.endTurn("s1", 'Could not.\n\n```cockpit-error\n{"error":"No access","details":"git push was refused"}\n```');
@@ -599,7 +497,7 @@ describe("how an agent's work ends", () => {
 
   it("lets the outcome stand when the issue moved on but the turn ended badly", () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     moveAs(issue.key, "Plan Review", runActor(issue.key));
     sm.endTurn("s1", 'Done, mostly.\n\n```cockpit-error\n{"error":"A lint warning"}\n```');
@@ -610,7 +508,7 @@ describe("how an agent's work ends", () => {
 
   it("ends quietly when the issue was deleted under it", async () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     const { deleteIssue } = await import("@/server/issue-storage");
     deleteIssue(issue.key);
@@ -621,7 +519,7 @@ describe("how an agent's work ends", () => {
 
   it("stops handing an issue back and forth after a set number of runs, until someone retries it", () => {
     setup();
-    const issue = makeIssue("Implementation Ready");
+    const issue = makeIssue("Implementation");
     for (let i = 0; i < WORKFLOW_MAX_WORK_RUNS; i++) oldRun(issue, `old${i}`, { startedAt: Date.now() - 1000 + i });
     engine.fill();
     expect(sm.sessions).toHaveLength(0);
@@ -636,9 +534,9 @@ describe("how an agent's work ends", () => {
   it("counts a different skill put on the status as different work, starting clean", () => {
     setup();
     skill("build-it-properly");
-    const issue = makeIssue("Implementation Ready");
+    const issue = makeIssue("Implementation");
     for (let i = 0; i < WORKFLOW_MAX_WORK_RUNS; i++) oldRun(issue, `old${i}`, { startedAt: Date.now() - 1000 + i });
-    setProjectWorkflow(project, { statuses: { "Implementation Ready": { ...BUILD, skill: "build-it-properly", continueSession: true } } });
+    setProjectWorkflow(project, { statuses: { Implementation: { ...BUILD, skill: "build-it-properly", continueSession: true } } });
     engine.fill();
     expect(sm.sessions).toHaveLength(1);
     expect(sm.sessions[0].name).toBe(`[${issue.key}] build-it-properly`);
@@ -666,10 +564,10 @@ describe("where an agent works", () => {
     setup({
       ...RULES,
       Refining: { ...PLAN, workspace: "worktree" },
-      "Implementation Ready": { ...BUILD, workspace: "worktree", next: ["Done"] },
+      Implementation: { ...BUILD, workspace: "worktree", next: ["Done"] },
     });
-    const a = makeIssue("Refine Ready", { createdAt: 1 });
-    const b = makeIssue("Refine Ready", { createdAt: 2 });
+    const a = makeIssue("Refining", { createdAt: 1 });
+    const b = makeIssue("Refining", { createdAt: 2 });
     engine.fill();
     // Being made: the slot is held, and it reads as waiting, not running.
     expect(sm.sessions).toHaveLength(0);
@@ -694,7 +592,7 @@ describe("where an agent works", () => {
     // The next agent on the same issue works in the same place.
     moveAs(a.key, "Plan Review", runActor(a.key));
     sm.endTurn(first.id);
-    moveAs(a.key, "Implementation Ready", USER);
+    moveAs(a.key, "Implementation", USER);
     engine.fill();
     await until(() => sm.sessions.length === 3);
     const built = sm.sessions[2];
@@ -734,7 +632,7 @@ describe("where an agent works", () => {
 
   it("holds the issue when its worktree cannot be made, and frees the slot", async () => {
     setup(plan({ workspace: "worktree" }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     await until(() => !!getIssue(issue.key)?.attention);
     expect(getIssue(issue.key)?.attention?.reason).toContain("Its worktree could not be made");
@@ -746,7 +644,7 @@ describe("where an agent works", () => {
   it("starts nothing for an issue that was moved away while its worktree was being made", async () => {
     gitRepo();
     setup(plan({ workspace: "worktree" }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.start();
     await settle();
     moveAs(issue.key, "Backlog", USER);
@@ -758,7 +656,7 @@ describe("where an agent works", () => {
   it("starts nothing when the agent's rule was changed while the worktree was being made", async () => {
     gitRepo();
     setup(plan({ workspace: "worktree" }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     expect(engine.activity().slots.used).toBe(1);
     // A different skill now: the run that was being started is not this work
@@ -767,14 +665,14 @@ describe("where an agent works", () => {
     await until(() => engine.activity().slots.used === 0);
     for (let i = 0; i < 20; i++) await settle();
     expect(sm.sessions).toHaveLength(0);
-    expect(getIssue(issue.key)).toMatchObject({ status: "Refine Ready" });
+    expect(getIssue(issue.key)).toMatchObject({ status: "Refining" });
     expect(getIssue(issue.key)?.attention).toBeUndefined();
   });
 
   it("removes the worktree of an issue that is deleted", async () => {
     gitRepo();
     setup(plan({ workspace: "worktree" }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     await until(() => sm.sessions.length === 1);
     const where = sm.sessions[0].cwd;
@@ -788,7 +686,7 @@ describe("where an agent works", () => {
 describe("an issue that comes back to an agent", () => {
   it("is carried on in the session that worked on it before, when the rule says so", () => {
     setup(plan({ continueSession: true }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.fill();
     expect(sm.sessions[0].messages[0]).toContain('You are the agent for the "Refining" status');
     moveAs(issue.key, "Plan Review", runActor(issue.key));
@@ -796,7 +694,7 @@ describe("an issue that comes back to an agent", () => {
     expect(sm.sessions[0].destroyed).toBe(true);
 
     // The reviewer sends it back.
-    moveAs(issue.key, "Refine Ready", USER);
+    moveAs(issue.key, "Refining", USER);
     engine.fill();
     expect(sm.sessions).toHaveLength(1);
     expect(sm.resumeForRun).toHaveBeenCalledWith(
@@ -816,18 +714,18 @@ describe("an issue that comes back to an agent", () => {
   });
 
   it("starts fresh when the rule does not carry on, the last run failed, or the session is gone", () => {
-    setup({ ...plan({ maxRetries: 0 }), "Implementation Ready": { ...BUILD, continueSession: true } });
-    const plain = makeIssue("Refine Ready", { createdAt: 1 });
+    setup({ ...plan({ maxRetries: 0 }), Implementation: { ...BUILD, continueSession: true } });
+    const plain = makeIssue("Refining", { createdAt: 1 });
     engine.fill();
     moveAs(plain.key, "Plan Review", runActor(plain.key));
     sm.endTurn("s1");
-    moveAs(plain.key, "Refine Ready", USER);
+    moveAs(plain.key, "Refining", USER);
     engine.fill();
     expect(sm.sessions).toHaveLength(2);
     expect(sm.resumeForRun).not.toHaveBeenCalled();
 
     // An agent that carries on, with nothing good to carry on from.
-    const built = makeIssue("Implementation Ready", { createdAt: 2 });
+    const built = makeIssue("Implementation", { createdAt: 2 });
     engine.fill();
     expect(sm.sessions).toHaveLength(3);
     sm.get("s3").error?.("boom");
@@ -837,13 +735,13 @@ describe("an issue that comes back to an agent", () => {
     expect(sm.resumeForRun).not.toHaveBeenCalled();
 
     // And one whose earlier session can no longer be brought back.
-    const lost = makeIssue("Implementation Ready", { createdAt: 3 });
+    const lost = makeIssue("Implementation", { createdAt: 3 });
     oldRun(lost, "old", { sessionId: "forgotten", startedAt: 1, to: undefined });
     const before = sm.sessions.length;
     engine.fill();
     expect(sm.resumeForRun).toHaveBeenCalledWith("forgotten", repo, expect.anything());
     expect(sm.sessions.length).toBe(before + 1);
-    expect(sm.sessions.at(-1)?.messages[0]).toContain('You are the agent for the "Implementation Ready" status');
+    expect(sm.sessions.at(-1)?.messages[0]).toContain('You are the agent for the "Implementation" status');
   });
 });
 
@@ -851,10 +749,10 @@ describe("how many run at once", () => {
   it("fills the global limit, most urgent first, and starts the next when one ends", async () => {
     setup();
     setDefaults({ workflowMaxParallel: 2 });
-    const low = makeIssue("Refine Ready", { title: "low", priority: 4, createdAt: 1 });
-    const none = makeIssue("Refine Ready", { title: "none", createdAt: 2 });
-    const urgent = makeIssue("Refine Ready", { title: "urgent", priority: 1, createdAt: 3 });
-    const dragged = makeIssue("Refine Ready", { title: "dragged", priority: 1, createdAt: 4, order: 1000 });
+    const low = makeIssue("Refining", { title: "low", priority: 4, createdAt: 1 });
+    const none = makeIssue("Refining", { title: "none", createdAt: 2 });
+    const urgent = makeIssue("Refining", { title: "urgent", priority: 1, createdAt: 3 });
+    const dragged = makeIssue("Refining", { title: "dragged", priority: 1, createdAt: 4, order: 1000 });
     engine.start();
     await settle();
 
@@ -864,7 +762,7 @@ describe("how many run at once", () => {
       paused: false,
       slots: { used: 2, max: 2 },
       running: [{ issueKey: dragged.key, status: "Refining", skill: "plan-issue", sessionId: "s1" }, { issueKey: urgent.key }],
-      queued: [{ issueKey: low.key, status: "Refine Ready", skill: "plan-issue" }, { issueKey: none.key }],
+      queued: [{ issueKey: low.key, status: "Refining", skill: "plan-issue" }, { issueKey: none.key }],
       attention: [],
     });
 
@@ -884,18 +782,18 @@ describe("how many run at once", () => {
     const other = buildProject({ name: "Other", prefix: "OT", repoPath: repo });
     saveProject(other);
     setProjectWorkflow(other, { maxParallel: 1, statuses: RULES });
-    makeIssue("Refine Ready", { createdAt: 1 });
-    makeIssue("Implementation Ready", { createdAt: 2 });
-    const elsewhere = makeIssue("Refine Ready", { createdAt: 3 }, other);
+    makeIssue("Refining", { createdAt: 1 });
+    makeIssue("Implementation", { createdAt: 2 });
+    const elsewhere = makeIssue("Refining", { createdAt: 3 }, other);
     engine.fill();
     expect(sm.sessions.map((s) => s.name)).toEqual(["[CK-1] plan-issue", `[${elsewhere.key}] plan-issue`]);
   });
 
   it("keeps to an agent's own limit, and lets another agent past it", () => {
     setup(plan({ maxParallel: 1 }));
-    makeIssue("Refine Ready", { createdAt: 1 });
-    makeIssue("Refine Ready", { createdAt: 2 });
-    const built = makeIssue("Implementation Ready", { createdAt: 3 });
+    makeIssue("Refining", { createdAt: 1 });
+    makeIssue("Refining", { createdAt: 2 });
+    const built = makeIssue("Implementation", { createdAt: 3 });
     setDefaults({ workflowMaxParallel: 10 });
     engine.fill();
     expect(sm.sessions.map((s) => s.name).sort()).toEqual([`[${built.key}] implement-issue`, "[CK-1] plan-issue"].sort());
@@ -905,7 +803,7 @@ describe("how many run at once", () => {
 describe("a person stepping in", () => {
   it("is told when an issue reaches a status that waits for them", async () => {
     setup({ ...RULES, "Plan Review": { ...GATE, notifyProviders: ["phone"] } });
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.start();
     await settle();
     moveAs(issue.key, "Plan Review", runActor(issue.key));
@@ -916,7 +814,7 @@ describe("a person stepping in", () => {
 
   it("stops a run when they move its issue somewhere else, and does not hold the issue", async () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.start();
     await settle();
     moveAs(issue.key, "Cancelled", USER);
@@ -931,9 +829,9 @@ describe("a person stepping in", () => {
     expect(loadWorkflowRuns(issue.key)).toHaveLength(1);
   });
 
-  it("clears a hold when they move the issue, and runs it again when they put it back in the queue", async () => {
+  it("clears a hold when they move the issue, and runs it again when they put it back in the stage", async () => {
     setup(plan({ maxRetries: 0 }));
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.start();
     await settle();
     sm.get("s1").error?.("boom");
@@ -942,19 +840,19 @@ describe("a person stepping in", () => {
 
     moveAs(issue.key, "Backlog", USER);
     expect(getIssue(issue.key)?.attention).toBeUndefined();
-    moveAs(issue.key, "Refine Ready", USER);
+    moveAs(issue.key, "Refining", USER);
     await settle();
     expect(sm.sessions).toHaveLength(2);
   });
 
-  it("starts the count of runs over when they send an issue back into the queue", async () => {
+  it("starts the count of runs over when they send an issue back into the stage", async () => {
     setup();
     const issue = makeIssue("Plan Review");
     for (let i = 0; i < WORKFLOW_MAX_WORK_RUNS; i++) {
       oldRun(issue, `old${i}`, {
         workStatus: "Refining",
         skill: "plan-issue",
-        from: "Refine Ready",
+        from: "Refining",
         to: "Plan Review",
         startedAt: Date.now() - 1000 + i,
       });
@@ -962,7 +860,7 @@ describe("a person stepping in", () => {
     engine.start();
     await settle();
     // The fifth send-back is still a person asking for the work again.
-    moveAs(issue.key, "Refine Ready", USER);
+    moveAs(issue.key, "Refining", USER);
     await settle();
     expect(sm.sessions).toHaveLength(1);
     expect(getIssue(issue.key)?.attention).toBeUndefined();
@@ -970,7 +868,7 @@ describe("a person stepping in", () => {
 
   it("can stop a run, which holds the issue, and retry it", async () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     engine.start();
     await settle();
 
@@ -978,10 +876,10 @@ describe("a person stepping in", () => {
     expect(stopped).toMatchObject({ status: "stopped", error: "Stopped by you" });
     expect(sm.sessions[0].destroyed).toBe(true);
     const held = getIssue(issue.key) as Issue;
-    expect(held.status).toBe("Refine Ready");
+    expect(held.status).toBe("Refining");
     expect(held.attention).toMatchObject({ reason: "Stopped by you.", runId: stopped.id });
     expect(engine.activity().attention).toMatchObject([
-      { issueKey: issue.key, status: "Refine Ready", skill: "plan-issue", reason: "Stopped by you." },
+      { issueKey: issue.key, status: "Refining", skill: "plan-issue", reason: "Stopped by you." },
     ]);
     await settle();
     expect(sm.sessions).toHaveLength(1);
@@ -993,11 +891,11 @@ describe("a person stepping in", () => {
     expect(() => engine.retry(issue.key)).toThrow(/already working/);
   });
 
-  it("can queue an issue left where an agent works with nothing working on it", () => {
+  it("can retry an issue left where an agent works with nothing working on it", () => {
     setup();
     const stranded = makeIssue("Refining");
     const retried = engine.retry(stranded.key);
-    expect(retried.status).toBe("Refine Ready");
+    expect(retried.status).toBe("Refining");
     engine.fill();
     expect(sm.sessions).toHaveLength(1);
   });
@@ -1011,12 +909,12 @@ describe("a person stepping in", () => {
 
   it("stops the runs and lets go of what was held when the project's workflow is removed", async () => {
     setup(plan({ maxRetries: 0 }));
-    const held = makeIssue("Refine Ready", { createdAt: 1 });
+    const held = makeIssue("Refining", { createdAt: 1 });
     engine.start();
     await settle();
     sm.get("s1").error?.("boom");
     await settle();
-    const running = makeIssue("Implementation Ready", { createdAt: 2 });
+    const running = makeIssue("Implementation", { createdAt: 2 });
     await settle();
     expect(getIssue(held.key)?.attention).toBeDefined();
     expect(engine.liveRun(running.key)).toBeDefined();
@@ -1040,7 +938,7 @@ describe("after a restart", () => {
       sessionId: `gone-${id}`,
       status: "running",
       startedAt,
-      from: "Refine Ready",
+      from: "Refining",
       to: undefined,
       messageCount: 0,
       ...over,
@@ -1054,7 +952,7 @@ describe("after a restart", () => {
     engine.start();
 
     expect(loadWorkflowRuns(issue.key)).toMatchObject([{ id: "cut", status: "failure", error: expect.stringContaining("restarted") }]);
-    expect(getIssue(issue.key)).toMatchObject({ status: "Refine Ready" });
+    expect(getIssue(issue.key)).toMatchObject({ status: "Refining" });
     expect(getIssue(issue.key)?.attention).toBeUndefined();
     await settle();
     expect(sm.sessions).toHaveLength(1);
@@ -1068,7 +966,7 @@ describe("after a restart", () => {
     engine.start();
     await settle();
     expect(getIssue(issue.key)).toMatchObject({
-      status: "Refine Ready",
+      status: "Refining",
       attention: { reason: expect.stringContaining("restarted twice") },
     });
     expect(sm.sessions).toHaveLength(0);
@@ -1093,7 +991,7 @@ describe("after a restart", () => {
 describe("the activity view", () => {
   it("is empty and marked off when workflows are off", () => {
     setup();
-    makeIssue("Refine Ready");
+    makeIssue("Refining");
     setDefaults({ workflowsEnabled: false });
     expect(engine.activity()).toEqual({
       enabled: false,
@@ -1105,12 +1003,13 @@ describe("the activity view", () => {
       statuses: {},
       blocked: [],
       attention: [],
+      asking: [],
     });
   });
 
   it("shows what is waiting while paused, for a slot and for a person, and what each status is", () => {
     setup();
-    const issue = makeIssue("Refine Ready");
+    const issue = makeIssue("Refining");
     const yours = makeIssue("Plan Review", { title: "Read me" });
     makeIssue("Backlog");
     setDefaults({ workflowsPaused: true });
@@ -1120,14 +1019,13 @@ describe("the activity view", () => {
       waiting: [{ issueKey: yours.key, title: "Read me", status: "Plan Review" }],
       statuses: {
         [project.id]: [
-          { status: "Refine Ready", kind: "queue", to: "Refining", skill: "plan-issue" },
           { status: "Refining", kind: "agent", skill: "plan-issue" },
           { status: "Plan Review", kind: "human", review: "plan" },
-          { status: "Implementation Ready", kind: "agent", skill: "implement-issue" },
+          { status: "Implementation", kind: "agent", skill: "implement-issue" },
         ],
       },
       blocked: [],
-      queued: [{ issueKey: issue.key, title: "Widget", status: "Refine Ready", skill: "plan-issue" }],
+      queued: [{ issueKey: issue.key, title: "Widget", status: "Refining", skill: "plan-issue" }],
     });
   });
 });
@@ -1145,8 +1043,8 @@ describe("a project using a reusable workflow", () => {
 
   it("runs an issue in each project, counting its limit per project", () => {
     const other = twoProjectsSharing();
-    makeIssue("Refine Ready");
-    makeIssue("Refine Ready", {}, other);
+    makeIssue("Refining");
+    makeIssue("Refining", {}, other);
 
     engine.fill();
 
@@ -1159,7 +1057,7 @@ describe("a project using a reusable workflow", () => {
     mkdirSync(path.join(claudeDir, "skills", "user-plan"), { recursive: true });
     writeFileSync(path.join(claudeDir, "skills", "user-plan", "SKILL.md"), "---\nname: user-plan\n---\nDo it.\n");
     setup({ ...RULES, Refining: { ...PLAN, skill: "user-plan" } });
-    makeIssue("Refine Ready");
+    makeIssue("Refining");
 
     engine.fill();
 
@@ -1172,11 +1070,196 @@ describe("a project using a reusable workflow", () => {
     mkdirSync(path.join(claudeDir, "skills", "plan-issue"), { recursive: true });
     writeFileSync(path.join(claudeDir, "skills", "plan-issue", "SKILL.md"), "---\nname: plan-issue\n---\nUser copy.\n");
     setup();
-    makeIssue("Refine Ready");
+    makeIssue("Refining");
 
     engine.fill();
 
     expect(sm.sessions[0].messages[0]).toContain(".claude/skills/plan-issue/SKILL.md");
     expect(sm.sessions[0].messages[0]).not.toContain(path.join(claudeDir, "skills", "plan-issue", "SKILL.md"));
+  });
+});
+
+describe("a run that asks a question", () => {
+  const input = (...texts: string[]) =>
+    JSON.stringify({
+      questions: texts.map((question) => ({ question, header: "Q", options: [{ label: "A", description: "a" }], multiSelect: false })),
+    });
+
+  function startAsking(rules: Record<string, unknown> = RULES, over: Record<string, unknown> = {}): Issue {
+    setup(rules, over);
+    const issue = makeIssue("Refining");
+    engine.fill();
+    return issue;
+  }
+
+  it("is left for a person, listed as asking and not running, and announced in the inbox", () => {
+    const issue = startAsking();
+    sm.ask("s1", "q-list", input("Which widget?"));
+
+    expect(sm.respondToPermission).not.toHaveBeenCalled();
+    const activity = engine.activity();
+    expect(activity.asking).toMatchObject([{ issueKey: issue.key, sessionId: "s1", question: "Which widget?", skill: "plan-issue" }]);
+    expect(activity.running).toEqual([]);
+    expect(activity.slots.used).toBe(0);
+    expect(engine.question(issue.key)).toMatchObject({ sessionId: "s1", requestId: "q-list" });
+    expect(addInboxMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: `${issue.key} has a question for you`,
+        body: expect.stringContaining("Which widget?"),
+        url: `/issues/${issue.key}`,
+        sessionId: "s1",
+        priority: "warning",
+      }),
+    );
+  });
+
+  it("frees the global and project slot, but not the status's own", () => {
+    setDefaults({ workflowMaxParallel: 1 });
+    startAsking(RULES, { maxParallel: 1 });
+    const second = makeIssue("Refining", { createdAt: Date.now() + 10 });
+    engine.fill();
+    expect(sm.sessions.length).toBe(1);
+    sm.ask("s1", "q-slot", input("Which?"));
+    engine.fill();
+    expect(sm.sessions.map((s) => s.name)).toContain(`[${second.key}] plan-issue`);
+  });
+
+  it("keeps the status's own limit while asking", () => {
+    setDefaults({ workflowMaxParallel: 5 });
+    startAsking(plan({ maxParallel: 1 }));
+    makeIssue("Refining", { createdAt: Date.now() + 10 });
+    sm.ask("s1", "q-own", input("Which?"));
+    engine.fill();
+    expect(sm.sessions.length).toBe(1);
+  });
+
+  it("passes an answer on, and refuses with each of its messages", () => {
+    const issue = startAsking();
+    expect(() => engine.answer("CK-99", "x", {})).toThrow("No question is waiting on CK-99");
+    expect(() => engine.answer(issue.key, "x", {})).toThrow(`No question is waiting on ${issue.key}`);
+    sm.ask("s1", "q-ans", input("Which?"));
+    expect(() => engine.answer(issue.key, "other", {})).toThrow("That question is no longer open");
+    engine.answer(issue.key, "q-ans", { "Which?": "A" });
+    expect(sm.answerQuestion).toHaveBeenCalledWith("s1", "q-ans", { "Which?": "A" });
+
+    sm.ask("s1", "q-gone", input("Again?"));
+    sm.sessions[0].destroyed = true;
+    expect(() => engine.answer(issue.key, "q-gone", {})).toThrow("The agent's session has gone, so it cannot be answered");
+  });
+
+  it("records an answer as one comment, and ignores another run's and non-string values", () => {
+    const issue = startAsking();
+    sm.ask("s1", "q-com", input("Which?", "How many?"));
+    sm.answerQuestion("s1", "q-com", { "Which?": "A", "How many?": "", extra: 3 as unknown as string });
+    const comments = getIssue(issue.key)?.comments ?? [];
+    expect(comments).toHaveLength(1);
+    expect(comments[0].author).toEqual({ kind: "user" });
+    expect(comments[0].body).toBe("**`plan-issue` asked:** Which?\n**Answer:** A");
+
+    emitSessionQuestionAnswered({ sessionId: "s1", requestId: "never-asked", answers: { Q: "x" } });
+    emitSessionQuestionAnswered({ sessionId: "s9", requestId: "q-com", answers: { Q: "x" } });
+    expect(getIssue(issue.key)?.comments).toHaveLength(1);
+  });
+
+  it("adds no comment for an answer with nothing in it", () => {
+    const issue = startAsking();
+    sm.ask("s1", "q-empty", input("Which?"));
+    sm.answerQuestion("s1", "q-empty", {});
+    expect(getIssue(issue.key)?.comments ?? []).toHaveLength(0);
+  });
+
+  it("keeps each of two open questions, and asks until the last closes", () => {
+    const issue = startAsking();
+    sm.ask("s1", "q-one", input("First?"));
+    sm.ask("s1", "q-two", input("Second?"));
+    expect(engine.question(issue.key)?.requestId).toBe("q-one");
+    sm.answerQuestion("s1", "q-one", { "First?": "A" });
+    expect(engine.question(issue.key)?.requestId).toBe("q-two");
+    expect(engine.activity().asking).toHaveLength(1);
+    sm.answerQuestion("s1", "q-two", { "Second?": "A" });
+    expect(engine.question(issue.key)).toBeUndefined();
+    expect(engine.activity().asking).toEqual([]);
+    expect(engine.activity().running).toHaveLength(1);
+  });
+
+  it("is stopped with its question, leaving the issue held and nothing to answer", async () => {
+    const issue = startAsking();
+    sm.ask("s1", "q-stop", input("Which?"));
+    engine.stopRun(issue.key);
+    await settle();
+    expect(sm.sessions[0].destroyed).toBe(true);
+    expect(getIssue(issue.key)?.attention).toBeDefined();
+    expect(engine.activity().asking).toEqual([]);
+    emitSessionQuestionAnswered({ sessionId: "s1", requestId: "q-stop", answers: { "Which?": "A" } });
+    expect(getIssue(issue.key)?.comments ?? []).toHaveLength(0);
+  });
+});
+
+describe("telling a running agent something", () => {
+  function startRunning(rules: Record<string, unknown> = RULES): Issue {
+    setup(rules);
+    const issue = makeIssue("Refining");
+    engine.start();
+    engine.fill();
+    return issue;
+  }
+
+  it("sends the text, then records it, and only when the CLI took it", async () => {
+    const issue = startRunning();
+    expect(engine.tellable(issue.key)).toBe(true);
+    await engine.tell(issue.key, "  use the blue one  ");
+    expect(sm.sendDuringTurn).toHaveBeenCalledWith("s1", `Message from the user while you work on ${issue.key}:\n\nuse the blue one`);
+    expect(getIssue(issue.key)?.comments.at(-1)).toMatchObject({
+      body: "Told the agent running `plan-issue`:\n\nuse the blue one",
+      author: { kind: "user" },
+    });
+
+    sm.sendDuringTurn.mockResolvedValueOnce(false);
+    await expect(engine.tell(issue.key, "again")).rejects.toThrow("The agent cannot take a message right now. Try again in a moment.");
+    expect(getIssue(issue.key)?.comments).toHaveLength(1);
+  });
+
+  it("refuses with each of its messages", async () => {
+    const issue = startRunning();
+    await expect(engine.tell(issue.key, "   ")).rejects.toThrow("Say something first");
+    await expect(engine.tell(issue.key, "x".repeat(4001))).rejects.toThrow("Keep it under 4,000 characters");
+    await expect(engine.tell("CK-99", "hi")).rejects.toThrow("No agent is working on CK-99");
+    sm.ask("s1", "q-tell", JSON.stringify({ questions: [] }));
+    expect(engine.tellable(issue.key)).toBe(false);
+    await expect(engine.tell(issue.key, "hi")).rejects.toThrow("Answer its question first");
+    sm.answerQuestion("s1", "q-tell", {});
+    moveAs(issue.key, "Plan Review", runActor(issue.key));
+    expect(engine.tellable(issue.key)).toBe(false);
+    await expect(engine.tell(issue.key, "hi")).rejects.toThrow(`The agent has finished its work on ${issue.key}`);
+    expect(sm.sendDuringTurn).not.toHaveBeenCalled();
+  });
+
+  it("is not offered on the stream runtime", async () => {
+    const issue = startRunning(plan({ runtime: "stream" }));
+    expect(engine.tellable(issue.key)).toBe(false);
+    await expect(engine.tell(issue.key, "hi")).rejects.toThrow("This agent cannot take a message while it works");
+  });
+
+  it("does not undo what the agent saved while the send was pending", async () => {
+    const issue = startRunning();
+    let confirm: (taken: boolean) => void = () => {};
+    sm.sendDuringTurn.mockImplementationOnce(() => new Promise<boolean>((resolve) => (confirm = resolve)));
+    const told = engine.tell(issue.key, "hello");
+    moveAs(issue.key, "Plan Review", runActor(issue.key));
+    confirm(true);
+    await told;
+    const after = getIssue(issue.key);
+    expect(after?.status).toBe("Plan Review");
+    expect(after?.comments.at(-1)?.body).toContain("hello");
+  });
+
+  it("saves nothing when the issue is gone by the time it was taken", async () => {
+    const issue = startRunning();
+    let confirm: (taken: boolean) => void = () => {};
+    sm.sendDuringTurn.mockImplementationOnce(() => new Promise<boolean>((resolve) => (confirm = resolve)));
+    const told = engine.tell(issue.key, "hello");
+    rmSync(path.join(dir, "issues"), { recursive: true, force: true });
+    confirm(true);
+    await expect(told).resolves.toBeUndefined();
   });
 });

@@ -835,15 +835,16 @@ describe("WebSocket handler", () => {
       );
       await readMessages(ws, 5);
 
+      const answer = vi.spyOn(manager, "answerQuestion");
       ws.send(
         JSON.stringify({
           type: "question:response",
           sessionId: session.id,
           requestId: "req-1",
-          answers: ["yes"],
+          answers: { "Which?": "A" },
         }),
       );
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await vi.waitFor(() => expect(answer).toHaveBeenCalledWith(session.id, "req-1", { "Which?": "A" }));
 
       ws.close();
     });
@@ -2895,16 +2896,16 @@ describe("WebSocket handler", () => {
       const ws = await connectWs();
       await waitForConnect(ws, session.id);
 
+      const answer = vi.spyOn(manager, "answerQuestion");
       ws.send(
         JSON.stringify({
           type: "question:response",
           sessionId: session.id,
           requestId: "req-1",
-          answers: ["yes"],
+          answers: { "Which?": "A" },
         }),
       );
-      await new Promise((r) => setTimeout(r, 50));
-      // No crash, question handled
+      await vi.waitFor(() => expect(answer).toHaveBeenCalledWith(session.id, "req-1", { "Which?": "A" }));
       ws.close();
     });
   });

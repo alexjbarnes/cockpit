@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Bot, Clock, Hand, Loader2, User } from "lucide-react";
+import { AlertTriangle, Bot, Clock, Hand, Loader2, MessageCircleQuestion, Pause, User } from "lucide-react";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import {
@@ -65,11 +65,14 @@ export function useWorkflowFlows(): Flows {
 const TONE: Record<FlowState, string> = {
   attention: "bg-red-500/15 text-red-700 dark:text-red-300",
   yours: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  asking: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
   running: "bg-blue-500/15 text-blue-700 dark:text-blue-300",
   queued: "bg-muted text-muted-foreground",
 };
 
-function FlowIcon({ state, className }: { state: FlowState; className?: string }) {
+function FlowIcon({ state, paused, className }: { state: FlowState; paused?: boolean; className?: string }) {
+  if (state === "queued" && paused) return <Pause className={className} />;
+  if (state === "asking") return <MessageCircleQuestion className={className} />;
   if (state === "running") return <Loader2 className={cn("animate-spin", className)} />;
   if (state === "attention") return <AlertTriangle className={className} />;
   if (state === "yours") return <Hand className={className} />;
@@ -77,15 +80,14 @@ function FlowIcon({ state, className }: { state: FlowState; className?: string }
 }
 
 /**
- * What happens to issues at a status, beside the status's own heading: it is
- * a queue for an agent, an agent runs a skill there, or it waits for you.
- * This is what ties a board's columns to the workflow. Nothing for a status
- * where nothing happens.
+ * What happens to issues at a status, beside the status's own heading: an
+ * agent runs a skill there, or it waits for you. This is what ties a board's
+ * columns to the workflow. Nothing for a status where nothing happens.
  */
 export function StatusStageTag({ status, projectId, className }: { status: string; projectId?: string; className?: string }) {
   const info = infoForStatus(useContext(FlowsContext).activity?.statuses, status, projectId);
   if (!info) return null;
-  const Icon = info.kind === "human" ? User : info.kind === "queue" ? Clock : Bot;
+  const Icon = info.kind === "human" ? User : Bot;
   return (
     <span
       title={statusTagTitle(info)}
@@ -114,16 +116,28 @@ export function IssueFlowBadge({ issueKey, className }: { issueKey: string; clas
   const flow = useContext(FlowsContext).flows.get(issueKey);
   if (!flow) return null;
   const what = flow.skill ? `${flow.skill}, in ${flow.status}` : flow.status;
-  const title = flow.state === "attention" ? `Held in ${flow.status}: ${flow.reason ?? ""}` : `${FLOW_LABEL[flow.state]}: ${what}`;
+  const paused = flow.state === "queued" && flow.paused;
+  const title =
+    flow.state === "attention"
+      ? `Held in ${flow.status}: ${flow.reason ?? ""}`
+      : flow.state === "asking"
+        ? `Asking you: ${flow.question ?? ""}`
+        : paused
+          ? `Paused: ${what}`
+          : `${FLOW_LABEL[flow.state]}: ${what}`;
   return (
     <span
       title={title}
       data-testid={`issue-flow-${issueKey}`}
       data-flow={flow.state}
-      className={cn("inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium", TONE[flow.state], className)}
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium",
+        paused ? TONE.queued : TONE[flow.state],
+        className,
+      )}
     >
-      <FlowIcon state={flow.state} className="h-3 w-3" />
-      {FLOW_LABEL[flow.state]}
+      <FlowIcon state={flow.state} paused={paused} className="h-3 w-3" />
+      {paused ? "Paused" : FLOW_LABEL[flow.state]}
     </span>
   );
 }

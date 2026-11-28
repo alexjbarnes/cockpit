@@ -15,7 +15,8 @@ import { CSS } from "@dnd-kit/utilities";
 import { useMemo, useState } from "react";
 import { boardColumns, dropIndex, sortIssuesByOrder } from "@/lib/issue-display";
 import { cn } from "@/lib/utils";
-import type { Issue, Project } from "@/types";
+import { orderByWorkflow } from "@/lib/workflow-display";
+import type { Issue, Project, Workflow } from "@/types";
 import { IssueFlowBadge, StatusStageTag } from "./issue-flow";
 
 function priorityStripe(priority?: number): string | null {
@@ -83,7 +84,7 @@ function Column({
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: name });
   return (
-    <div className="flex w-72 shrink-0 flex-col">
+    <div className="flex w-72 shrink-0 flex-col" data-testid={`board-column-${name}`}>
       <div className="mb-2 flex items-center gap-2 px-1">
         <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", color)} />
         <h3 className="truncate text-sm font-semibold">{name}</h3>
@@ -116,6 +117,8 @@ function Column({
 export function KanbanBoard({
   issues,
   project,
+  workflow,
+  order = "custom",
   projectNames,
   showProject,
   onIssueClick,
@@ -123,6 +126,10 @@ export function KanbanBoard({
 }: {
   issues: Issue[];
   project?: Project;
+  /** The project's workflow, when it has one; orders the columns in workflow view. */
+  workflow?: Workflow | null;
+  /** "custom" is the project's own status order; "workflow" groups its steps in the workflow's order. */
+  order?: "custom" | "workflow";
   projectNames: Map<string, string>;
   showProject: boolean;
   onIssueClick: (issue: Issue) => void;
@@ -137,7 +144,10 @@ export function KanbanBoard({
   // starting a drag.
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
-  const columns = useMemo(() => boardColumns(issues, project), [issues, project]);
+  const columns = useMemo(() => {
+    const columns = boardColumns(issues, project);
+    return order === "workflow" && workflow ? orderByWorkflow(columns, workflow.statuses) : columns;
+  }, [issues, project, order, workflow]);
   const byStatus = useMemo(() => {
     const map = new Map<string, Issue[]>();
     for (const issue of issues) {
@@ -182,7 +192,7 @@ export function KanbanBoard({
 
   return (
     <DndContext sensors={sensors} onDragStart={handleStart} onDragEnd={handleEnd} onDragCancel={() => setDragging(null)}>
-      <div className="flex gap-3 overflow-x-auto pb-4">
+      <div className="flex gap-3 overflow-x-auto pb-4" data-testid="board-columns">
         {columns.map((col) => (
           <Column
             key={col.name}

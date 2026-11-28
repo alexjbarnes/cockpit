@@ -1642,7 +1642,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
     });
 
     describe("create_issue", () => {
-      it("assigns the key and starts every issue at Backlog, never honouring a caller-supplied key/id/status/activity", async () => {
+      it("assigns the key and starts at Backlog, never honouring a caller-supplied key/id/activity", async () => {
         const result = (await callToolParsed("create_issue", {
           project: "ISSA",
           title: "First bug",
@@ -1652,7 +1652,6 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           // issue-storage.ts), so a caller has no way to make these stick.
           key: "ISSA-999",
           id: "fake-uuid",
-          status: "Done",
           createdAt: 1,
           activity: [{ id: "x", createdAt: 1, actor: { kind: "user" }, kind: "created" }],
         })) as {
@@ -1671,6 +1670,22 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(result.created.activity).toHaveLength(1);
         expect(result.created.activity[0].kind).toBe("created");
         expect(result.created.activity[0].actor).toEqual({ kind: "assistant" });
+      });
+
+      it("can start at a status the project has, and refuses one it does not", async () => {
+        const started = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Ready to refine",
+          status: "Refine Ready",
+        })) as { created: { status: string } };
+        expect(started.created.status).toBe("Refine Ready");
+
+        const refused = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Not a real column",
+          status: "Nope",
+        })) as { error: string };
+        expect(refused.error).toMatch(/status/i);
       });
 
       it("accepts a project by its uuid id as well as its prefix", async () => {
@@ -2126,7 +2141,6 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         projectId = issa.id;
         setProjectWorkflow(issa, {
           statuses: {
-            "Refine Ready": { kind: "queue", to: "Refining" },
             Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review", "Needs Detail"] },
           },
         });
@@ -2260,7 +2274,6 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           project: "issb",
           maxParallel: 4,
           statuses: {
-            "Refine Ready": { kind: "queue", to: "Refining" },
             Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"], model: "opus" },
             "Plan Review": {
               kind: "human",
@@ -2291,7 +2304,6 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
 
         const listed = (await callToolParsed("list_workflows")) as { project: string; statuses?: Record<string, string> }[];
         expect(listed.find((w) => w.project === "ISSB")?.statuses).toEqual({
-          "Refine Ready": "queue for Refining",
           Refining: "agent runs plan-issue, then Plan Review",
           "Plan Review": "waits for the user (plan review)",
           "Implementation Ready": "agent runs implement-issue, then Validation",
@@ -2304,7 +2316,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           statuses: { "Implementation Ready": null },
         })) as { workflow: { enabled: boolean; statuses: Record<string, unknown> } };
         expect(changed.workflow.enabled).toBe(false);
-        expect(Object.keys(changed.workflow.statuses)).toEqual(["Refine Ready", "Refining", "Plan Review"]);
+        expect(Object.keys(changed.workflow.statuses)).toEqual(["Refining", "Plan Review"]);
 
         const replaced = (await callToolParsed("update_workflow", {
           project: "ISSB",
@@ -2317,9 +2329,9 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       it("refuse what is not a workflow, and a project that is not there", async () => {
         const refused = (await callToolParsed("update_workflow", {
           project: "ISSB",
-          statuses: { "Refine Ready": { kind: "queue", to: "Backlog" } },
+          statuses: { Refining: { kind: "agent", skill: "plan-issue", next: [] } },
         })) as { error: string };
-        expect(refused.error).toMatch(/no agent works in "Backlog"/);
+        expect(refused.error).toMatch(/at least one status/);
         for (const name of ["get_workflow", "update_workflow", "delete_workflow"]) {
           expect(((await callToolParsed(name, { project: "NOPE" })) as { error: string }).error, name).toMatch(/Project not found: NOPE/);
           expect(((await callToolParsed(name, {})) as { error: string }).error, name).toMatch(/Project not found/);
@@ -2344,7 +2356,6 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           name: "Frontend",
           maxParallel: 3,
           statuses: {
-            "Refine Ready": { kind: "queue", to: "Refining" },
             Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"] },
           },
         })) as { workflow: { id: string; name: string } };

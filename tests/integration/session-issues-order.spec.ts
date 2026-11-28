@@ -99,6 +99,10 @@ test("the session issue list never paints the default order first", async ({ pag
     await expect(page.getByText("Accepted row")).toHaveCount(0);
     await page.getByTestId("issue-status-toggle-Accepted").click();
     await expect(page.getByText("Accepted row")).toHaveCount(1);
+
+    // The modal's gear goes to the project/status settings that shape this list.
+    await page.getByTestId("session-issues-settings").click();
+    await expect(page).toHaveURL(/\/settings\/projects$/);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

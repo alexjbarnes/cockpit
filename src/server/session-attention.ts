@@ -62,3 +62,26 @@ export function onSessionRequestResolved(listener: (sessionId: string, requestId
   emitter.on(RESOLVED_EVENT, listener);
   return () => emitter.off(RESOLVED_EVENT, listener);
 }
+
+/**
+ * A question was answered. Fired after the request is resolved, with the
+ * answers as the question response carried them, so whatever asked on behalf
+ * of a person can record what was said.
+ */
+export interface SessionQuestionAnswer {
+  sessionId: string;
+  requestId: string;
+  /** Keyed by question text, as question:response sends them. */
+  answers: Record<string, string>;
+}
+
+const ANSWERED_EVENT = "question-answered";
+
+export function emitSessionQuestionAnswered(answer: SessionQuestionAnswer): void {
+  emitter.emit(ANSWERED_EVENT, answer);
+}
+
+export function onSessionQuestionAnswered(listener: (answer: SessionQuestionAnswer) => void): () => void {
+  emitter.on(ANSWERED_EVENT, listener);
+  return () => emitter.off(ANSWERED_EVENT, listener);
+}

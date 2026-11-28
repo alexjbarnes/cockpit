@@ -12,7 +12,7 @@
 // silently return something), and that the rejected value was never
 // persisted.
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -160,6 +160,59 @@ describe("POST /api/issues", () => {
 
     expect(res.status).toBe(201);
     expect((await res.json()).issue.title).toBe("A real issue");
+  });
+
+  it("creates an issue with a picture sent in the same form", async () => {
+    const p = makeProject("CK");
+    const { POST } = await import("@/app/api/issues/route");
+    const form = new FormData();
+    form.append("projectId", p.id);
+    form.append("title", "With a picture");
+    form.append("description", "The screenshot shows it.");
+    form.append("status", "Refine Ready");
+    form.append("priority", "2");
+    form.append("files", new File([Buffer.from("png bytes")], "shot.png", { type: "image/png" }));
+    const req = new NextRequest("http://localhost/api/issues", {
+      method: "POST",
+      body: form,
+      headers: { cookie: "cockpit_session=valid" },
+    });
+
+    const res = await POST(req);
+
+    expect(res.status).toBe(201);
+    const { issue } = await res.json();
+    expect(issue).toMatchObject({
+      title: "With a picture",
+      description: "The screenshot shows it.",
+      status: "Refine Ready",
+      priority: 2,
+    });
+    expect(issue.attachments).toHaveLength(1);
+    expect(issue.attachments[0]).toMatchObject({ title: "shot.png" });
+    expect(issue.attachments[0].inline).toBeUndefined();
+    expect(existsSync(issue.attachments[0].url)).toBe(true);
+  });
+
+  it("refuses an unsupported attachment before creating the issue", async () => {
+    const p = makeProject("CK");
+    const { POST } = await import("@/app/api/issues/route");
+    const form = new FormData();
+    form.append("projectId", p.id);
+    form.append("title", "Not made");
+    form.append("files", new File(["<svg/>"], "drawing.svg", { type: "image/svg+xml" }));
+    const req = new NextRequest("http://localhost/api/issues", {
+      method: "POST",
+      body: form,
+      headers: { cookie: "cockpit_session=valid" },
+    });
+
+    const res = await POST(req);
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/Unsupported file type/);
+    const { loadIssues } = await import("@/server/issue-storage");
+    expect(loadIssues(p.id)).toEqual([]);
   });
 });
 

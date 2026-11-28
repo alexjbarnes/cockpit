@@ -2,7 +2,7 @@
 
 import { useCallback, useRef } from "react";
 
-export function ResizeHandle({ onResize }: { onResize: (delta: number) => void }) {
+export function ResizeHandle({ onResize, testId }: { onResize: (delta: number) => void; testId?: string }) {
   const dragging = useRef(false);
   const lastX = useRef(0);
 
@@ -35,5 +35,11 @@ export function ResizeHandle({ onResize }: { onResize: (delta: number) => void }
     [onResize],
   );
 
-  return <div onMouseDown={onMouseDown} className="w-1 shrink-0 cursor-col-resize bg-border hover:bg-primary/30 transition-colors" />;
+  return (
+    <div
+      onMouseDown={onMouseDown}
+      data-testid={testId}
+      className="w-1 shrink-0 cursor-col-resize bg-border hover:bg-primary/30 transition-colors"
+    />
+  );
 }

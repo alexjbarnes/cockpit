@@ -278,7 +278,7 @@ export const Sidebar = forwardRef<SidebarHandle>(function Sidebar(_props, ref) {
   const router = useRouter();
   const pathname = usePathname();
   const { subscribe, connected } = useWebSocket();
-  const { sidebarSections, cwd } = useShell();
+  const { sidebarSections, cwd, isWideDesktop } = useShell();
   const { settings } = useSettings();
   // Settings changed inside the modal apply here as soon as it closes.
   const [open, setOpen] = useState(false);
@@ -588,7 +588,8 @@ export const Sidebar = forwardRef<SidebarHandle>(function Sidebar(_props, ref) {
             <DynamicSections sections={sidebarSections} exclude={REVIEW_ADJACENT_SECTIONS} />
           </div>
 
-          {cwd && <SidebarFilesChanges cwd={cwd} />}
+          {/* From 1280px the panel is the session's right rail instead. */}
+          {!isWideDesktop && cwd && <SidebarFilesChanges cwd={cwd} />}
 
           {settings.reviewsEnabled && (
             <div className="hidden md:block">

@@ -797,13 +797,7 @@ export function createWebSocketHandler(
         }
 
         case "question:response": {
-          const pending = sessionManager.getPendingRequest(msg.sessionId, msg.requestId);
-          sessionManager.removePendingRequest(msg.sessionId, msg.requestId);
-          const originalQuestions = pending?.rawToolInput?.questions;
-          sessionManager.respondToPermission(msg.sessionId, msg.requestId, true, {
-            questions: originalQuestions || [],
-            answers: msg.answers,
-          });
+          sessionManager.answerQuestion(msg.sessionId, msg.requestId, msg.answers);
           break;
         }
 

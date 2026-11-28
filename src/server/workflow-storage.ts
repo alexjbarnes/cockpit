@@ -1,8 +1,9 @@
 // Workflows and their runs, on disk.
 //
 // A project has at most one workflow: for each of its statuses, what happens
-// to an issue there. Nothing (the status is not named), a queue for an agent,
-// an agent working on it by running a skill, or waiting for a person. The
+// to an issue there. Nothing (the status is not named), an agent working on it
+// by running a skill, or waiting for a person. An agent's status is also where
+// its issues wait: there is no separate queue status. The
 // workflow is either the project's own, kept in workflows.json keyed by
 // projectId, or a reusable one defined outside any project and selected by
 // several projects. Each run of an agent on an issue is kept in that issue's
@@ -90,6 +91,23 @@ function isReusableWorkflow(value: unknown): value is ReusableWorkflow {
   );
 }
 
+/** A stored workflow without its legacy queue rules. A queue used to be a
+ *  separate status a person moved an issue into before an agent worked it;
+ *  that status is dropped, and issues left in it are not moved, so nothing
+ *  starts on them by surprise. */
+function withoutQueues<T extends StoredWorkflow>(workflow: T): T {
+  let changed = false;
+  const statuses: Record<string, WorkflowStatusRule> = {};
+  for (const [status, rule] of Object.entries(workflow.statuses)) {
+    if ((rule as { kind?: unknown }).kind === "queue") {
+      changed = true;
+      continue;
+    }
+    statuses[status] = rule;
+  }
+  return changed ? { ...workflow, statuses } : workflow;
+}
+
 /** The whole file, both kinds. Unknown and legacy entries are dropped here,
  *  which also drops them from the next write. */
 function readWorkflowStore(): StoredWorkflow[] {
@@ -98,7 +116,7 @@ function readWorkflowStore(): StoredWorkflow[] {
   try {
     const parsed = JSON.parse(readFileSync(file, "utf-8")) as { workflows?: unknown[] };
     if (!Array.isArray(parsed.workflows)) return [];
-    return parsed.workflows.filter((entry): entry is StoredWorkflow => isWorkflow(entry) || isReusableWorkflow(entry));
+    return parsed.workflows.filter((entry): entry is StoredWorkflow => isWorkflow(entry) || isReusableWorkflow(entry)).map(withoutQueues);
   } catch {
     return [];
   }
@@ -185,36 +203,24 @@ export function ruleAt(workflow: Pick<Workflow, "statuses">, status: string): Wo
   return Object.hasOwn(workflow.statuses, status) ? workflow.statuses[status] : undefined;
 }
 
-/** A status an agent works issues in, with the queues that feed it. This is
- *  the unit the engine runs: the status is its identity. */
+/** A status an agent works issues in. This is the unit the engine runs: the
+ *  status is its identity, and it is where its issues wait for an agent too. */
 export interface AgentWork {
   workStatus: string;
-  queues: string[];
   rule: WorkflowAgentRule;
 }
 
 export function agentWork(workflow: Pick<Workflow, "statuses">): AgentWork[] {
   const out: AgentWork[] = [];
   for (const [status, rule] of Object.entries(workflow.statuses)) {
-    if (rule.kind !== "agent") continue;
-    const queues = Object.entries(workflow.statuses)
-      .filter(([, r]) => r.kind === "queue" && r.to === status)
-      .map(([name]) => name);
-    out.push({ workStatus: status, queues, rule });
+    if (rule.kind === "agent") out.push({ workStatus: status, rule });
   }
   return out;
 }
 
-/** The agent's work an issue in `status` belongs to: the status it is worked
- *  in, or a queue that feeds one. */
+/** The agent's work an issue in `status` belongs to. */
 export function workAt(workflow: Pick<Workflow, "statuses">, status: string): AgentWork | undefined {
-  return agentWork(workflow).find((w) => w.workStatus === status || w.queues.includes(status));
-}
-
-/** Where issues of this work wait for an agent: its queues, or the status
- *  itself when nothing feeds it. */
-export function waitingStatuses(work: AgentWork): string[] {
-  return work.queues.length > 0 ? work.queues : [work.workStatus];
+  return agentWork(workflow).find((w) => w.workStatus === status);
 }
 
 /** Every status a workflow names: the ones it gives a rule, and the ones those send issues to. */
@@ -222,8 +228,7 @@ export function workflowStatuses(workflow: Pick<Workflow, "statuses">): string[]
   const all = new Set<string>();
   for (const [status, rule] of Object.entries(workflow.statuses)) {
     all.add(status);
-    if (rule.kind === "queue") all.add(rule.to);
-    else if (rule.kind === "agent") for (const s of rule.next) all.add(s);
+    if (rule.kind === "agent") for (const s of rule.next) all.add(s);
     else for (const c of rule.next) all.add(c.status);
   }
   return [...all];
@@ -297,8 +302,6 @@ function rule(raw: unknown, status: string): WorkflowStatusRule {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail(`${label}: a status's rule is an object with a kind`);
   const r = raw as Record<string, unknown>;
 
-  if (r.kind === "queue") return { kind: "queue", to: text(r.to, `${label}: to (the status an agent works it in)`) };
-
   if (r.kind === "human") {
     if (r.review !== undefined && r.review !== null && r.review !== "" && r.review !== "plan") fail(`${label}: review must be "plan"`);
     if (r.next !== undefined && r.next !== null && !Array.isArray(r.next)) fail(`${label}: next must be a list`);
@@ -315,7 +318,7 @@ function rule(raw: unknown, status: string): WorkflowStatusRule {
     return human;
   }
 
-  if (r.kind !== "agent") fail(`${label}: kind must be "queue", "agent" or "human"`);
+  if (r.kind !== "agent") fail(`${label}: kind must be "agent" or "human"`);
   const skill = text(r.skill, `${label}: skill`);
   if (!SKILL_NAME.test(skill)) fail(`${label}: "${skill}" is not a skill name. A skill is named by its folder under .claude/skills.`);
   if (!Array.isArray(r.next)) fail(`${label}: next must be a list of statuses`);
@@ -374,15 +377,7 @@ function assertFits(statuses: Record<string, WorkflowStatusRule>): void {
   for (const [status, r] of Object.entries(statuses)) {
     const label = `"${status}"`;
     if (r.kind !== "human" && FINISHED.includes(status)) {
-      fail(`${label} is where an issue comes to rest, so it cannot be a queue or have an agent working in it.`);
-    }
-    if (r.kind === "queue") {
-      const to = Object.hasOwn(statuses, r.to) ? statuses[r.to] : undefined;
-      if (r.to === status) fail(`${label} is a queue that sends issues to itself.`);
-      if (to?.kind !== "agent") {
-        fail(`${label} is a queue for "${r.to}", but no agent works in "${r.to}". Say which skill an agent runs there first.`);
-      }
-      continue;
+      fail(`${label} is where an issue comes to rest, so no agent can work in it.`);
     }
     const targets = r.kind === "agent" ? r.next : r.next.map((c) => c.status);
     const seen = new Set<string>();
@@ -393,12 +388,6 @@ function assertFits(statuses: Record<string, WorkflowStatusRule>): void {
     }
     if (r.kind === "agent") {
       if (r.next.length === 0) fail(`${label}: an agent needs at least one status to move the issue to when it finishes.`);
-      for (const t of r.next) {
-        const there = Object.hasOwn(statuses, t) ? statuses[t] : undefined;
-        if (there?.kind === "queue" && there.to === status) {
-          fail(`${label} cannot move an issue to "${t}": that is its own queue, so the issue would come straight back.`);
-        }
-      }
       continue;
     }
     if (r.review === "plan") {
@@ -475,8 +464,7 @@ export function shapeWorkflow(project: Project, input: WorkflowInput, existing?:
         continue;
       }
       const shaped = rule(raw, status);
-      if (shaped.kind === "queue") statuses[status] = { kind: "queue", to: canon(shaped.to) };
-      else if (shaped.kind === "agent") statuses[status] = { ...shaped, next: shaped.next.map(canon) };
+      if (shaped.kind === "agent") statuses[status] = { ...shaped, next: shaped.next.map(canon) };
       else statuses[status] = { ...shaped, next: shaped.next.map((c) => ({ ...c, status: canon(c.status) })) };
     }
   }
@@ -599,8 +587,7 @@ export function shapeReusableWorkflow(input: ReusableWorkflowInput, existing?: R
         continue;
       }
       const shaped = rule(raw, status);
-      if (shaped.kind === "queue") statuses[status] = { kind: "queue", to: canon(shaped.to) };
-      else if (shaped.kind === "agent") statuses[status] = { ...shaped, next: shaped.next.map(canon) };
+      if (shaped.kind === "agent") statuses[status] = { ...shaped, next: shaped.next.map(canon) };
       else statuses[status] = { ...shaped, next: shaped.next.map((c) => ({ ...c, status: canon(c.status) })) };
     }
   }

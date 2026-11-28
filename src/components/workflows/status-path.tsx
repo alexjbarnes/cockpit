@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, ArrowRight, Bot, ChevronRight, CircleDashed, Clock, User } from "lucide-react";
+import { AlertTriangle, ArrowRight, Bot, ChevronRight, CircleDashed, User } from "lucide-react";
 import { describeProviderModel } from "@/lib/models";
 import { cn } from "@/lib/utils";
 import { agentSummary, ruleProblem, type StatusRow, trackStops } from "@/lib/workflow-display";
@@ -10,7 +10,7 @@ import { StatusName } from "./status-select";
 type Rules = Record<string, WorkflowStatusRule>;
 
 function Mark({ rule }: { rule: WorkflowStatusRule | undefined }) {
-  const Icon = !rule ? CircleDashed : rule.kind === "queue" ? Clock : rule.kind === "agent" ? Bot : User;
+  const Icon = !rule ? CircleDashed : rule.kind === "agent" ? Bot : User;
   return (
     <span
       className={cn(
@@ -37,8 +37,8 @@ function Then({ label, status }: { label: string; status: string }) {
 
 /**
  * A project's workflow drawn as its board reads: every status in board order,
- * and what happens to an issue at each. Nothing, it queues for an agent, an
- * agent runs a skill on it, or it waits for you. A status opens when pressed.
+ * and what happens to an issue at each. Nothing, an agent runs a skill on it,
+ * or it waits for you. A status opens when pressed.
  */
 export function StatusPath({
   rows,
@@ -80,22 +80,9 @@ export function StatusPath({
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <StatusName name={status} className={cn("text-sm", rule ? "font-semibold" : "font-medium")} />
                     <span className="text-xs text-muted-foreground">
-                      {!rule
-                        ? "Nothing happens here"
-                        : rule.kind === "queue"
-                          ? "A queue"
-                          : rule.kind === "agent"
-                            ? "An agent works on it"
-                            : "Waits for you"}
+                      {!rule ? "Nothing happens here" : rule.kind === "agent" ? "An agent works on it" : "Waits for you"}
                     </span>
                   </div>
-
-                  {rule?.kind === "queue" && rule.to && (
-                    <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
-                      Issues wait here until an agent is free, then move to
-                      <StatusName name={rule.to} className="font-medium text-foreground" />
-                    </div>
-                  )}
 
                   {rule?.kind === "agent" && rule.skill && !missing && (
                     <p className="mt-1 truncate text-xs text-muted-foreground">

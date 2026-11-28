@@ -86,14 +86,16 @@ test("a session that enters a worktree keeps its conversation and goes on replyi
     await expect(page.getByTestId("worktree-tag")).toContainText("repo-feature");
     writeFileSync(path.join(worktree, "feature.txt"), "made in the worktree\n");
     await openSidebarFiles(page);
-    await expect(page.getByRole("treeitem", { name: "feature.txt" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("session-right-panel").getByRole("treeitem", { name: "feature.txt" })).toBeVisible({ timeout: 30_000 });
 
     // A reload keeps the view in the worktree. The last reported cwd is stored
     // with the session, so the tag and the file tree do not fall back to the
     // original checkout while no hook is arriving to say where the CLI is.
     await page.reload();
     await expect(page.getByTestId("worktree-tag")).toContainText("repo-feature", { timeout: 15_000 });
-    await expect(page.getByRole("treeitem", { name: "feature.txt" })).toBeVisible({ timeout: 30_000 });
+    // The right rail is where the tree lives; reopen it if the reload left it closed.
+    await openSidebarFiles(page);
+    await expect(page.getByTestId("session-right-panel").getByRole("treeitem", { name: "feature.txt" })).toBeVisible({ timeout: 30_000 });
 
     harness.mock.setScript([{ events: second }]);
     await send(page, "still there?");

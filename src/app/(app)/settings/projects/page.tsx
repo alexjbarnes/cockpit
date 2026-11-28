@@ -64,8 +64,7 @@ function statusesNamedBy(rules: Record<string, WorkflowStatusRule>): Set<string>
   const names = new Set<string>();
   for (const [status, rule] of Object.entries(rules)) {
     names.add(status);
-    if (rule.kind === "queue") names.add(rule.to);
-    else if (rule.kind === "agent") for (const target of rule.next) names.add(target);
+    if (rule.kind === "agent") for (const target of rule.next) names.add(target);
     else for (const choice of rule.next) names.add(choice.status);
   }
   return names;

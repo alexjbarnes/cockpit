@@ -1,13 +1,20 @@
 "use client";
 
-import { Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Loader2, Paperclip, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { resolveProjectStatuses } from "@/lib/issue-display";
 import type { Issue, Project } from "@/types";
 
 const SELECT_CLASS = "rounded-md border bg-background px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
+
+/** Where a new issue lands unless the person chooses otherwise. */
+function initialStatus(project?: Project): string {
+  const names = resolveProjectStatuses(project).map((status) => status.name);
+  return names.includes("Backlog") ? "Backlog" : (names[0] ?? "Backlog");
+}
 
 /** Creating an issue from either list: the Issues page and the session
  *  header's modal. Shared so the two cannot drift. */
@@ -25,19 +32,39 @@ export function NewIssueDialog({
   onCreated: (issue: Issue) => void;
 }) {
   const [projectId, setProjectId] = useState(defaultProjectId);
+  const [status, setStatus] = useState("Backlog");
+  const [priority, setPriority] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [images, setImages] = useState<File[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (open) {
-      setProjectId(defaultProjectId || projects[0]?.id || "");
+      const id = defaultProjectId || projects[0]?.id || "";
+      setProjectId(id);
+      setStatus(initialStatus(projects.find((project) => project.id === id)));
+      setPriority("");
       setTitle("");
       setDescription("");
+      setImages([]);
       setError(null);
     }
   }, [open, defaultProjectId, projects]);
+
+  function addImages(files: File[]): void {
+    if (files.length === 0) return;
+    if (images.length + files.length > 10) {
+      setError("Attach at most 10 images");
+      return;
+    }
+    setImages([...images, ...files]);
+    setError(null);
+  }
+
+  const statusOptions = resolveProjectStatuses(projects.find((project) => project.id === projectId)).map((entry) => entry.name);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -45,11 +72,14 @@ export function NewIssueDialog({
     setSaving(true);
     setError(null);
     try {
-      const res = await fetch("/api/issues", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ projectId, title: title.trim(), description: description.trim() || undefined }),
-      });
+      const form = new FormData();
+      form.append("projectId", projectId);
+      form.append("title", title.trim());
+      form.append("status", status);
+      if (priority) form.append("priority", priority);
+      if (description.trim()) form.append("description", description.trim());
+      for (const image of images) form.append("files", image, image.name);
+      const res = await fetch("/api/issues", { method: "POST", body: form });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "Failed to create issue");
@@ -78,7 +108,10 @@ export function NewIssueDialog({
               <label className="text-sm font-medium">Project</label>
               <select
                 value={projectId}
-                onChange={(e) => setProjectId(e.target.value)}
+                onChange={(e) => {
+                  setProjectId(e.target.value);
+                  setStatus(initialStatus(projects.find((project) => project.id === e.target.value)));
+                }}
                 data-testid="new-issue-project"
                 className={`w-full ${SELECT_CLASS}`}
               >
@@ -88,6 +121,38 @@ export function NewIssueDialog({
                   </option>
                 ))}
               </select>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-sm font-medium">Status</label>
+                <select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value)}
+                  data-testid="new-issue-status"
+                  className={`w-full ${SELECT_CLASS}`}
+                >
+                  {statusOptions.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-sm font-medium">Priority</label>
+                <select
+                  value={priority}
+                  onChange={(e) => setPriority(e.target.value)}
+                  data-testid="new-issue-priority"
+                  className={`w-full ${SELECT_CLASS}`}
+                >
+                  <option value="">No priority</option>
+                  <option value="1">Urgent</option>
+                  <option value="2">High</option>
+                  <option value="3">Medium</option>
+                  <option value="4">Low</option>
+                </select>
+              </div>
             </div>
             <div className="space-y-1.5">
               <label className="text-sm font-medium">Title</label>
@@ -105,10 +170,56 @@ export function NewIssueDialog({
               <textarea
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="Markdown supported"
+                onPaste={(e) => {
+                  const pasted = Array.from(e.clipboardData.files).filter((file) => file.type.startsWith("image/"));
+                  if (pasted.length === 0) return;
+                  e.preventDefault();
+                  addImages(pasted);
+                }}
+                placeholder="Markdown supported. You can also paste an image here."
                 data-testid="new-issue-description"
                 className="w-full min-h-[100px] rounded-md border bg-background px-3 py-2 text-sm resize-y focus:outline-none focus:ring-2 focus:ring-ring"
               />
+            </div>
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button type="button" size="sm" variant="outline" onClick={() => fileInput.current?.click()} data-testid="new-issue-attach">
+                  <Paperclip className="mr-1 h-3.5 w-3.5" />
+                  Attach image
+                </Button>
+                <span className="text-xs text-muted-foreground">PNG, JPEG, GIF or WebP. You can also paste one into the description.</span>
+              </div>
+              <input
+                ref={fileInput}
+                type="file"
+                accept="image/png,image/jpeg,image/gif,image/webp"
+                multiple
+                className="hidden"
+                data-testid="new-issue-images"
+                onChange={(e) => {
+                  const picked = Array.from(e.target.files ?? []).filter((file) => file.type.startsWith("image/"));
+                  e.target.value = "";
+                  addImages(picked);
+                }}
+              />
+              {images.length > 0 && (
+                <ul className="space-y-1" data-testid="new-issue-image-list">
+                  {images.map((file, index) => (
+                    <li key={`${file.name}-${file.size}-${index}`} className="flex items-center gap-2 rounded border px-2 py-1 text-xs">
+                      <Paperclip className="h-3 w-3 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate">{file.name}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${file.name}`}
+                        onClick={() => setImages(images.filter((_, i) => i !== index))}
+                        className="shrink-0 text-muted-foreground hover:text-destructive"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
             {error && <p className="text-sm text-destructive">{error}</p>}
             <div className="flex justify-end gap-2 pt-1">

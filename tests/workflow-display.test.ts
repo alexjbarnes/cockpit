@@ -8,7 +8,8 @@ import {
   infoForStatus,
   issueFlows,
   newRule,
-  queuesFor,
+  orderByWorkflow,
+  questionTexts,
   ruleProblem,
   type StatusInfo,
   statusRows,
@@ -19,24 +20,24 @@ import {
   trackPosition,
   trackStops,
   type WorkflowActivityView,
+  workflowStepOrder,
 } from "@/lib/workflow-display";
 import type { WorkflowStatusRule } from "@/types";
 
 const RULES: Record<string, WorkflowStatusRule> = {
-  "Refine Ready": { kind: "queue", to: "Refining" },
   Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review", "Needs Detail"], thinkingLevel: "high" },
   "Plan Review": {
     kind: "human",
     review: "plan",
     next: [
-      { status: "Implementation Ready", label: "Approve", role: "approve" },
-      { status: "Refine Ready", label: "Send back", role: "sendBack" },
+      { status: "Implementation", label: "Approve", role: "approve" },
+      { status: "Refining", label: "Send back", role: "sendBack" },
     ],
   },
-  "Implementation Ready": { kind: "agent", skill: "implement-issue", next: ["Code Review"] },
+  Implementation: { kind: "agent", skill: "implement-issue", next: ["Code Review"] },
   "Code Review": { kind: "human", next: [{ status: "Accepted", label: "Accept" }] },
 };
-const ORDER = ["Backlog", "Refine Ready", "Refining", "Plan Review", "Implementation Ready", "Code Review", "Done"];
+const ORDER = ["Backlog", "Refining", "Plan Review", "Implementation", "Code Review", "Accepted", "Done"];
 
 function activity(over: Partial<WorkflowActivityView> = {}): WorkflowActivityView {
   return { enabled: true, paused: false, slots: { used: 1, max: 2 }, running: [], queued: [], waiting: [], attention: [], ...over };
@@ -54,19 +55,67 @@ describe("an issue's state", () => {
   it("is read from the activity, and what needs a person wins", () => {
     const flows = issueFlows(
       activity({
-        queued: [row("CK-1", "Refine Ready", "plan-issue"), row("CK-4", "Refine Ready", "plan-issue")],
+        queued: [row("CK-1", "Refining", "plan-issue"), row("CK-4", "Refining", "plan-issue")],
         running: [{ ...row("CK-2", "Refining", "plan-issue"), runId: "r", sessionId: "s2", startedAt: 5 }],
         waiting: [row("CK-3", "Plan Review")],
         // Held and still listed as queued for a moment.
-        attention: [{ ...row("CK-4", "Refine Ready", "plan-issue"), reason: "It broke", at: 9 }],
+        attention: [{ ...row("CK-4", "Refining", "plan-issue"), reason: "It broke", at: 9 }],
       }),
     );
-    expect(flows.get("CK-1")).toEqual({ state: "queued", status: "Refine Ready", skill: "plan-issue" });
+    expect(flows.get("CK-1")).toEqual({ state: "queued", status: "Refining", skill: "plan-issue" });
     expect(flows.get("CK-2")).toEqual({ state: "running", status: "Refining", skill: "plan-issue", sessionId: "s2", startedAt: 5 });
     expect(flows.get("CK-3")).toEqual({ state: "yours", status: "Plan Review" });
-    expect(flows.get("CK-4")).toEqual({ state: "attention", status: "Refine Ready", skill: "plan-issue", reason: "It broke" });
+    expect(flows.get("CK-4")).toEqual({ state: "attention", status: "Refining", skill: "plan-issue", reason: "It broke" });
     expect(issueFlows(null).size).toBe(0);
     expect(issueFlows(undefined).size).toBe(0);
+  });
+});
+
+describe("an issue that is asking, or queued while paused", () => {
+  const asking = { ...row("CK-2", "Refining", "plan-issue"), runId: "r", sessionId: "s2", question: "Which one?", at: 3 };
+
+  it("reads asking over running, and holds it below attention", () => {
+    const running = { ...row("CK-2", "Refining", "plan-issue"), runId: "r", sessionId: "s2", startedAt: 5 };
+    const flows = issueFlows(
+      activity({
+        running: [running],
+        asking: [asking, { ...asking, issueKey: "CK-3" }],
+        attention: [{ ...row("CK-3", "Refining", "plan-issue"), reason: "It broke", at: 9 }],
+      }),
+    );
+    expect(flows.get("CK-2")).toEqual({
+      state: "asking",
+      status: "Refining",
+      skill: "plan-issue",
+      sessionId: "s2",
+      question: "Which one?",
+    });
+    expect(flows.get("CK-3")?.state).toBe("attention");
+  });
+
+  it("marks a queued issue as paused only when the engine is", () => {
+    const queued = [row("CK-1", "Refining", "plan-issue")];
+    expect(issueFlows(activity({ queued, paused: true })).get("CK-1")).toEqual({
+      state: "queued",
+      status: "Refining",
+      skill: "plan-issue",
+      paused: true,
+    });
+    expect(issueFlows(activity({ queued })).get("CK-1")).not.toHaveProperty("paused");
+  });
+});
+
+describe("the questions in an AskUserQuestion input", () => {
+  it("lists their texts, and is empty for anything else", () => {
+    expect(questionTexts(JSON.stringify({ questions: [{ question: "One?" }, { question: "Two?" }, { header: "x" }, null] }))).toEqual([
+      "One?",
+      "Two?",
+    ]);
+    expect(questionTexts("{}")).toEqual([]);
+    expect(questionTexts('{"questions":"no"}')).toEqual([]);
+    expect(questionTexts("null")).toEqual([]);
+    expect(questionTexts("not json")).toEqual([]);
+    expect(questionTexts("")).toEqual([]);
   });
 });
 
@@ -82,21 +131,23 @@ describe("how long something took", () => {
 });
 
 describe("what a status heading says", () => {
-  const queue: StatusInfo = { status: "Refine Ready", kind: "queue", to: "Refining", skill: "plan-issue" };
   const agent: StatusInfo = { status: "Refining", kind: "agent", skill: "plan-issue" };
   const yours: StatusInfo = { status: "Plan Review", kind: "human", review: "plan" };
 
   it("is the project's own, or shared only when every project agrees", () => {
     const statuses = {
-      p1: [queue, agent, yours],
-      p2: [queue, { ...agent, skill: "other-plan" }, { status: "Plan Review", kind: "agent" as const, skill: "x" }],
+      p1: [agent, yours],
+      p2: [
+        { ...agent, skill: "other-plan" },
+        { status: "Plan Review", kind: "agent" as const, skill: "x" },
+      ],
     };
     expect(infoForStatus(statuses, "Refining", "p1")).toEqual(agent);
     expect(infoForStatus(statuses, "Refining", "p2")?.skill).toBe("other-plan");
     expect(infoForStatus(statuses, "Backlog", "p1")).toBeUndefined();
     expect(infoForStatus(statuses, "Refining", "nope")).toBeUndefined();
     // Across projects: the same everywhere, or nothing.
-    expect(infoForStatus(statuses, "Refine Ready")).toEqual(queue);
+    expect(infoForStatus({ p1: [yours], p2: [yours] }, "Plan Review")).toEqual(yours);
     expect(infoForStatus(statuses, "Refining")).toBeUndefined();
     expect(infoForStatus(statuses, "Plan Review")).toBeUndefined();
     expect(infoForStatus(statuses, "Backlog")).toBeUndefined();
@@ -104,14 +155,11 @@ describe("what a status heading says", () => {
   });
 
   it("is a word or two, with the whole of it for a tooltip", () => {
-    expect(statusTag(queue)).toBe("Queue");
     expect(statusTag(agent)).toBe("plan-issue");
     expect(statusTag({ status: "X", kind: "agent" })).toBe("Agent");
     expect(statusTag(yours)).toBe("Yours");
-    expect(statusTagTitle(queue)).toBe('Issues here wait for an agent, then move to "Refining"');
     expect(statusTagTitle(agent)).toBe('An agent runs the "plan-issue" skill on issues here');
     expect(statusTagTitle({ ...agent, missing: true })).toContain('there is no "plan-issue" skill in the repo, so nothing starts');
-    expect(statusTagTitle({ ...queue, missing: true })).toContain("so nothing starts");
     expect(statusTagTitle(yours)).toBe("Issues here wait for you to review the plan");
     expect(statusTagTitle({ status: "Code Review", kind: "human" })).toBe("Issues here wait for you");
   });
@@ -122,11 +170,11 @@ describe("the workflow page's rows", () => {
     const rows = statusRows({ ...RULES, Triage: { kind: "human", next: [] } }, ORDER);
     expect(rows.map((r) => [r.status, r.rule?.kind])).toEqual([
       ["Backlog", undefined],
-      ["Refine Ready", "queue"],
       ["Refining", "agent"],
       ["Plan Review", "human"],
-      ["Implementation Ready", "agent"],
+      ["Implementation", "agent"],
       ["Code Review", "human"],
+      ["Accepted", undefined],
       ["Done", undefined],
       ["Triage", "human"],
     ]);
@@ -134,10 +182,8 @@ describe("the workflow page's rows", () => {
     expect(statusRows(RULES, ["toString"])[0]).toEqual({ status: "toString", rule: undefined });
   });
 
-  it("know where an agent works and what queues for it", () => {
-    expect(agentStatuses(RULES)).toEqual(["Refining", "Implementation Ready"]);
-    expect(queuesFor(RULES, "Refining")).toEqual(["Refine Ready"]);
-    expect(queuesFor(RULES, "Implementation Ready")).toEqual([]);
+  it("know where an agent works", () => {
+    expect(agentStatuses(RULES)).toEqual(["Refining", "Implementation"]);
   });
 
   it("sum up an agent in a few words", () => {
@@ -151,7 +197,6 @@ describe("the workflow page's rows", () => {
   });
 
   it("start a rule of each kind blank", () => {
-    expect(newRule("queue")).toEqual({ kind: "queue", to: "" });
     expect(newRule("human")).toEqual({ kind: "human", next: [] });
     expect(newRule("agent")).toEqual({ kind: "agent", skill: "", next: [""], permission: "bypass" });
   });
@@ -159,19 +204,42 @@ describe("the workflow page's rows", () => {
   it("say what a rule still needs before it can be saved", () => {
     const rules: Record<string, WorkflowStatusRule> = {
       ...RULES,
-      Q1: { kind: "queue", to: "" },
-      Q2: { kind: "queue", to: "Plan Review" },
       A1: { kind: "agent", skill: "", next: ["Done"] },
       A2: { kind: "agent", skill: "s", next: [""] },
       H1: { kind: "human", review: "plan", next: [{ status: "Done", label: "Approve", role: "approve" }] },
       H2: { kind: "human", next: [] },
     };
-    expect(ruleProblem(rules, "Q1")).toMatch(/Choose the status an agent works/);
-    expect(ruleProblem(rules, "Q2")).toMatch(/No agent works in "Plan Review" yet/);
     expect(ruleProblem(rules, "A1")).toMatch(/Choose the skill/);
     expect(ruleProblem(rules, "A2")).toMatch(/Choose where the issue goes/);
     expect(ruleProblem(rules, "H1")).toMatch(/approving and where sending back/);
-    for (const fine of ["H2", "Refine Ready", "Refining", "Plan Review", "Backlog"]) expect(ruleProblem(rules, fine), fine).toBeUndefined();
+    for (const fine of ["H2", "Refining", "Plan Review", "Backlog"]) expect(ruleProblem(rules, fine), fine).toBeUndefined();
+  });
+});
+
+describe("the workflow's own order", () => {
+  it("follows each step's primary outcome, not its send-backs", () => {
+    expect(workflowStepOrder(RULES)).toEqual(["Refining", "Plan Review", "Implementation", "Code Review"]);
+  });
+
+  it("keeps columns the workflow does not use in their order around its steps", () => {
+    const columns = ["Backlog", "Needs Detail", "Refining", "Plan Review", "Implementation", "Validation", "Code Review", "Done"].map(
+      (name) => ({ name }),
+    );
+    expect(orderByWorkflow(columns, RULES).map((c) => c.name)).toEqual([
+      "Backlog",
+      "Needs Detail",
+      "Refining",
+      "Plan Review",
+      "Implementation",
+      "Code Review",
+      "Validation",
+      "Done",
+    ]);
+  });
+
+  it("leaves the columns alone when the workflow has no steps", () => {
+    const columns = [{ name: "Backlog" }, { name: "Done" }];
+    expect(orderByWorkflow(columns, {})).toEqual(columns);
   });
 });
 
@@ -182,7 +250,7 @@ describe("an issue's progress", () => {
     expect(stops).toEqual([
       { status: "Refining", kind: "agent", skill: "plan-issue" },
       { status: "Plan Review", kind: "human", review: "plan" },
-      { status: "Implementation Ready", kind: "agent", skill: "implement-issue" },
+      { status: "Implementation", kind: "agent", skill: "implement-issue" },
       { status: "Code Review", kind: "human" },
     ]);
     expect(stops.map(stopSummary)).toEqual([
@@ -193,13 +261,12 @@ describe("an issue's progress", () => {
     ]);
   });
 
-  it("puts an issue in a queue at the stop it waits for", () => {
-    expect(trackPosition(stops, RULES, "Refine Ready")).toBe(0);
-    expect(trackPosition(stops, RULES, "Refining")).toBe(0);
-    expect(trackPosition(stops, RULES, "Plan Review")).toBe(1);
-    expect(trackPosition(stops, RULES, "Code Review")).toBe(3);
-    expect(trackPosition(stops, RULES, "Backlog")).toBe(-1);
-    expect(trackPosition(stops, RULES, "Done")).toBe(-1);
+  it("puts an issue at the stop its status is", () => {
+    expect(trackPosition(stops, "Refining")).toBe(0);
+    expect(trackPosition(stops, "Plan Review")).toBe(1);
+    expect(trackPosition(stops, "Code Review")).toBe(3);
+    expect(trackPosition(stops, "Backlog")).toBe(-1);
+    expect(trackPosition(stops, "Done")).toBe(-1);
   });
 
   it("marks what is behind, here and ahead", () => {

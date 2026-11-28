@@ -5,6 +5,7 @@ import { FileTree, useFileTree } from "@pierre/trees/react";
 import type { CSSProperties } from "react";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { newlySelectedPath } from "@/lib/session-tree";
+import { cn } from "@/lib/utils";
 
 export type SessionTreeMode = "changes" | "files" | "picker";
 
@@ -19,6 +20,9 @@ interface SessionFileTreeProps {
   /** Override the sidebar's height when the tree is inside a dialog. */
   height?: string | number;
   testId?: string;
+  /** Take the height of the flex column this sits in, rather than the
+   *  sidebar's fixed height. The parent must give it a definite height. */
+  fill?: boolean;
   /** Called with the relative paths of the directories currently expanded.
    *  The Files view uses this to watch only what it is showing. */
   onExpandedDirsChange?: (dirs: readonly string[]) => void;
@@ -69,6 +73,7 @@ export function SessionFileTree({
   onOpen,
   height,
   testId,
+  fill,
   onExpandedDirsChange,
 }: SessionFileTreeProps) {
   const preparedInput = useMemo(() => prepareFileTreeInput(paths), [paths]);
@@ -157,8 +162,8 @@ export function SessionFileTree({
   return (
     <FileTree
       model={model}
-      className="w-full min-w-0 text-xs"
-      style={{ height: height ?? DEFAULT_HEIGHT, ...TREE_STYLE }}
+      className={cn("w-full min-w-0 text-xs", fill && "flex-1 min-h-0")}
+      style={fill ? TREE_STYLE : { height: height ?? DEFAULT_HEIGHT, ...TREE_STYLE }}
       data-testid={testId ?? `sidebar-files-changes-tree-${mode}`}
     />
   );

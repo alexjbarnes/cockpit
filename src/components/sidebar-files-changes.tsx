@@ -10,14 +10,13 @@ import { SessionFileTree } from "@/components/session-file-tree";
 import { SidebarSection } from "@/components/sidebar-section";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Segmented } from "@/components/ui/segmented";
+import { type GitStatus, useGitStatus } from "@/hooks/use-git-status";
 import { useWebSocket } from "@/hooks/use-websocket";
 import { absolutePath, changeDecoration, type SessionPathListing, toTreeGitStatus } from "@/lib/session-tree";
+import { cn } from "@/lib/utils";
 
 const VIEW_KEY = "cockpit_sidebar_files_changes_view";
 const DEBOUNCE_MS = 800;
-/** Git is polled rather than pushed: a watcher over a large folder is the very
- *  thing this panel used to make expensive. */
-const GIT_POLL_MS = 5_000;
 
 /** Children fetched per folder, folded into one listing for the tree. */
 function mergeListing(prev: SessionPathListing, next: SessionPathListing): SessionPathListing {
@@ -29,18 +28,6 @@ function mergeListing(prev: SessionPathListing, next: SessionPathListing): Sessi
 }
 
 type View = "changes" | "files";
-
-interface GitFileChange {
-  path: string;
-  status: string;
-  additions: number;
-  deletions: number;
-}
-
-interface GitStatus {
-  branch: string;
-  files: GitFileChange[];
-}
 
 const LEGEND = [
   { glyph: "M", colour: "text-yellow-500", label: "Modified", description: "Tracked file with uncommitted changes." },
@@ -73,21 +60,47 @@ function Spinner() {
 }
 
 /**
- * The session sidebar's Files & changes panel. One section, two views: git
- * status for the session's directory, or every file in it, both drawn by the
- * same file tree. The chosen view is remembered.
+ * The left sidebar's Files & changes section, used below the wide-desktop
+ * breakpoint and on a phone. It keeps the collapsed header's changed-file
+ * badge live, so the git status is fetched here and handed to the panel.
  */
 export function SidebarFilesChanges({ cwd }: { cwd: string }) {
-  const pathname = usePathname();
+  const { status, error, loading } = useGitStatus(cwd);
+  return (
+    <SidebarSection
+      id="files-changes"
+      title="Files & changes"
+      badge={status && status.files.length > 0 ? String(status.files.length) : undefined}
+      defaultOpen={false}
+    >
+      <FilesChangesPanel cwd={cwd} status={status} error={error} loading={loading} />
+    </SidebarSection>
+  );
+}
+
+/**
+ * The Files & changes body, shared by the sidebar section and the right rail.
+ * Two views: git status for the session's directory, or every file in it, both
+ * drawn by the same file tree. The chosen view is remembered. `fill` makes the
+ * tree take the height its parent gives it instead of the sidebar's fixed one.
+ */
+export function FilesChangesPanel({
+  cwd,
+  status,
+  error: statusError,
+  loading: statusLoading,
+  fill,
+}: {
+  cwd: string;
+  status: GitStatus | null;
+  error: string | null;
+  loading: boolean;
+  fill?: boolean;
+}) {
   const { tabActions, closeSidebar } = useShell();
   const [view, setView] = useState<View>("changes");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
-  const [status, setStatus] = useState<GitStatus | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
-  const [statusLoading, setStatusLoading] = useState(true);
-  const cwdRef = useRef(cwd);
-  cwdRef.current = cwd;
 
   useEffect(() => {
     setView(storedView());
@@ -100,47 +113,6 @@ export function SidebarFilesChanges({ cwd }: { cwd: string }) {
       // storage unavailable: the choice lasts as long as this page does
     }
   }, [view]);
-
-  const fetchStatus = useCallback(() => {
-    // fs_changed fires for every watched session and a session switch can
-    // leave an older request in flight; a late answer must not replace the
-    // current directory's status.
-    const target = cwdRef.current;
-    fetch(`/api/git/status?cwd=${encodeURIComponent(target)}`)
-      .then((res) => {
-        if (!res.ok) throw new Error("Not a git repository");
-        return res.json() as Promise<GitStatus>;
-      })
-      .then((data) => {
-        if (cwdRef.current !== target) return;
-        setStatus(data);
-        setStatusError(null);
-      })
-      .catch((err: unknown) => {
-        if (cwdRef.current !== target) return;
-        setStatus(null);
-        setStatusError(err instanceof Error ? err.message : "Failed to load");
-      })
-      .finally(() => {
-        if (cwdRef.current === target) setStatusLoading(false);
-      });
-  }, []);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: cwd and pathname are the triggers; the fetch reads them through cwdRef
-  useEffect(() => {
-    setStatusLoading(true);
-    fetchStatus();
-  }, [cwd, pathname, fetchStatus]);
-
-  // Git is the source of truth for changes, so the panel asks it directly.
-  // Polling only while the page is visible keeps a session the user has left
-  // from costing a `git status` every few seconds.
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") fetchStatus();
-    }, GIT_POLL_MS);
-    return () => clearInterval(timer);
-  }, [fetchStatus]);
 
   const changedPaths = useMemo(() => status?.files.map((file) => file.path) ?? [], [status]);
 
@@ -185,24 +157,9 @@ export function SidebarFilesChanges({ cwd }: { cwd: string }) {
   const totalDeleted = (status?.files ?? []).reduce((sum, file) => sum + file.deletions, 0);
 
   return (
-    <>
-      <SidebarSection
-        id="files-changes"
-        title="Files & changes"
-        badge={status && status.files.length > 0 ? String(status.files.length) : undefined}
-        defaultOpen={false}
-        actions={
-          <button
-            type="button"
-            onClick={() => setPickerOpen(true)}
-            title="Open file"
-            className="flex items-center justify-center rounded p-0.5 text-muted-foreground hover:bg-accent"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        }
-      >
-        <div className="flex items-center gap-2 border-b px-3 py-2">
+    <div data-testid="files-changes-panel" className={cn("flex min-h-0 flex-col", fill && "flex-1")}>
+      <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
+        <div className="min-w-0 flex-1">
           <Segmented
             value={view}
             options={[
@@ -215,25 +172,34 @@ export function SidebarFilesChanges({ cwd }: { cwd: string }) {
             variant="track"
           />
         </div>
+        <button
+          type="button"
+          onClick={() => setPickerOpen(true)}
+          title="Open file"
+          className="flex shrink-0 items-center justify-center rounded p-1 text-muted-foreground hover:bg-accent"
+        >
+          <Plus className="h-3.5 w-3.5" />
+        </button>
+      </div>
 
-        {view === "changes" ? (
-          <ChangesBody
-            status={status}
-            error={statusError}
-            loading={statusLoading}
-            paths={changedPaths}
-            gitStatus={gitStatus}
-            decorations={decorations}
-            onOpen={openPath}
-            onOpenChanges={() => tabActions?.openChanges()}
-            onOpenLegend={() => setLegendOpen(true)}
-            totalAdded={totalAdded}
-            totalDeleted={totalDeleted}
-          />
-        ) : (
-          <FilesBody cwd={cwd} deletedPaths={deletedPaths} gitStatus={gitStatus} decorations={decorations} onOpen={openPath} />
-        )}
-      </SidebarSection>
+      {view === "changes" ? (
+        <ChangesBody
+          fill={fill}
+          status={status}
+          error={statusError}
+          loading={statusLoading}
+          paths={changedPaths}
+          gitStatus={gitStatus}
+          decorations={decorations}
+          onOpen={openPath}
+          onOpenChanges={() => tabActions?.openChanges()}
+          onOpenLegend={() => setLegendOpen(true)}
+          totalAdded={totalAdded}
+          totalDeleted={totalDeleted}
+        />
+      ) : (
+        <FilesBody fill={fill} cwd={cwd} deletedPaths={deletedPaths} gitStatus={gitStatus} decorations={decorations} onOpen={openPath} />
+      )}
 
       <Dialog open={legendOpen} onOpenChange={setLegendOpen}>
         <DialogContent className="sm:max-w-md" data-testid="sidebar-changes-legend-dialog">
@@ -261,11 +227,12 @@ export function SidebarFilesChanges({ cwd }: { cwd: string }) {
           <FilePicker startPath={cwd} onSelect={openPickedFile} onCancel={() => setPickerOpen(false)} />
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }
 
 function ChangesBody({
+  fill,
   status,
   error,
   loading,
@@ -278,6 +245,7 @@ function ChangesBody({
   totalAdded,
   totalDeleted,
 }: {
+  fill?: boolean;
   status: GitStatus | null;
   error: string | null;
   loading: boolean;
@@ -295,8 +263,8 @@ function ChangesBody({
   if (paths.length === 0) return <p className="px-3 py-3 text-sm text-muted-foreground">Working tree clean</p>;
 
   return (
-    <>
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-1.5 text-xs text-muted-foreground">
+    <div className={cn("flex min-h-0 flex-col", fill && "flex-1")}>
+      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-1.5 text-xs text-muted-foreground">
         {status?.branch && (
           <>
             <span>Branch:</span>
@@ -321,18 +289,20 @@ function ChangesBody({
           <ExternalLink className="h-3 w-3" />
         </button>
       </div>
-      <SessionFileTree mode="changes" paths={paths} gitStatus={gitStatus} decorations={decorations} onOpen={onOpen} />
-    </>
+      <SessionFileTree mode="changes" fill={fill} paths={paths} gitStatus={gitStatus} decorations={decorations} onOpen={onOpen} />
+    </div>
   );
 }
 
 function FilesBody({
+  fill,
   cwd,
   deletedPaths,
   gitStatus,
   decorations,
   onOpen,
 }: {
+  fill?: boolean;
   cwd: string;
   deletedPaths: ReadonlySet<string>;
   gitStatus: readonly GitStatusEntry[];
@@ -457,9 +427,10 @@ function FilesBody({
   if (paths.length === 0) return <p className="px-3 py-3 text-sm text-muted-foreground">Empty directory</p>;
 
   return (
-    <>
+    <div className={cn("flex min-h-0 flex-col", fill && "flex-1")}>
       <SessionFileTree
         mode="files"
+        fill={fill}
         paths={paths}
         gitStatus={filesGitStatus}
         decorations={decorations}
@@ -467,8 +438,10 @@ function FilesBody({
         onExpandedDirsChange={onExpandedDirsChange}
       />
       {listing?.truncated && (
-        <p className="border-t px-3 py-1.5 text-[10px] text-muted-foreground">Showing the first {paths.length.toLocaleString()} files.</p>
+        <p className="shrink-0 border-t px-3 py-1.5 text-[10px] text-muted-foreground">
+          Showing the first {paths.length.toLocaleString()} files.
+        </p>
       )}
-    </>
+    </div>
   );
 }

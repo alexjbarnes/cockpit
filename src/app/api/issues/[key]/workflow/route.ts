@@ -2,10 +2,11 @@ import { existsSync } from "node:fs";
 import { type NextRequest, NextResponse } from "next/server";
 import { resolveProjectStatuses } from "@/lib/issue-display";
 import { validateSession } from "@/server/auth";
+import { getDefaults } from "@/server/defaults";
 import { getIssue, getProject } from "@/server/issue-storage";
 import { getWorkflowEngine } from "@/server/singleton";
 import { hasWorkflowSkill } from "@/server/skills";
-import { agentWork, loadWorkflowRuns, projectRunsWorkflow, workAt, workflowForProject } from "@/server/workflow-storage";
+import { agentWork, loadWorkflowRuns, projectRunsWorkflow, workflowForProject } from "@/server/workflow-storage";
 
 function authenticate(req: NextRequest): boolean {
   const token = req.cookies.get("cockpit_session")?.value || req.headers.get("authorization")?.replace("Bearer ", "");
@@ -25,8 +26,9 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ key:
   const project = getProject(issue.projectId);
   const workflow = workflowForProject(project);
   if (!workflow) return NextResponse.json({ workflow: null });
-  const liveRunId = getWorkflowEngine()?.liveRun(issue.key)?.id ?? null;
-  const work = workAt(workflow, issue.status);
+  const engine = getWorkflowEngine();
+  const liveRunId = engine?.liveRun(issue.key)?.id ?? null;
+  const asked = engine?.question(issue.key);
   const hasRepo = !!project?.repoPath && existsSync(project.repoPath);
   // The tool calls of every run are not for a status strip; the run's page has them.
   const runs = loadWorkflowRuns(issue.key).map(({ toolsUsed, ...run }) => ({ ...run, toolCount: toolsUsed.length }));
@@ -35,10 +37,10 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ key:
     order: resolveProjectStatuses(project).map((s) => s.name),
     active: projectRunsWorkflow(issue.projectId),
     liveRunId,
+    paused: getDefaults().workflowsPaused,
+    tellable: engine?.tellable(issue.key) ?? false,
+    question: asked ? { requestId: asked.requestId, input: asked.input, at: asked.at } : null,
     attention: issue.attention ?? null,
-    // Where an agent works, with a queue in front, and nothing working on it:
-    // it was put here by hand, and waits to be queued.
-    idle: !!work && work.queues.length > 0 && issue.status === work.workStatus && !liveRunId && !issue.attention,
     // Agents that cannot start because their skill is not in the repo.
     missingSkills: hasRepo
       ? agentWork(workflow)

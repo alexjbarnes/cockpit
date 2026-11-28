@@ -369,6 +369,23 @@ describe("buildIssue", () => {
     expect(buildIssue({ projectId: p.id, title: "t" }, USER).description).toBe("");
   });
 
+  it("starts at a chosen status on the project's board", () => {
+    const p = makeProject("CK");
+    expect(buildIssue({ projectId: p.id, title: "t", status: "Refine Ready" }, USER).status).toBe("Refine Ready");
+  });
+
+  it("refuses a status the project does not have, without allocating a key", () => {
+    const p = makeProject("CK");
+    expect(() => buildIssue({ projectId: p.id, title: "t", status: "Nope" }, USER)).toThrow(/status/i);
+    expect(getProject(p.id)?.nextNumber).toBe(1);
+  });
+
+  it("refuses a built-in status the project hides", () => {
+    const p = makeProject("CK", { disabledStatuses: ["Backlog"] });
+    expect(() => buildIssue({ projectId: p.id, title: "t", status: "Backlog" }, USER)).toThrow(/not on Project CK's board/);
+    expect(getProject(p.id)?.nextNumber).toBe(1);
+  });
+
   it("throws for an unknown project and does not allocate a key", () => {
     expect(() => buildIssue({ projectId: "nope", title: "t" }, USER)).toThrow(/Unknown project/);
   });

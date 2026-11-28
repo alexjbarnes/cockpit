@@ -1,13 +1,29 @@
 "use client";
 
-import { AlertTriangle, Bot, Check, ChevronRight, Eye, Loader2, RotateCcw, Square, User, Workflow as WorkflowIcon } from "lucide-react";
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  ChevronRight,
+  Eye,
+  Loader2,
+  MessageCircleQuestion,
+  Pause,
+  RotateCcw,
+  Square,
+  User,
+  Workflow as WorkflowIcon,
+} from "lucide-react";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { parseQuestionsFromInput, QuestionPrompt } from "@/components/question-card";
 import { SessionPeekModal } from "@/components/session-peek-modal";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { StatusName } from "@/components/workflows/status-select";
 import { cn } from "@/lib/utils";
-import { formatDuration, queuesFor, RUN_STATUS_LABEL, stopStates, stopSummary, trackPosition, trackStops } from "@/lib/workflow-display";
+import { formatDuration, RUN_STATUS_LABEL, stopStates, stopSummary, trackPosition, trackStops } from "@/lib/workflow-display";
 import type { IssueAttention, WorkflowRun, WorkflowStatusRule } from "@/types";
 
 /** How often an issue with a run going, or waiting for one, is looked at again. */
@@ -20,11 +36,15 @@ interface IssueWorkflowData {
   active?: boolean;
   liveRunId?: string | null;
   attention?: IssueAttention | null;
-  /** It sits where an agent works, which has a queue, with nothing working on it. */
-  idle?: boolean;
   /** Statuses whose agent cannot start: its skill is not in the repo. */
   missingSkills?: string[];
   runs?: (Omit<WorkflowRun, "toolsUsed"> & { toolCount: number })[];
+  /** The engine is paused, so nothing waiting starts. */
+  paused?: boolean;
+  /** The running agent can be sent a message now. */
+  tellable?: boolean;
+  /** The oldest question the run is waiting on. */
+  question?: { requestId: string; input: string; at: number } | null;
 }
 
 function when(ms: number): string {
@@ -63,7 +83,7 @@ export function IssueWorkflowSection({
   issueKey: string;
   status: string;
   revision: number;
-  onMove: (status: string) => Promise<void> | void;
+  onMove: (status: string) => Promise<boolean | undefined> | boolean | undefined;
   onChanged: () => void;
 }) {
   const base = `/api/issues/${encodeURIComponent(issueKey)}`;
@@ -72,6 +92,15 @@ export function IssueWorkflowSection({
   const [error, setError] = useState<string | null>(null);
   const [showRuns, setShowRuns] = useState(false);
   const [picked, setPicked] = useState<number | null>(null);
+  // A message to the running agent.
+  const [tellText, setTellText] = useState("");
+  // The send-back choice whose note is being written, and the note.
+  const [sendBack, setSendBack] = useState<{ status: string; label: string } | null>(null);
+  const [note, setNote] = useState("");
+  // The note as it was posted, so a move that failed afterwards does not post it twice.
+  const [postedNote, setPostedNote] = useState<string | null>(null);
+  // Counts failed answers, so a failed one gives a fresh form.
+  const [answerFails, setAnswerFails] = useState(0);
   // The session behind "Peek": its latest messages, over the issue.
   const [peek, setPeek] = useState<{ sessionId: string; cwd: string; label: string } | null>(null);
   const seen = useRef("");
@@ -86,7 +115,7 @@ export function IssueWorkflowSection({
       setData(next);
       // What a run starting, ending or being held changes. When it differs
       // from the last look, the issue itself has moved too.
-      const mark = `${next.liveRunId ?? ""}|${next.runs?.length ?? 0}|${next.attention?.at ?? ""}|${next.runs?.at(-1)?.status ?? ""}`;
+      const mark = `${next.liveRunId ?? ""}|${next.runs?.length ?? 0}|${next.attention?.at ?? ""}|${next.question?.requestId ?? ""}|${next.runs?.at(-1)?.status ?? ""}`;
       if (seen.current && seen.current !== mark) changed.current();
       seen.current = mark;
     } catch {
@@ -99,14 +128,22 @@ export function IssueWorkflowSection({
     void load();
   }, [load, revision, status]);
 
+  // A note being written belongs to the status it was started at.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: status is the trigger, not an input
+  useEffect(() => {
+    setSendBack(null);
+    setNote("");
+    setPostedNote(null);
+  }, [status]);
+
   const rules = data?.workflow?.statuses ?? {};
   const rule = Object.hasOwn(rules, status) ? rules[status] : undefined;
   const live = data?.runs?.find((r) => r.id === data.liveRunId);
-  // In a queue, or where an agent works with no queue in front: an agent takes it when one is free.
-  const waitingForAgent = rule?.kind === "queue" || (rule?.kind === "agent" && !data?.idle);
+  // In a status an agent works in: it takes the issue when one is free.
+  const waitingForAgent = rule?.kind === "agent";
   // Something is about to change without anyone touching the page: a run is
   // going, or the issue is waiting for one to start.
-  const moving = !!data?.active && (!!live || (waitingForAgent && !data.attention));
+  const moving = !!data?.active && (!!live || !!data.question || (waitingForAgent && !data.attention));
   useEffect(() => {
     if (!moving) return;
     const timer = setInterval(() => {
@@ -114,6 +151,43 @@ export function IssueWorkflowSection({
     }, POLL_MS);
     return () => clearInterval(timer);
   }, [moving, load]);
+
+  async function post(body: Record<string, unknown>): Promise<boolean> {
+    try {
+      const res = await fetch(`${base}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) return true;
+      setError((await res.json().catch(() => ({}))).error || "That did not work");
+    } catch {
+      setError("Could not reach Cockpit");
+    }
+    return false;
+  }
+
+  async function answer(requestId: string, answers: Record<string, string>) {
+    setError(null);
+    if (await post({ action: "answer", requestId, answers })) {
+      await load();
+      changed.current();
+    } else {
+      setAnswerFails((n) => n + 1);
+    }
+  }
+
+  async function tell() {
+    const text = tellText.trim();
+    if (!text) return;
+    setBusy("tell");
+    setError(null);
+    if (await post({ action: "tell", text })) {
+      setTellText("");
+      changed.current();
+    }
+    setBusy(null);
+  }
 
   async function act(action: "retry" | "stop") {
     setBusy(action);
@@ -133,32 +207,70 @@ export function IssueWorkflowSection({
     changed.current();
   }
 
-  async function move(to: string) {
+  /** Whether the move went through. */
+  async function move(to: string): Promise<boolean> {
     setBusy(to);
     setError(null);
-    await onMove(to);
+    const moved = (await onMove(to)) !== false;
     setBusy(null);
     await load();
+    return moved;
+  }
+
+  async function confirmSendBack(choice: { status: string }) {
+    const body = note.trim();
+    if (!body) return;
+    setBusy(choice.status);
+    setError(null);
+    if (postedNote !== body) {
+      try {
+        const res = await fetch(`/api/issues/${encodeURIComponent(issueKey)}/comments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ body }),
+        });
+        if (!res.ok) {
+          setError((await res.json().catch(() => ({}))).error || "Could not save your note");
+          setBusy(null);
+          return;
+        }
+      } catch {
+        setError("Could not reach Cockpit");
+        setBusy(null);
+        return;
+      }
+      setPostedNote(body);
+      changed.current();
+    }
+    setBusy(null);
+    if (await move(choice.status)) {
+      setSendBack(null);
+      setNote("");
+      setPostedNote(null);
+    } else {
+      setError("The move did not go through. Your note is saved, so try again.");
+    }
   }
 
   if (!data?.workflow) return null;
   const { workflow } = data;
   const stops = trackStops(rules, data.order ?? []);
-  const at = trackPosition(stops, rules, status);
+  const at = trackPosition(stops, status);
   const states = stopStates(stops.length, at);
   const runs = data.runs ?? [];
   const heldRun = data.attention?.runId ? runs.find((r) => r.id === data.attention?.runId) : undefined;
   const finished = status === "Done" || status === "Cancelled";
   // The status the agent works this issue in, and the skill it runs there.
-  const workStatus = rule?.kind === "queue" ? rule.to : status;
+  const workStatus = status;
   const agentRule = Object.hasOwn(rules, workStatus) && rules[workStatus].kind === "agent" ? rules[workStatus] : undefined;
   const skill = agentRule?.kind === "agent" ? agentRule.skill : undefined;
   const blocked = (data.missingSkills ?? []).includes(workStatus);
-  // Where an issue goes to start: the queue of the first stop, or the stop itself.
+  // Where an issue goes to start: the first stop itself.
   const first = stops[0];
-  const entry = first ? (queuesFor(rules, first.status)[0] ?? first.status) : undefined;
+  const entry = first?.status;
   const shown = picked !== null && stops[picked] ? picked : null;
-  const tone = data.attention ? "held" : stops[at]?.kind === "human" ? "yours" : "agent";
+  const asking = !!live && !!data.question;
+  const tone = data.attention ? "held" : asking || stops[at]?.kind === "human" ? "yours" : "agent";
 
   return (
     <>
@@ -177,7 +289,16 @@ export function IssueWorkflowSection({
                 {stops.map((stop, i) => {
                   const state = states[i];
                   const current = state === "current";
-                  const Icon = state === "done" ? Check : current && data.attention ? AlertTriangle : stop.kind === "agent" ? Bot : User;
+                  const Icon =
+                    state === "done"
+                      ? Check
+                      : current && data.attention
+                        ? AlertTriangle
+                        : current && asking
+                          ? MessageCircleQuestion
+                          : stop.kind === "agent"
+                            ? Bot
+                            : User;
                   return (
                     <li key={stop.status} className="min-w-0 flex-1">
                       <button
@@ -277,7 +398,39 @@ export function IssueWorkflowSection({
             </div>
           )}
 
-          {live && (
+          {live && data.question && (
+            <div className="space-y-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3" data-testid="workflow-question">
+              <div className="flex items-start gap-2 text-sm font-medium">
+                <MessageCircleQuestion className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  The agent running <span className="font-mono text-[13px]">{live.skill}</span> has a question
+                </span>
+              </div>
+              <QuestionPrompt
+                key={`${data.question.requestId}-${answerFails}`}
+                questions={parseQuestionsFromInput(data.question.input)}
+                requestId={data.question.requestId}
+                onSubmit={answer}
+              />
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setPeek({ sessionId: live.sessionId, cwd: live.cwd, label: live.skill })}
+                  data-testid="workflow-peek"
+                >
+                  <Eye className="mr-1 h-3.5 w-3.5" />
+                  Peek
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => act("stop")} disabled={busy !== null} data-testid="workflow-stop">
+                  {busy === "stop" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Square className="mr-1 h-3 w-3" />}
+                  Stop
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {live && !data.question && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md border bg-muted/40 p-3" data-testid="workflow-running">
               {/* On a phone the text takes the row and the actions sit under it:
                   sharing the row left it one word wide beside two buttons. */}
@@ -307,6 +460,34 @@ export function IssueWorkflowSection({
                   Stop
                 </Button>
               </div>
+              {data.tellable && (
+                <form
+                  className="flex basis-full items-center gap-2"
+                  data-testid="workflow-tell"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void tell();
+                  }}
+                >
+                  <Input
+                    value={tellText}
+                    onChange={(e) => setTellText(e.target.value)}
+                    placeholder="Tell the agent something"
+                    data-testid="workflow-tell-input"
+                    className="h-8 min-w-0 flex-1"
+                  />
+                  <Button
+                    type="submit"
+                    variant="outline"
+                    size="sm"
+                    disabled={!tellText.trim() || busy !== null}
+                    data-testid="workflow-tell-send"
+                  >
+                    {busy === "tell" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
+                    Send
+                  </Button>
+                </form>
+              )}
             </div>
           )}
 
@@ -319,7 +500,17 @@ export function IssueWorkflowSection({
             </p>
           )}
 
-          {!live && !data.attention && waitingForAgent && data.active && !blocked && (
+          {!live && !data.attention && waitingForAgent && data.active && !blocked && data.paused && (
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground" data-testid="workflow-paused">
+              <Pause className="h-3.5 w-3.5 shrink-0" />
+              <span>Workflows are paused, so this waits.</span>
+              <Link href="/settings/workflows" className="underline-offset-2 hover:underline">
+                Workflow settings
+              </Link>
+            </p>
+          )}
+
+          {!live && !data.attention && waitingForAgent && data.active && !blocked && !data.paused && (
             <p className="flex items-center gap-2 text-sm text-muted-foreground" data-testid="workflow-queued">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               <span>
@@ -328,38 +519,71 @@ export function IssueWorkflowSection({
             </p>
           )}
 
-          {data.idle && (
-            <div className="flex flex-wrap items-center gap-3" data-testid="workflow-idle">
-              <p className="min-w-0 flex-1 text-sm text-muted-foreground">Nothing is working on this.</p>
-              <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => act("retry")} data-testid="workflow-queue">
-                {busy === "retry" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
-                Queue it for an agent
-              </Button>
-            </div>
-          )}
-
           {rule?.kind === "human" && (
             <div className="space-y-2" data-testid="workflow-yours">
               <p className="text-sm">
                 <span className="font-medium">{status}</span> is yours.
                 {rule.review === "plan" && <span className="text-muted-foreground"> Review the plan above, or move it yourself:</span>}
               </p>
-              <div className="flex flex-wrap gap-2">
-                {rule.next.map((t, i) => (
-                  <Button
-                    key={t.status}
-                    size="sm"
-                    variant={i === 0 && rule.review !== "plan" ? "default" : "outline"}
-                    disabled={busy !== null}
-                    onClick={() => move(t.status)}
-                    title={`Move to ${t.status}`}
-                    data-testid={`workflow-move-${t.status}`}
-                  >
-                    {busy === t.status ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
-                    {t.label}
-                  </Button>
-                ))}
-              </div>
+              {sendBack ? (
+                <div className="space-y-2" data-testid="workflow-sendback">
+                  <textarea
+                    value={note}
+                    onChange={(e) => {
+                      setNote(e.target.value);
+                      setPostedNote(null);
+                    }}
+                    placeholder="What needs changing?"
+                    data-testid="workflow-sendback-note"
+                    className="w-full min-h-[80px] rounded-md border bg-background px-3 py-2 text-sm resize-y focus:outline-none focus:ring-2 focus:ring-ring"
+                  />
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setSendBack(null);
+                        setNote("");
+                        setPostedNote(null);
+                        setError(null);
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={!note.trim() || busy !== null}
+                      onClick={() => confirmSendBack(sendBack)}
+                      data-testid="workflow-sendback-confirm"
+                    >
+                      {busy === sendBack.status ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
+                      {sendBack.label}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {rule.next.map((t, i) => (
+                    <Button
+                      key={t.status}
+                      size="sm"
+                      variant={i === 0 && rule.review !== "plan" ? "default" : "outline"}
+                      disabled={busy !== null}
+                      onClick={() => {
+                        const there = trackPosition(stops, t.status);
+                        if (rule.review !== "plan" && (t.role === "sendBack" || (there !== -1 && there < at))) setSendBack(t);
+                        else void move(t.status);
+                      }}
+                      title={`Move to ${t.status}`}
+                      data-testid={`workflow-move-${t.status}`}
+                    >
+                      {busy === t.status ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
+                      {t.label}
+                    </Button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

@@ -38,8 +38,12 @@ function fakeEngine() {
     discard: vi.fn(),
     forget: vi.fn(),
     liveRun: vi.fn((_key: string): { id: string } | undefined => undefined),
-    retry: vi.fn((key: string) => ({ key, status: "Refine Ready" })),
+    retry: vi.fn((key: string) => ({ key, status: "Refining" })),
     stopRun: vi.fn((key: string) => ({ id: "run-1", issueKey: key, status: "stopped" })),
+    question: vi.fn((_key: string): { sessionId: string; requestId: string; input: string; at: number } | undefined => undefined),
+    answer: vi.fn((_key: string, _requestId: string, _answers: Record<string, string>) => {}),
+    tellable: vi.fn((_key: string) => false),
+    tell: vi.fn((_key: string, _text: string) => Promise.resolve()),
     activity: vi.fn(() => ({ enabled: true, paused: false, slots: { used: 0, max: 2 }, running: [], queued: [], attention: [] })),
   };
 }
@@ -74,7 +78,6 @@ const id = (value: string) => ({ params: Promise.resolve({ id: value }) });
 const key = (value: string) => ({ params: Promise.resolve({ key: value }) });
 
 const RULES = {
-  "Refine Ready": { kind: "queue", to: "Refining" },
   Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"] },
 };
 
@@ -164,13 +167,13 @@ describe("/api/projects/[id]/workflow", () => {
     // Merged by name unless it is said to be the whole thing.
     const merged = await (await put({ enabled: false, statuses: { Triage: null } })).json();
     expect(merged.workflow.enabled).toBe(false);
-    expect(Object.keys(merged.workflow.statuses)).toEqual(["Refine Ready", "Refining"]);
+    expect(Object.keys(merged.workflow.statuses)).toEqual(["Refining"]);
     const replaced = await (await put({ replace: true, statuses: { "Code Review": { kind: "human" } } })).json();
     expect(Object.keys(replaced.workflow.statuses)).toEqual(["Code Review"]);
 
-    const refused = await put({ statuses: { "Refine Ready": { kind: "queue", to: "Backlog" } } });
+    const refused = await put({ statuses: { Refining: { kind: "agent", skill: "plan-issue", next: [] } } });
     expect(refused.status).toBe(400);
-    expect((await refused.json()).error).toMatch(/no agent works in "Backlog"/);
+    expect((await refused.json()).error).toMatch(/at least one status/);
     expect((await PUT(req(`/api/projects/${project.id}/workflow`, { method: "PUT" }), id(project.id))).status).toBe(400);
     expect((await PUT(req("/api/projects/nope/workflow", { method: "PUT", body: {} }), id("nope"))).status).toBe(404);
     expect((await PUT(req(`/api/projects/${project.id}/workflow`, { method: "PUT", body: {}, auth: false }), id(project.id))).status).toBe(
@@ -235,7 +238,7 @@ describe("/api/issues/[key]/workflow", () => {
     skill("plan-issue");
     const project = makeProject();
     setProjectWorkflow(project, {
-      statuses: { ...RULES, "Implementation Ready": { kind: "agent", skill: "implement-issue", next: ["Done"] } },
+      statuses: { ...RULES, Implementation: { kind: "agent", skill: "implement-issue", next: ["Done"] } },
     });
     const issue = makeIssue(project, "Refining", { attention: { workStatus: "Refining", reason: "It broke", at: 5 } });
     saveWorkflowRun({
@@ -247,7 +250,7 @@ describe("/api/issues/[key]/workflow", () => {
       sessionId: "sess",
       status: "failure",
       startedAt: 1,
-      from: "Refine Ready",
+      from: "Refining",
       toolsUsed: [{ name: "Read", input: "", output: "", timestamp: 1 }],
       messageCount: 2,
       cwd: "/repo",
@@ -258,38 +261,17 @@ describe("/api/issues/[key]/workflow", () => {
     expect(body).toMatchObject({
       workflow: {
         enabled: true,
-        statuses: { "Refine Ready": { kind: "queue", to: "Refining" }, Refining: { kind: "agent", skill: "plan-issue" } },
+        statuses: { Refining: { kind: "agent", skill: "plan-issue" } },
       },
       active: true,
       liveRunId: "run-2",
       attention: { reason: "It broke" },
-      idle: false,
       // One agent's skill is in the repo; the other's is not.
-      missingSkills: ["Implementation Ready"],
+      missingSkills: ["Implementation"],
       runs: [{ id: "run-1", status: "failure", toolCount: 1 }],
     });
     expect(body.order.slice(0, 4)).toEqual(["Backlog", "Needs Detail", "Refine Ready", "Refining"]);
     expect(body.runs[0].toolsUsed).toBeUndefined();
-  });
-
-  it("says when an issue sits where an agent works with nothing working on it", async () => {
-    const { GET } = await import("@/app/api/issues/[key]/workflow/route");
-    const project = makeProject();
-    setProjectWorkflow(project, {
-      statuses: { ...RULES, "Implementation Ready": { kind: "agent", skill: "implement-issue", next: ["Done"] } },
-    });
-    const idle = async (status: string, over: Partial<Issue> = {}) => {
-      const issue = makeIssue(project, status, over);
-      return (await (await GET(req(`/api/issues/${issue.key}/workflow`), key(issue.key))).json()).idle;
-    };
-    expect(await idle("Refining")).toBe(true);
-    // Waiting in its queue, held, or where the agent's status is its own queue: not idle.
-    expect(await idle("Refine Ready")).toBe(false);
-    expect(await idle("Refining", { attention: { workStatus: "Refining", reason: "x", at: 1 } })).toBe(false);
-    expect(await idle("Implementation Ready")).toBe(false);
-    expect(await idle("Backlog")).toBe(false);
-    engine.liveRun.mockReturnValue({ id: "run-9" });
-    expect(await idle("Refining")).toBe(false);
   });
 
   it("says so when the project has no workflow, has no repo, or nothing is live", async () => {
@@ -306,13 +288,96 @@ describe("/api/issues/[key]/workflow", () => {
       active: false,
       liveRunId: null,
       attention: null,
-      idle: false,
       // With no repo there is nothing to compare against: the page says that instead.
       missingSkills: [],
       runs: [],
     });
     expect((await GET(req("/api/issues/NOPE-1/workflow"), key("NOPE-1"))).status).toBe(404);
     expect((await GET(req(`/api/issues/${issue.key}/workflow`, { auth: false }), key(issue.key))).status).toBe(401);
+  });
+});
+
+describe("/api/issues/[key]/workflow, for a run that is asking or an engine that is paused", () => {
+  it("carries the open question, whether a message can be sent, and whether the engine is paused", async () => {
+    const { GET } = await import("@/app/api/issues/[key]/workflow/route");
+    const project = makeProject();
+    setProjectWorkflow(project, { statuses: RULES });
+    const issue = makeIssue(project, "Refining");
+    const read = async () => (await GET(req(`/api/issues/${issue.key}/workflow`), key(issue.key))).json();
+
+    expect(await read()).toMatchObject({ paused: false, tellable: false, question: null });
+
+    setDefaults({ workflowsPaused: true });
+    engine.tellable.mockReturnValue(true);
+    engine.question.mockReturnValue({ sessionId: "s1", requestId: "q1", input: "{}", at: 7 });
+    expect(await read()).toMatchObject({ paused: true, tellable: true, question: { requestId: "q1", input: "{}", at: 7 } });
+    setDefaults({ workflowsPaused: false });
+  });
+});
+
+describe("/api/issues/[key]/run, answering and telling", () => {
+  const post = async (body: unknown, auth = true) => {
+    const { POST } = await import("@/app/api/issues/[key]/run/route");
+    return POST(req("/api/issues/CK-1/run", { method: "POST", body, auth }), key("CK-1"));
+  };
+
+  it("answers a question through the engine", async () => {
+    const res = await post({ action: "answer", requestId: "q1", answers: { "Which?": "A" } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(engine.answer).toHaveBeenCalledWith("CK-1", "q1", { "Which?": "A" });
+  });
+
+  it("refuses an answer of the wrong shape before the engine is asked", async () => {
+    for (const body of [
+      { action: "answer" },
+      { action: "answer", requestId: 1, answers: {} },
+      { action: "answer", requestId: "q1" },
+      { action: "answer", requestId: "q1", answers: null },
+      { action: "answer", requestId: "q1", answers: ["A"] },
+      { action: "answer", requestId: "q1", answers: { "Which?": 3 } },
+    ]) {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe("requestId and answers are required");
+    }
+    expect(engine.answer).not.toHaveBeenCalled();
+  });
+
+  it("passes on the engine's refusal of an answer, and needs a login", async () => {
+    engine.answer.mockImplementationOnce(() => {
+      throw new Error("That question is no longer open");
+    });
+    const res = await post({ action: "answer", requestId: "q1", answers: {} });
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe("That question is no longer open");
+    expect((await post({ action: "answer", requestId: "q1", answers: {} }, false)).status).toBe(401);
+  });
+
+  it("sends a message through the engine, waiting for it", async () => {
+    const res = await post({ action: "tell", text: "hello" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(engine.tell).toHaveBeenCalledWith("CK-1", "hello");
+  });
+
+  it("refuses a message of the wrong shape, passes on the engine's refusal, and needs a login", async () => {
+    for (const body of [{ action: "tell" }, { action: "tell", text: 4 }]) {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe("text is required");
+    }
+    expect(engine.tell).not.toHaveBeenCalled();
+    engine.tell.mockRejectedValueOnce(new Error("Answer its question first"));
+    const refused = await post({ action: "tell", text: "hi" });
+    expect(refused.status).toBe(409);
+    expect((await refused.json()).error).toBe("Answer its question first");
+    expect((await post({ action: "tell", text: "hi" }, false)).status).toBe(401);
+  });
+
+  it("names every action in its refusal of an unknown one", async () => {
+    const res = await post({ action: "dance" });
+    expect((await res.json()).error).toBe('action must be "retry", "stop", "answer" or "tell"');
   });
 });
 
@@ -407,7 +472,7 @@ describe("reusable workflow routes", () => {
     const updated = await one.PUT(
       req(`/api/reusable-workflows/${shared.id}`, {
         method: "PUT",
-        body: { statuses: { Triage: { kind: "queue", to: "Refining" } } },
+        body: { statuses: { Triage: { kind: "human", next: [] } } },
       }),
       id(shared.id),
     );
@@ -469,7 +534,7 @@ describe("reusable workflow routes", () => {
   it("drops a missing skill once the user has one", async () => {
     const project = makeProject();
     setProjectWorkflow(project, { statuses: RULES });
-    const issue = makeIssue(project, "Refine Ready");
+    const issue = makeIssue(project, "Refining");
     const route = await import("@/app/api/issues/[key]/workflow/route");
 
     const before = await (await route.GET(req(`/api/issues/${issue.key}/workflow`), key(issue.key))).json();

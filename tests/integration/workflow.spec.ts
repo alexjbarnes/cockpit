@@ -1,4 +1,4 @@
-// Workflows, end to end: an issue moved to a queue is picked up by a real CLI
+// Workflows, end to end: an issue moved to an agent's status is picked up by a real CLI
 // session that is told which issue it has and which of the repo's skills to
 // run, the session ends its work by moving the issue, and a person is who it
 // waits for next.
@@ -62,16 +62,15 @@ interface StoredRun {
 
 const PLAN_RULE = { kind: "agent", skill: "plan-issue", maxRetries: 0, next: ["Plan Review", "Needs Detail"] };
 
-/** Issues queue in Refine Ready, are planned in Refining, and then wait for a person. */
+/** Issues wait in Refining to be planned there, and then wait for a person. */
 const RULES = {
-  "Refine Ready": { kind: "queue", to: "Refining" },
   Refining: PLAN_RULE,
   "Plan Review": {
     kind: "human",
     review: "plan",
     next: [
       { status: "Implementation Ready", label: "Approve", role: "approve" },
-      { status: "Refine Ready", label: "Send back", role: "sendBack" },
+      { status: "Refining", label: "Send back", role: "sendBack" },
     ],
   },
 };
@@ -115,7 +114,7 @@ async function setRule(page: Page, harness: Harness, projectId: string, status: 
   expect(res.ok(), await res.text()).toBe(true);
 }
 
-async function addIssue(page: Page, harness: Harness, projectId: string, title: string, status = "Refine Ready"): Promise<string> {
+async function addIssue(page: Page, harness: Harness, projectId: string, title: string, status = "Refining"): Promise<string> {
   const created = await page.request.post(`${harness.cockpitUrl}/api/issues`, {
     data: { projectId, title, description: "We need a greeting file." },
   });
@@ -175,7 +174,7 @@ function bodies(harness: Harness): string[] {
     .map((r) => r.body);
 }
 
-test("an issue moved to a queue is planned by a session running the repo's skill, handed to a person and approved", async ({
+test("an issue moved to an agent's status is planned by a session running the repo's skill, handed to a person and approved", async ({
   page,
   harness,
 }) => {
@@ -202,10 +201,10 @@ test("an issue moved to a queue is planned by a session running the repo's skill
     ]);
     await unpause(page, harness);
 
-    // Nothing happens until a person moves it into the queue.
+    // Nothing happens until a person moves it into the stage.
     await page.waitForTimeout(1500);
     expect(await readRuns(page, harness, key)).toHaveLength(0);
-    await page.request.put(`${harness.cockpitUrl}/api/issues/${key}`, { data: { status: "Refine Ready" } });
+    await page.request.put(`${harness.cockpitUrl}/api/issues/${key}`, { data: { status: "Refining" } });
     // The move is made through a route, as the issue page makes it, and the
     // engine hears it at once: it does not wait for its next sweep, a minute off.
     await expect.poll(async () => (await readRuns(page, harness, key)).length, { timeout: 10_000 }).toBe(1);
@@ -214,14 +213,13 @@ test("an issue moved to a queue is planned by a session running the repo's skill
     await expect.poll(async () => (await readRuns(page, harness, key))[0]?.status, { timeout: 30_000 }).toBe("success");
 
     const [run] = await readRuns(page, harness, key);
-    expect(run).toMatchObject({ workStatus: "Refining", skill: "plan-issue", from: "Refine Ready", to: "Plan Review" });
+    expect(run).toMatchObject({ workStatus: "Refining", skill: "plan-issue", from: "Refining", to: "Plan Review" });
     const issue = await readIssue(page, harness, key);
     expect(issue.description).toBe("We need a greeting file.");
     const moves = issue.activity.filter((a) => a.field === "status").map((a) => [a.to, a.actor.kind, a.actor.skill]);
     expect(moves).toEqual([
-      ["Refine Ready", "user", undefined],
-      // Taken out of the queue by the engine in the run's name, then moved on by the run's own session.
-      ["Refining", "workflow", "plan-issue"],
+      ["Refining", "user", undefined],
+      // Moved on by the run's own session, which is the end of its work.
       ["Plan Review", "workflow", "plan-issue"],
     ]);
     expect(issue.activity.find((a) => a.kind === "plan_written")?.actor).toMatchObject({ kind: "workflow", sessionId: run.sessionId });
@@ -285,7 +283,7 @@ test("three issues with room for two: two run together and the third starts when
     const first = await activity();
     // Oldest first when nothing ranks them, and the one left waiting is the newest.
     expect(first.running.map((r: { issueKey: string }) => r.issueKey).sort()).toEqual([keys[0], keys[1]]);
-    expect(first.queued[0]).toMatchObject({ issueKey: keys[2], status: "Refine Ready", skill: "plan-issue" });
+    expect(first.queued[0]).toMatchObject({ issueKey: keys[2], status: "Refining", skill: "plan-issue" });
 
     for (const key of keys) {
       await expect.poll(async () => (await readIssue(page, harness, key)).status, { timeout: 120_000 }).toBe("Plan Review");
@@ -336,13 +334,13 @@ test("a session that stops without moving its issue is asked once, then the issu
       .poll(async () => (await readIssue(page, harness, key)).attention?.reason, { timeout: 120_000 })
       .toContain("without moving");
     const held = await readIssue(page, harness, key);
-    // Back where it says what it is waiting for, and out of the queue.
-    expect(held.status).toBe("Refine Ready");
+    // Left in its status, held.
+    expect(held.status).toBe("Refining");
     expect((await readRuns(page, harness, key)).map((r) => r.status)).toEqual(["failure"]);
     // It was told what it had left undone before the run was given up on.
     expect(bodies(harness).some((body) => body.includes(`stopped without moving ${key} on`))).toBe(true);
     const activity = await (await page.request.get(`${harness.cockpitUrl}/api/workflows/activity`)).json();
-    expect(activity.attention).toMatchObject([{ issueKey: key, status: "Refine Ready", skill: "plan-issue" }]);
+    expect(activity.attention).toMatchObject([{ issueKey: key, status: "Refining", skill: "plan-issue" }]);
     expect(activity.queued).toEqual([]);
     const inbox = await (await page.request.get(`${harness.cockpitUrl}/api/inbox`)).json();
     expect(((inbox.messages ?? inbox) as { title: string }[]).map((m) => m.title)).toContain(`${key} needs you: Refining`);
@@ -552,8 +550,8 @@ test("a session sets a project's workflow up through the cockpit tools, and an i
     expect(after.workflow.statuses.Refining).toMatchObject({ kind: "agent", skill: "plan-issue", next: ["Plan Review", "Needs Detail"] });
     expect(after.problems).toEqual([]);
 
-    // And it works: an issue put in its queue is planned by an agent running the skill.
-    await page.request.put(`${harness.cockpitUrl}/api/issues/${key}`, { data: { status: "Refine Ready" } });
+    // And it works: an issue put in its stage is planned by an agent running the skill.
+    await page.request.put(`${harness.cockpitUrl}/api/issues/${key}`, { data: { status: "Refining" } });
     await expect.poll(async () => (await readIssue(page, harness, key)).status, { timeout: 120_000 }).toBe("Plan Review");
     await expect.poll(async () => (await readRuns(page, harness, key))[0]?.status, { timeout: 30_000 }).toBe("success");
     expect((await readRuns(page, harness, key))[0]).toMatchObject({ workStatus: "Refining", skill: "plan-issue", to: "Plan Review" });
@@ -612,11 +610,11 @@ test("a reusable workflow runs a skill from the user's own directory", async ({ 
       { events: textResponse("Nothing to do.") },
     ]);
     await unpause(page, harness);
-    await page.request.put(`${api}/api/issues/${key}`, { data: { status: "Refine Ready" } });
+    await page.request.put(`${api}/api/issues/${key}`, { data: { status: "Refining" } });
 
     await expect.poll(async () => (await readRuns(page, harness, key)).length, { timeout: 15_000 }).toBe(1);
     const [run] = await readRuns(page, harness, key);
-    expect(run).toMatchObject({ workStatus: "Refining", skill: "user-plan", from: "Refine Ready" });
+    expect(run).toMatchObject({ workStatus: "Refining", skill: "user-plan", from: "Refining" });
     await expect.poll(async () => (await readIssue(page, harness, key)).status, { timeout: 120_000 }).toBe("Plan Review");
 
     const sent = bodies(harness).join("\n");

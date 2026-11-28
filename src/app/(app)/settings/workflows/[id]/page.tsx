@@ -118,9 +118,7 @@ export default function WorkflowEditPage() {
     const all = new Set<string>(view?.statuses ?? []);
     for (const [status, rule] of Object.entries(draft.statuses)) {
       all.add(status);
-      if (rule.kind === "queue") {
-        if (rule.to) all.add(rule.to);
-      } else if (rule.kind === "agent") {
+      if (rule.kind === "agent") {
         for (const s of rule.next) if (s) all.add(s);
       } else {
         for (const c of rule.next) if (c.status) all.add(c.status);
@@ -381,8 +379,8 @@ export default function WorkflowEditPage() {
             <div className="rounded-lg border border-dashed p-4" data-testid="workflow-empty">
               <p className="text-sm font-medium">Nothing happens at any status yet</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Press a status to say what happens to an issue there: it queues for an agent, an agent runs one of this repo's skills on it,
-                or it waits for you. Or ask an agent working in this repo to write the skills and set this up.
+                Press a status to say what happens to an issue there: an agent runs one of this repo's skills on it, or it waits for you. Or
+                ask an agent working in this repo to write the skills and set this up.
               </p>
               {others.length > 0 && (
                 <select

@@ -630,11 +630,13 @@ export function nextKey(projectId: string): string {
 /** Everything a caller may supply when creating an issue. `key` is
  *  deliberately absent — nextKey() assigns it inside buildIssue(), so a
  *  caller has no way to construct an Issue with an arbitrary or colliding
- *  key. `status` is also absent: every new issue starts at "Backlog". */
+ *  key. `status` may name a status on the project's board; omitted means
+ *  "Backlog", which is where every issue started before the field existed. */
 export type IssueInput = {
   projectId: string;
   title: string;
   description?: string;
+  status?: string;
   priority?: 0 | 1 | 2 | 3 | 4;
   labels?: string[];
 };
@@ -659,6 +661,20 @@ export function buildIssue(input: IssueInput, actor: IssueActor): Issue {
   if (input.priority !== undefined) assertValidPriority(input.priority);
   if (input.labels !== undefined) assertValidLabels(input.labels);
 
+  // Validate the starting status before nextKey allocates a number, so a
+  // refused create does not burn one. A status the project hides is refused:
+  // it is not a column the person could have picked.
+  let status = "Backlog";
+  if (input.status !== undefined) {
+    const project = getProject(input.projectId);
+    if (!project) throw new Error(`Unknown project "${input.projectId}"`);
+    assertValidStatus(input.status, allowedStatusesFor(project));
+    if ((project.disabledStatuses ?? []).includes(input.status)) {
+      throw new Error(`status "${input.status}" is not on ${project.name}'s board`);
+    }
+    status = input.status;
+  }
+
   const key = nextKey(input.projectId); // throws on an unknown project
   const now = Date.now();
   return {
@@ -667,7 +683,7 @@ export function buildIssue(input: IssueInput, actor: IssueActor): Issue {
     projectId: input.projectId,
     title: input.title,
     description: input.description ?? "",
-    status: "Backlog",
+    status,
     priority: input.priority,
     labels: input.labels,
     createdAt: now,

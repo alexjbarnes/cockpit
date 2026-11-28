@@ -9,6 +9,7 @@ import { WorkflowIssueSection } from "@/components/issues/workflow-issue-section
 import { IssuesWorkflowsSwitch } from "@/components/nav/place-switch";
 import { Button } from "@/components/ui/button";
 import { useSettings } from "@/hooks/use-settings";
+import { cn } from "@/lib/utils";
 import { activityIssues } from "@/lib/workflow-issues";
 import type { Issue, Project } from "@/types";
 
@@ -66,7 +67,12 @@ function WorkflowsBody() {
     <div className="flex-1 min-h-0 overflow-y-auto p-4">
       <div className="max-w-3xl mx-auto space-y-4 pb-8">
         <RefreshOnFlow onChange={load} />
-        <div className="flex justify-end">
+        <div className={cn("flex items-center", activity?.paused ? "justify-between" : "justify-end")}>
+          {activity?.paused && (
+            <p data-testid="workflows-paused" className="text-sm text-muted-foreground">
+              Workflows are paused, so nothing new starts.
+            </p>
+          )}
           <Button variant="secondary" size="sm" data-testid="workflows-settings" onClick={() => router.push("/settings/workflows")}>
             Workflow settings
           </Button>

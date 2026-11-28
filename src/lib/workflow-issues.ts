@@ -32,7 +32,7 @@ export function activityIssues(activity: WorkflowActivityView | null | undefined
   };
   if (!activity) return { waiting: [], active: [] };
   return {
-    waiting: [...take(activity.attention), ...take(activity.waiting)],
+    waiting: [...take(activity.attention), ...take(activity.asking ?? []), ...take(activity.waiting)],
     active: [...take(activity.running), ...take(activity.queued)],
   };
 }

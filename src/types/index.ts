@@ -678,15 +678,9 @@ export const WORKFLOW_PERMISSIONS = ["bypass", "allowlist", "ask"] as const;
  *  lists, or by asking the user through the session. */
 export type WorkflowPermission = (typeof WORKFLOW_PERMISSIONS)[number];
 
-/** Issues wait here. When an agent is free the issue moves to `to`, where it is worked on. */
-export interface WorkflowQueueRule {
-  kind: "queue";
-  /** A status whose rule is an agent's. */
-  to: string;
-}
-
 /** An agent works on the issue while it is in this status, by running a skill
- *  from the project's repo, and ends by moving it to one of `next`. */
+ *  from the project's repo, and ends by moving it to one of `next`. The status
+ *  is also where the issue waits for an agent: there is no separate queue. */
 export interface WorkflowAgentRule {
   kind: "agent";
   /** The skill's folder name under the repo's .claude/skills. */
@@ -736,7 +730,7 @@ export interface WorkflowHumanRule {
   notifyProviders?: string[];
 }
 
-export type WorkflowStatusRule = WorkflowQueueRule | WorkflowAgentRule | WorkflowHumanRule;
+export type WorkflowStatusRule = WorkflowAgentRule | WorkflowHumanRule;
 
 /** A project's workflow: its statuses, and what happens at each. One per project. */
 export interface Workflow {

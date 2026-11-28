@@ -64,7 +64,7 @@ import {
 import { getNotificationSettings } from "./notification-settings";
 import { planFromRequest, rememberSessionPlan } from "./plans";
 import { UntrustedWorkspaceError } from "./pty-session";
-import { emitSessionRequestResolved } from "./session-attention";
+import { emitSessionQuestionAnswered, emitSessionRequestResolved } from "./session-attention";
 import { notifySessionEvent, type SessionNotifyContext } from "./session-notify";
 import { findChainForCliSession, getSessionPrefs, type SessionRuntime, setSessionPrefs } from "./session-prefs";
 import { getCockpitMcp } from "./singleton";
@@ -1199,6 +1199,7 @@ export class SessionManager {
         /* best effort */
       }
     }
+    this.dropAllPendingRequests(session, id);
     session.emitter.removeAllListeners();
     this.sessions.delete(id);
     return true;
@@ -1392,6 +1393,26 @@ export class SessionManager {
 
     this.dropPendingRequest(session, sessionId, requestId);
     return session.harnessProcess.respondToPermission(requestId, allowed, toolInput, permissionSuggestions, denyReason, answeredBy);
+  }
+
+  /** Answer a pending AskUserQuestion. False when the session or its CLI is gone. */
+  answerQuestion(sessionId: string, requestId: string, answers: Record<string, string>): boolean {
+    const pending = this.getPendingRequest(sessionId, requestId);
+    const asked = pending?.rawToolInput?.questions;
+    const questions = Array.isArray(asked) ? asked : [];
+    const responded = this.respondToPermission(sessionId, requestId, true, { questions, answers });
+    if (!responded) {
+      this.removePendingRequest(sessionId, requestId);
+      return false;
+    }
+    if (pending?.type === "question" && answers && typeof answers === "object" && !Array.isArray(answers)) {
+      const strings: Record<string, string> = {};
+      for (const [question, value] of Object.entries(answers)) {
+        if (typeof value === "string") strings[question] = value;
+      }
+      emitSessionQuestionAnswered({ sessionId, requestId, answers: strings });
+    }
+    return true;
   }
 
   private sendPermissionMode(session: Session, sessionId: string, mode: "manual" | "auto" | "bypassPermissions"): void {
@@ -2863,6 +2884,24 @@ Additional Cockpit rules beyond the CLI's defaults:
         this.sendMessage(sessionId, text, images, documents);
       }
     });
+    return true;
+  }
+
+  /** Put text into the CLI's own queue while it works. Resolves true only when the
+   *  CLI holds it. Nothing is queued in cockpit and nothing is sent when it does not. */
+  async sendDuringTurn(sessionId: string, text: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (session?.info.status !== "running") return false;
+    const proc = session.harnessProcess;
+    if (!proc?.sendMidTurnMessage || !proc.isAlive || !proc.canTakeMidTurnMessage?.()) return false;
+    if (session.compacting || session.pendingRequests.size > 0 || session.queuedMessages.some((m) => !m.afterTurn)) return false;
+    if (text.trim().startsWith("/")) return false;
+    logDiag(sessionId, "send:during-turn", { textLen: text.length });
+    if (!(await proc.sendMidTurnMessage(text))) return false;
+    // The confirm can take seconds: the session may be gone or the turn over.
+    if (this.sessions.get(sessionId) !== session || !session.harnessProcess?.isAlive) return false;
+    if (session.info.status !== "running" && !session.harnessProcess.holdsMidTurnMessages?.()) return false;
+    session.emitter.emit("queued", sessionId, session.queuedMessages.length, text, true);
     return true;
   }
 

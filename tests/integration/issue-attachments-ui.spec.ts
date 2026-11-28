@@ -12,6 +12,8 @@ const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8
 const PNG = Buffer.from(PNG_BASE64, "base64");
 
 interface StoredIssue {
+  status: string;
+  priority?: number;
   comments: { body: string }[];
   attachments: { title: string; url: string; inline?: boolean }[];
 }
@@ -59,6 +61,35 @@ test("a picture can be attached from the Attachments card", async ({ page, harne
   await page.reload();
   await page.getByTestId("issue-attachments-toggle").click();
   await expect(page.getByTestId("issue-attachment-images").locator("img")).toBeVisible();
+});
+
+test("a picture can be attached while creating an issue", async ({ page, harness }) => {
+  const patched = await page.request.patch(`${harness.cockpitUrl}/api/defaults`, { data: { issuesEnabled: true } });
+  expect(patched.ok()).toBe(true);
+  const projectRes = await page.request.post(`${harness.cockpitUrl}/api/projects`, { data: { name: "Attach create", prefix: "ATC" } });
+  expect(projectRes.ok()).toBe(true);
+
+  await page.goto(`${harness.cockpitUrl}/issues`);
+  await page.getByRole("button", { name: "New Issue" }).click();
+  await page.getByTestId("new-issue-title").fill("Created with a picture");
+  await page.getByTestId("new-issue-status").selectOption("Refine Ready");
+  await page.getByTestId("new-issue-priority").selectOption("2");
+  await page.getByTestId("new-issue-images").setInputFiles({ name: "new.png", mimeType: "image/png", buffer: PNG });
+  await expect(page.getByTestId("new-issue-image-list")).toContainText("new.png");
+  await page.getByTestId("new-issue-create").click();
+
+  await expect(page).toHaveURL(/\/issues\/ATC-\d+/, { timeout: 15_000 });
+  await expect(page.getByTestId("issue-attachments")).toContainText("(1)");
+  const key = page.url().split("/").at(-1) as string;
+  const stored = await storedIssue(page, harness.cockpitUrl, key);
+  expect(stored.attachments).toHaveLength(1);
+  expect(stored.attachments[0].title).toBe("new.png");
+  expect(stored.status).toBe("Refine Ready");
+  expect(stored.priority).toBe(2);
+  await page.getByTestId("issue-attachments-toggle").click();
+  const img = page.getByTestId("issue-attachment-images").locator("img");
+  await expect(img).toBeVisible();
+  await expect.poll(() => img.evaluate((el: HTMLImageElement) => (el.complete ? el.naturalWidth : 0))).toBe(1);
 });
 
 test("a pasted screenshot lands in the comment where it was pasted", async ({ page, harness }) => {

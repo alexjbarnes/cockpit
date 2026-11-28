@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onSessionQuestionAnswered, onSessionRequestResolved } from "@/server/session-attention";
 
 vi.mock("node:child_process", () => ({
   spawn: vi.fn(() => {
@@ -2134,6 +2135,200 @@ describe("SessionManager", () => {
       const s = manager.createSession("/tmp");
       const unsub = manager.onUsage(s.id, () => {});
       expect(typeof unsub).toBe("function");
+    });
+  });
+
+  describe("answerQuestion", () => {
+    const asked = [{ question: "Which?", options: [{ label: "A" }] }];
+
+    function withQuestion(type: "question" | "permission" = "question") {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const respond = vi.fn(() => true);
+      s.harnessProcess = { isAlive: true, respondToPermission: respond, kill: vi.fn() };
+      manager.addPendingRequest(session.id, {
+        type,
+        requestId: "r1",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        rawToolInput: { questions: asked },
+      });
+      const heard: unknown[] = [];
+      const off = onSessionQuestionAnswered((a) => heard.push(a));
+      return { id: session.id, respond, heard, off };
+    }
+
+    it("answers with the questions the CLI asked, and says what was answered", () => {
+      const { id, respond, heard, off } = withQuestion();
+      expect(manager.answerQuestion(id, "r1", { "Which?": "A", n: 3 as unknown as string })).toBe(true);
+      off();
+      expect(respond).toHaveBeenCalledWith("r1", true, { questions: asked, answers: { "Which?": "A", n: 3 } }, undefined, undefined, "you");
+      expect(heard).toEqual([{ sessionId: id, requestId: "r1", answers: { "Which?": "A" } }]);
+      expect(manager.getPendingRequests(id)).toEqual([]);
+    });
+
+    it("answers with no questions when the request carried none", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const respond = vi.fn(() => true);
+      s.harnessProcess = { isAlive: true, respondToPermission: respond, kill: vi.fn() };
+      manager.addPendingRequest(session.id, { type: "question", requestId: "r2", toolName: "AskUserQuestion", toolInput: "" });
+      manager.answerQuestion(session.id, "r2", {});
+      expect(respond).toHaveBeenCalledWith("r2", true, { questions: [], answers: {} }, undefined, undefined, "you");
+    });
+
+    it("says nothing about an answer to a request that was not a question", () => {
+      const { id, heard, off } = withQuestion("permission");
+      manager.answerQuestion(id, "r1", { "Which?": "A" });
+      off();
+      expect(heard).toEqual([]);
+    });
+
+    it("says nothing about answers that are not a plain object", () => {
+      for (const bad of [["A"], null]) {
+        const { id, heard, off } = withQuestion();
+        manager.answerQuestion(id, "r1", bad as unknown as Record<string, string>);
+        off();
+        expect(heard).toEqual([]);
+        manager.destroySession(id);
+      }
+    });
+
+    it("clears the request and returns false when the CLI is gone", () => {
+      const session = manager.createSession("/tmp");
+      manager.addPendingRequest(session.id, { type: "question", requestId: "r1", toolName: "AskUserQuestion", toolInput: "" });
+      const heard: unknown[] = [];
+      const off = onSessionQuestionAnswered((a) => heard.push(a));
+      const resolved: string[] = [];
+      const offResolved = onSessionRequestResolved((_id, requestId) => resolved.push(requestId));
+      expect(manager.answerQuestion(session.id, "r1", { "Which?": "A" })).toBe(false);
+      off();
+      offResolved();
+      expect(manager.getPendingRequests(session.id)).toEqual([]);
+      expect(resolved).toEqual(["r1"]);
+      expect(heard).toEqual([]);
+    });
+
+    it("announces the request as resolved before the answer", () => {
+      const { id, off } = withQuestion();
+      const order: string[] = [];
+      const offResolved = onSessionRequestResolved(() => order.push("resolved"));
+      const offAnswered = onSessionQuestionAnswered(() => order.push("answered"));
+      manager.answerQuestion(id, "r1", { "Which?": "A" });
+      off();
+      offResolved();
+      offAnswered();
+      expect(order).toEqual(["resolved", "answered"]);
+    });
+  });
+
+  describe("destroySession and open requests", () => {
+    it("announces every open request as resolved", () => {
+      const session = manager.createSession("/tmp");
+      manager.addPendingRequest(session.id, { type: "question", requestId: "r1", toolName: "AskUserQuestion", toolInput: "" });
+      manager.addPendingRequest(session.id, { type: "permission", requestId: "r2", toolName: "Bash", toolInput: "" });
+      const resolved: string[] = [];
+      const off = onSessionRequestResolved((id, requestId) => id === session.id && resolved.push(requestId));
+      manager.destroySession(session.id);
+      off();
+      expect(resolved.sort()).toEqual(["r1", "r2"]);
+    });
+  });
+
+  describe("sendDuringTurn", () => {
+    function running(over: Record<string, unknown> = {}, status: "running" | "idle" = "running") {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.info.status = status;
+      const send = vi.fn(() => Promise.resolve(true));
+      s.harnessProcess = {
+        isAlive: true,
+        canTakeMidTurnMessage: () => true,
+        sendMidTurnMessage: send,
+        holdsMidTurnMessages: () => true,
+        kill: vi.fn(),
+        ...over,
+      };
+      const queued: unknown[][] = [];
+      s.emitter.on("queued", (...args: unknown[]) => queued.push(args));
+      return { id: session.id, s, send, queued };
+    }
+
+    it("is true when the CLI took the text and still holds the turn, and says so", async () => {
+      const { id, send, queued, s } = running();
+      expect(await manager.sendDuringTurn(id, "hello")).toBe(true);
+      expect(send).toHaveBeenCalledWith("hello");
+      expect(queued).toEqual([[id, 0, "hello", true]]);
+      expect(s.queuedMessages).toEqual([]);
+    });
+
+    it("is false, and sends nothing, when the session cannot take it", async () => {
+      expect(await manager.sendDuringTurn("nope", "hi")).toBe(false);
+      const idle = running({}, "idle");
+      expect(await manager.sendDuringTurn(idle.id, "hi")).toBe(false);
+      for (const over of [
+        { sendMidTurnMessage: undefined },
+        { isAlive: false },
+        { canTakeMidTurnMessage: () => false },
+        { canTakeMidTurnMessage: undefined },
+      ]) {
+        const r = running(over);
+        expect(await manager.sendDuringTurn(r.id, "hi")).toBe(false);
+        expect(r.send).not.toHaveBeenCalled();
+      }
+      const compacting = running();
+      compacting.s.compacting = true;
+      expect(await manager.sendDuringTurn(compacting.id, "hi")).toBe(false);
+      const waiting = running();
+      waiting.s.pendingRequests.set("r", { type: "permission", requestId: "r", toolName: "Bash", toolInput: "" });
+      expect(await manager.sendDuringTurn(waiting.id, "hi")).toBe(false);
+      const queuedUp = running();
+      queuedUp.s.queuedMessages.push({ id: "q", text: "earlier" });
+      expect(await manager.sendDuringTurn(queuedUp.id, "hi")).toBe(false);
+      const slash = running();
+      expect(await manager.sendDuringTurn(slash.id, " /compact")).toBe(false);
+      expect(slash.send).not.toHaveBeenCalled();
+    });
+
+    it("is false, queues nothing and does not fall back when the CLI did not take it", async () => {
+      const { id, queued, s } = running({ sendMidTurnMessage: vi.fn(() => Promise.resolve(false)) });
+      const sent = vi.spyOn(manager, "sendMessage");
+      expect(await manager.sendDuringTurn(id, "hi")).toBe(false);
+      expect(queued).toEqual([]);
+      expect(s.queuedMessages).toEqual([]);
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it("is false when the session went while the CLI confirmed, or the turn ended with nothing holding the text", async () => {
+      const gone = running({}, "running");
+      gone.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        manager.destroySession(gone.id);
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(gone.id, "hi")).toBe(false);
+
+      const dead = running();
+      dead.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        dead.s.harnessProcess.isAlive = false;
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(dead.id, "hi")).toBe(false);
+
+      const ended = running();
+      ended.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        ended.s.info.status = "idle";
+        ended.s.harnessProcess.holdsMidTurnMessages = () => false;
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(ended.id, "hi")).toBe(false);
+      expect(ended.queued).toEqual([]);
+
+      const heldAfter = running();
+      heldAfter.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        heldAfter.s.info.status = "idle";
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(heldAfter.id, "hi")).toBe(true);
     });
   });
 

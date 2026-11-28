@@ -34,25 +34,23 @@ async function shot(page: Page, name: string): Promise<void> {
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 }
 
-/** Planning and building each have a queue in front; a person reviews the plan and then the work. */
+/** One status per stage: a person reviews the plan, then the work. */
 const RULES = {
-  "Refine Ready": { kind: "queue", to: "Refining" },
   Refining: { kind: "agent", skill: "plan-issue", maxRetries: 0, next: ["Plan Review"] },
   "Plan Review": {
     kind: "human",
     review: "plan",
     next: [
-      { status: "Implementation Ready", label: "Approve", role: "approve" },
-      { status: "Refine Ready", label: "Send back", role: "sendBack" },
+      { status: "Implementation", label: "Approve", role: "approve" },
+      { status: "Refining", label: "Send back", role: "sendBack" },
     ],
   },
-  "Implementation Ready": { kind: "queue", to: "Implementation" },
   Implementation: { kind: "agent", skill: "implement-issue", maxRetries: 0, next: ["Code Review"] },
   "Code Review": {
     kind: "human",
     next: [
       { status: "Done", label: "Accept" },
-      { status: "Implementation Ready", label: "Send back" },
+      { status: "Implementation", label: "Send back" },
     ],
   },
 };
@@ -125,15 +123,15 @@ async function followIssue(page: Page, harness: Harness, key: string, label: str
   // A plan is only ever written by an agent: there is nothing to write one with.
   await expect(page.getByTestId("issue-plan-none")).toBeVisible();
   await expect(page.getByTestId("issue-plan-write")).toHaveCount(0);
-  // One bar for each status where something happens to the issue, none for a queue.
+  // One bar for each status where something happens to the issue.
   const track = page.getByTestId("workflow-track");
   await expect(track.locator("li")).toHaveCount(4);
   await expect(page.getByTestId("workflow-stop-Refining")).toHaveAttribute("data-position", "ahead");
-  await expect(page.getByTestId("workflow-stop-Refine Ready")).toHaveCount(0);
+  await expect(page.getByTestId("workflow-stop-Backlog")).toHaveCount(0);
   await shot(page, `${label}-1-not-started`);
 
-  // One button starts it: the issue goes into the first queue.
-  await expect(page.getByTestId("workflow-start")).toHaveText("Move to Refine Ready");
+  // One button starts it: the issue goes into the first stage.
+  await expect(page.getByTestId("workflow-start")).toHaveText("Move to Refining");
   await page.getByTestId("workflow-start").click();
   const running = page.getByTestId("workflow-running");
   await expect(running).toBeVisible({ timeout: 20_000 });
@@ -287,25 +285,17 @@ test("a project's workflow is set up in Settings: what happens at each status, w
     await expect(page.getByTestId("status-row-Refining")).toContainText("An agent works on it");
     await expect(page.getByTestId("status-row-Refining")).toContainText("Runs plan-issue");
 
-    // A queue only says where its issues are worked, and offers the status that has an agent.
-    await page.getByTestId("status-row-Refine Ready").click();
-    await page.getByTestId("status-kind-queue").click();
-    await expect(page.getByTestId("rule-to")).toHaveValue("Refining");
-    await shot(page, "settings-5-queue");
-    await page.getByTestId("status-done").click();
-    await expect(page.getByTestId("status-row-Refine Ready")).toContainText("then move to");
-
     // A status that waits for the person: a plan review asks only where each answer sends the issue.
     await page.getByTestId("status-row-Plan Review").click();
     await page.getByTestId("status-kind-human").click();
     await page.getByTestId("rule-review").getByRole("button", { name: "Review the plan" }).click();
-    await page.getByTestId("rule-approve-status").selectOption("Implementation Ready");
-    await page.getByTestId("rule-sendback-status").selectOption("Refine Ready");
+    await page.getByTestId("rule-approve-status").selectOption("Implementation");
+    await page.getByTestId("rule-sendback-status").selectOption("Refining");
     await shot(page, "settings-6-yours");
     await page.getByTestId("status-done").click();
 
     // A status the project does not have yet can be named in the same control.
-    await page.getByTestId("status-row-Implementation Ready").click();
+    await page.getByTestId("status-row-Implementation").click();
     await page.getByTestId("status-kind-agent").click();
     await page.getByTestId("rule-skill").selectOption("plan-issue");
     await page.getByTestId("rule-next-0-status").selectOption({ label: "New status…" });
@@ -313,10 +303,9 @@ test("a project's workflow is set up in Settings: what happens at each status, w
     await page.getByTestId("rule-next-0-status-new").press("Enter");
     await expect(page.getByTestId("rule-next-0-status")).toHaveValue("Validation");
     await page.getByTestId("status-done").click();
-    // Done is where an issue comes to rest: nothing can be queued or worked there.
+    // Done is where an issue comes to rest: no agent can work there.
     await page.getByTestId("status-row-Done").click();
     await expect(page.getByTestId("status-kind-agent")).toBeDisabled();
-    await expect(page.getByTestId("status-kind-queue")).toBeDisabled();
     await page.getByTestId("status-done").click();
 
     // A number that must be set can still be emptied while it is typed, and
@@ -344,7 +333,6 @@ test("a project's workflow is set up in Settings: what happens at each status, w
     const first = await stored();
     expect(first.workflow).toMatchObject({ maxParallel: 3 });
     expect(first.workflow?.statuses).toMatchObject({
-      "Refine Ready": { kind: "queue", to: "Refining" },
       Refining: {
         kind: "agent",
         skill: "plan-issue",
@@ -355,32 +343,29 @@ test("a project's workflow is set up in Settings: what happens at each status, w
         allowedTools: ["Read"],
       },
       "Plan Review": { kind: "human", review: "plan" },
-      "Implementation Ready": { kind: "agent", skill: "plan-issue", next: ["Validation"] },
+      Implementation: { kind: "agent", skill: "plan-issue", next: ["Validation"] },
     });
     // The status that was named is on the project's board now, and on this page.
     expect(first.statuses).toContain("Validation");
     await expect(page.getByTestId("status-row-Validation")).toContainText("Nothing happens here");
     await expect(page.getByTestId("workflow-remove")).toBeVisible();
 
-    // A workflow that does not hold together is refused, in the save bar, and nothing is stored.
-    await page.getByTestId("status-row-Refining").click();
-    await page.getByTestId("status-kind-none").click();
+    // A plan review that sends both answers to the same status is refused, in the save bar, and nothing is stored.
+    await page.getByTestId("status-row-Plan Review").click();
+    await page.getByTestId("rule-sendback-status").selectOption("Implementation");
     await page.getByTestId("status-done").click();
-    // The queue that fed it says so before anything is saved.
-    await expect(page.getByTestId("status-row-Refine Ready")).toContainText('No agent works in "Refining" yet');
     await page.getByTestId("workflow-save").click();
-    await expect(page.getByTestId("workflow-save-message")).toContainText('no agent works in "Refining"');
-    expect((await stored()).workflow?.statuses.Refining).toMatchObject({ skill: "plan-issue" });
+    await expect(page.getByTestId("workflow-save-message")).toContainText('lists the status "Implementation" twice');
+    expect((await stored()).workflow?.statuses["Plan Review"]).toMatchObject({ kind: "human" });
     await page.getByRole("button", { name: "Discard" }).click();
-    await expect(page.getByTestId("status-row-Refining")).toContainText("Runs plan-issue");
 
     // A skill the workflow names that is not in the repo: the status says nothing can start, and where to add it.
     await page.request.put(`${api}/api/projects/${project.id}/workflow`, {
-      data: { statuses: { "Implementation Ready": { kind: "agent", skill: "implement-issue", next: ["Validation"] } } },
+      data: { statuses: { Implementation: { kind: "agent", skill: "implement-issue", next: ["Validation"] } } },
     });
     await page.reload();
-    await expect(page.getByTestId("status-missing-Implementation Ready")).toContainText("No skill called implement-issue in this repo");
-    await page.getByTestId("status-row-Implementation Ready").click();
+    await expect(page.getByTestId("status-missing-Implementation")).toContainText("No skill called implement-issue in this repo");
+    await page.getByTestId("status-row-Implementation").click();
     await expect(page.getByTestId("rule-skill")).toHaveValue("implement-issue");
     await expect(page.getByTestId("rule-skill-missing")).toContainText(".claude/skills/implement-issue/SKILL.md");
     await shot(page, "settings-8-skill-missing");
@@ -411,6 +396,84 @@ test("a project's workflow is set up in Settings: what happens at each status, w
   }
 });
 
+test("the board orders its columns by the project or by the workflow, and remembers the choice", async ({ page, harness }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const repo = mkdtempSync(path.join(tmpdir(), "cockpit-it-wf-order-"));
+
+  try {
+    await factory(page, harness, repo);
+    await page.goto(`${harness.cockpitUrl}/issues`);
+    await page.getByTestId("issues-view-switch").getByRole("button", { name: "Board" }).click();
+    await page.getByTestId("issues-project-filter").selectOption({ label: "Greeter" });
+    await expect(page.getByTestId("board-order-switch")).toBeVisible({ timeout: 15_000 });
+
+    const columnNames = () =>
+      page
+        .getByTestId("board-columns")
+        .locator('[data-testid^="board-column-"]')
+        .evaluateAll((els) => els.map((el) => el.getAttribute("data-testid")?.replace("board-column-", "") ?? ""));
+
+    // Custom: the project's own statuses, so Implementation Ready sits before Implementation.
+    await expect
+      .poll(columnNames)
+      .toEqual([
+        "Backlog",
+        "Needs Detail",
+        "Refine Ready",
+        "Refining",
+        "Plan Review",
+        "Implementation Ready",
+        "Implementation",
+        "Code Review",
+        "Accepted",
+        "Done",
+        "Cancelled",
+      ]);
+
+    await page.getByTestId("board-order-switch").getByRole("button", { name: "Workflow order" }).click();
+    // Workflow: its own steps together, with the statuses it does not use still in their own order.
+    await expect
+      .poll(columnNames)
+      .toEqual([
+        "Backlog",
+        "Needs Detail",
+        "Refine Ready",
+        "Refining",
+        "Plan Review",
+        "Implementation",
+        "Code Review",
+        "Implementation Ready",
+        "Accepted",
+        "Done",
+        "Cancelled",
+      ]);
+
+    // A view choice, remembered for the next visit.
+    await page.reload();
+    await expect(page.getByTestId("board-order-switch").getByRole("button", { name: "Workflow order" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect
+      .poll(columnNames)
+      .toEqual([
+        "Backlog",
+        "Needs Detail",
+        "Refine Ready",
+        "Refining",
+        "Plan Review",
+        "Implementation",
+        "Code Review",
+        "Implementation Ready",
+        "Accepted",
+        "Done",
+        "Cancelled",
+      ]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("a project with nothing set can copy another project's workflow, as unsaved changes", async ({ page, harness }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const api = harness.cockpitUrl;
@@ -425,7 +488,7 @@ test("a project with nothing set can copy another project's workflow, as unsaved
     const target = await made("Rover", "RV");
     const saved = await page.request.put(`${api}/api/projects/${source.id}/workflow`, {
       data: {
-        statuses: { Waiting: { kind: "queue", to: "Refining" }, Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"] } },
+        statuses: { Waiting: { kind: "human", next: [] }, Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"] } },
       },
     });
     expect(saved.ok(), await saved.text()).toBe(true);
@@ -435,7 +498,7 @@ test("a project with nothing set can copy another project's workflow, as unsaved
     await page.getByTestId("workflow-copy").selectOption({ label: "Greeter" });
     // On the page to be read, not yet running anything.
     await expect(page.getByTestId("status-row-Refining")).toContainText("Runs plan-issue");
-    await expect(page.getByTestId("status-row-Waiting")).toContainText("A queue");
+    await expect(page.getByTestId("status-row-Waiting")).toContainText("Waits for you");
     await expect(page.getByTestId("workflow-save-message")).toHaveText("Unsaved changes");
     const before = await (await page.request.get(`${api}/api/projects/${target.id}/workflow`)).json();
     expect(before.workflow).toBeNull();
@@ -471,21 +534,17 @@ test("a reusable workflow is made once, reaches two projects, and refuses remova
     await page.getByTestId("reusable-workflow-create").click();
     await expect(page.getByTestId("reusable-workflow-name")).toHaveValue("Frontend", { timeout: 15_000 });
 
-    // An agent works in Refining, a queue feeds it, and a person reviews the plan.
+    // An agent works in Refining, and a person reviews the plan.
     await page.getByTestId("status-row-Refining").click();
     await page.getByTestId("status-kind-agent").click();
     await page.getByTestId("rule-skill").selectOption("plan-issue");
     await page.getByTestId("rule-next-0-status").selectOption("Plan Review");
     await page.getByTestId("status-done").click();
-    await page.getByTestId("status-row-Refine Ready").click();
-    await page.getByTestId("status-kind-queue").click();
-    await page.getByTestId("rule-to").selectOption("Refining");
-    await page.getByTestId("status-done").click();
     await page.getByTestId("status-row-Plan Review").click();
     await page.getByTestId("status-kind-human").click();
     await page.getByTestId("rule-review").getByRole("button", { name: "Review the plan" }).click();
-    await page.getByTestId("rule-approve-status").selectOption("Implementation Ready");
-    await page.getByTestId("rule-sendback-status").selectOption("Refine Ready");
+    await page.getByTestId("rule-approve-status").selectOption("Implementation");
+    await page.getByTestId("rule-sendback-status").selectOption("Refining");
     await page.getByTestId("status-done").click();
     await page.getByTestId("reusable-workflow-save").click();
     await expect(page.getByTestId("reusable-workflow-save")).toBeHidden({ timeout: 15_000 });
@@ -513,7 +572,7 @@ test("a reusable workflow is made once, reaches two projects, and refuses remova
 
     // A status added to the shared workflow reaches both boards.
     const changed = await page.request.put(`${api}/api/reusable-workflows/${shared?.id}`, {
-      data: { statuses: { Waiting: { kind: "queue", to: "Refining" } } },
+      data: { statuses: { Waiting: { kind: "human", next: [] } } },
     });
     expect(changed.ok(), await changed.text()).toBe(true);
     for (const project of [greeter, rover]) {
@@ -601,9 +660,8 @@ test("an issue is followed through its workflow from its page: started, planned,
     await expect(held).toContainText("Held at Implementation");
     await expect(held).toContainText("without moving");
     await shot(page, "desktop-5-held");
-    // Back in the queue it came from, which says what it is waiting for.
-    expect(await issueStatus(page, harness, key)).toBe("Implementation Ready");
-    // Held in its queue, it is still drawn at the status it waits for.
+    // Left where it is, held.
+    expect(await issueStatus(page, harness, key)).toBe("Implementation");
     await expect(page.getByTestId("workflow-stop-Implementation")).toHaveAttribute("data-position", "current");
 
     await page.getByTestId("workflow-runs-toggle").click();
@@ -619,15 +677,7 @@ test("an issue is followed through its workflow from its page: started, planned,
     // A run can be stopped from the page, which holds the issue again.
     await page.getByTestId("workflow-stop").click();
     await expect(held).toContainText("Stopped by you", { timeout: 20_000 });
-    expect(await issueStatus(page, harness, key)).toBe("Implementation Ready");
-
-    // Put by hand straight where the agent works, nothing picks it up: the page says so and offers to queue it.
-    await page.request.put(`${harness.cockpitUrl}/api/issues/${key}`, { data: { status: "Implementation" } });
-    await page.reload();
-    await expect(page.getByTestId("workflow-idle")).toContainText("Nothing is working on this");
-    await expect(page.getByTestId("workflow-queue")).toBeVisible();
-    await expect(page.getByTestId("workflow-running")).toHaveCount(0);
-    await shot(page, "desktop-7-idle");
+    expect(await issueStatus(page, harness, key)).toBe("Implementation");
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
@@ -663,7 +713,7 @@ test.describe("on a phone", () => {
       await followIssue(page, harness, key, "phone");
 
       // A status that is theirs offers its choices as buttons, plan or no plan.
-      await page.getByTestId("workflow-move-Implementation Ready").tap();
+      await page.getByTestId("workflow-move-Implementation").tap();
       const yours = page.getByTestId("workflow-yours");
       await expect(yours).toContainText("Code Review is yours", { timeout: 60_000 });
       // On a phone one line under the bars says where it is.
@@ -695,8 +745,8 @@ test.describe("on a phone", () => {
       await page.getByTestId("status-done").tap();
       // A status of the person's, where the plan is reviewed: two plain answers.
       await page.getByTestId("status-row-Plan Review").tap();
-      await expect(page.getByTestId("rule-approve-status")).toHaveValue("Implementation Ready");
-      await expect(page.getByTestId("rule-sendback-status")).toHaveValue("Refine Ready");
+      await expect(page.getByTestId("rule-approve-status")).toHaveValue("Implementation");
+      await expect(page.getByTestId("rule-sendback-status")).toHaveValue("Refining");
       await shot(page, "phone-8-yours");
       await page.getByTestId("status-done").tap();
       expect(await noSideways()).toBeLessThanOrEqual(1);
@@ -718,11 +768,10 @@ test("on a phone the running agent's text gets the row, with the buttons under i
       route.fulfill({
         json: {
           workflow: { enabled: true, statuses: RULES },
-          order: ["Refine Ready", "Refining", "Plan Review", "Implementation Ready", "Implementation", "Code Review"],
+          order: ["Refining", "Plan Review", "Implementation", "Code Review"],
           active: true,
           liveRunId: "run-1",
           attention: null,
-          idle: false,
           missingSkills: [],
           runs: [
             {

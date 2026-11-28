@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Bot, ChevronRight, CircleDashed, Clock, Plus, User, X } from "lucide-react";
+import { AlertTriangle, Bot, ChevronRight, CircleDashed, Plus, User, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ModelPickerList } from "@/components/model-picker-list";
 import { Button } from "@/components/ui/button";
@@ -10,7 +10,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { ALL_PROVIDERS, modelTuning } from "@/lib/model-picker";
 import { CONTEXT_SIZES, type ContextSize, DEFAULT_CONTEXT_SIZE, describeProviderModel } from "@/lib/models";
 import { cn } from "@/lib/utils";
-import { agentStatuses, newRule, ruleProblem } from "@/lib/workflow-display";
+import { newRule, ruleProblem } from "@/lib/workflow-display";
 import type {
   Provider,
   ThinkingLevel,
@@ -391,16 +391,20 @@ type Kind = "none" | WorkflowStatusRule["kind"];
 
 const KINDS: { kind: Kind; title: string; hint: string; Icon: typeof Bot }[] = [
   { kind: "none", title: "Nothing", hint: "It stays until someone moves it", Icon: CircleDashed },
-  { kind: "queue", title: "It queues for an agent", hint: "It waits here, then moves on when an agent is free", Icon: Clock },
-  { kind: "agent", title: "An agent works on it", hint: "A Claude session runs a workflow skill", Icon: Bot },
+  {
+    kind: "agent",
+    title: "An agent works on it",
+    hint: "It waits here until an agent is free, then a session runs a workflow skill",
+    Icon: Bot,
+  },
   { kind: "human", title: "It waits for me", hint: "Until I decide where it goes", Icon: User },
 ];
 
 /**
  * One status of a project, as the question it answers: what happens to an
- * issue here. Nothing, it queues for an agent, an agent works on it, or it
- * waits for you, and then only what that answer needs. It edits the rule it is
- * given and hands back the changed one (or none); the page saves the workflow.
+ * issue here. Nothing, an agent works on it, or it waits for you, and then
+ * only what that answer needs. It edits the rule it is given and hands back
+ * the changed one (or none); the page saves the workflow.
  */
 export function StatusEditor({
   status,
@@ -428,10 +432,6 @@ export function StatusEditor({
   function choose(next: Kind) {
     if (next === kind) return;
     if (next === "none") return onChange(undefined);
-    if (next === "queue") {
-      // The only place it can go is where an agent works, so offer the first.
-      return onChange({ kind: "queue", to: agentStatuses(rules).find((s) => s !== status) ?? "" });
-    }
     onChange(newRule(next));
   }
 
@@ -447,11 +447,11 @@ export function StatusEditor({
       <div className="min-h-0 flex-1 space-y-6 overflow-y-auto px-4 py-4">
         <Part
           title="What happens to an issue here?"
-          hint={finished ? `${status} is where an issue comes to rest, so nothing is queued or worked here.` : undefined}
+          hint={finished ? `${status} is where an issue comes to rest, so no agent can work here.` : undefined}
         >
           <div className="grid grid-cols-2 gap-2" data-testid="status-kind">
             {KINDS.map(({ kind: k, title, hint, Icon }) => {
-              const off = finished && (k === "queue" || k === "agent");
+              const off = finished && k === "agent";
               return (
                 <button
                   key={k}
@@ -473,21 +473,6 @@ export function StatusEditor({
             })}
           </div>
         </Part>
-
-        {rule?.kind === "queue" && (
-          <Part
-            title="Where does it go when an agent is free?"
-            hint="The skill, the model and the limits are set on that status, where the work happens."
-          >
-            <StatusSelect
-              label="The status an agent works these issues in"
-              value={rule.to}
-              onChange={(to) => onChange({ kind: "queue", to })}
-              statuses={others}
-              testId="rule-to"
-            />
-          </Part>
-        )}
 
         {rule?.kind === "agent" && (
           <AgentParts

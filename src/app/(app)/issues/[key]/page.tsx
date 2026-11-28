@@ -234,14 +234,16 @@ export default function IssueDetailPage() {
     setSavingDetails(false);
   }
 
-  async function changeStatus(status: string) {
-    if (!issue || status === issue.status) return;
+  /** True when the move was saved. */
+  async function changeStatus(status: string): Promise<boolean> {
+    if (!issue || status === issue.status) return false;
     setSavingStatus(true);
     setStatusError(null);
     const result = await patchIssue(issue.key, { status });
     if (result.ok) setIssue(result.issue);
     else setStatusError(result.error);
     setSavingStatus(false);
+    return result.ok;
   }
 
   async function changePriority(priority: number) {

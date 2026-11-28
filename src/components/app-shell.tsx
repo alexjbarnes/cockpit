@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { UsageButton } from "@/components/usage-modal";
 import { useEmbedded } from "@/hooks/use-embedded";
 import { useIsDesktop } from "@/hooks/use-is-desktop";
+import { useIsWideDesktop } from "@/hooks/use-is-wide-desktop";
 import { usePlaceMemory } from "@/hooks/use-place-memory";
 import { useSettings } from "@/hooks/use-settings";
 import { WebSocketProvider } from "@/hooks/use-websocket";
@@ -76,6 +77,10 @@ interface ShellContextValue {
   /** Opens a page in the page modal when the setting allows it. Returns false
    *  when it did not, so the caller can navigate instead. */
   openPageModal: (path: string) => boolean;
+  /** 1280px or wider: Files & changes is a right rail beside the session
+   *  rather than a section of the left sidebar. One value for both, so the two
+   *  can never be mounted together. */
+  isWideDesktop: boolean;
 }
 
 const ShellContext = createContext<ShellContextValue>({
@@ -99,6 +104,7 @@ const ShellContext = createContext<ShellContextValue>({
   tabActions: null,
   setTabActions: () => {},
   openPageModal: () => false,
+  isWideDesktop: false,
 });
 
 export function useShell() {
@@ -301,6 +307,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const embedded = useEmbedded();
   const pathname = usePathname();
   const isDesktop = useIsDesktop();
+  const isWideDesktop = useIsWideDesktop();
   // The pinned session list sits beside a session and beside the Sessions
   // home on a desktop. On a phone the home shows its own pinned strip, and a
   // session gets the drawer.
@@ -425,6 +432,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       tabActions,
       setTabActions,
       openPageModal,
+      isWideDesktop,
     }),
     [
       setHeader,
@@ -445,6 +453,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       tabActions,
       setTabActions,
       openPageModal,
+      isWideDesktop,
     ],
   );
 

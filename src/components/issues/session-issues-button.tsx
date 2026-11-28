@@ -1,6 +1,6 @@
 "use client";
 
-import { ClipboardList, Loader2, Plus, X } from "lucide-react";
+import { ClipboardList, Loader2, Plus, Settings, X } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShell } from "@/components/app-shell";
@@ -315,8 +315,20 @@ export function SessionIssuesButton() {
                     ))}
                 </select>
                 <button
-                  onClick={() => setNewOpen(true)}
+                  onClick={() => {
+                    setOpenInUrl(false);
+                    router.push("/settings/projects");
+                  }}
                   className="ml-auto rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  aria-label="Issue settings"
+                  title="Issue settings"
+                  data-testid="session-issues-settings"
+                >
+                  <Settings className="h-4 w-4" />
+                </button>
+                <button
+                  onClick={() => setNewOpen(true)}
+                  className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                   aria-label="New issue"
                   title="New issue"
                   data-testid="session-issues-new"

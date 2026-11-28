@@ -29,7 +29,7 @@ import {
 import { mergeIssueChanges, resolveIssueDrop, sendIssuePlacement } from "@/lib/issue-drag";
 import { createStaleGuard } from "@/lib/stale-guard";
 import { cn } from "@/lib/utils";
-import type { Issue, IssueStatus, Project } from "@/types";
+import type { Issue, IssueStatus, Project, Workflow } from "@/types";
 
 type IssueView = "status" | "project" | "board";
 
@@ -54,6 +54,7 @@ const QUICK_FILTERS: { value: QuickFilter; label: string }[] = [
 const VIEW_KEY = "cockpit_issues_view";
 const FILTERS_KEY = "cockpit_issues_filters";
 const PROJECT_OPEN_KEY = "cockpit_issues_projects_open";
+const BOARD_ORDER_KEY = "cockpit_issues_board_order";
 
 function getProjectOpen(id: string): boolean {
   try {
@@ -182,6 +183,8 @@ export default function IssuesPage() {
   const [statusFilter, setStatusFilter] = useState<IssueStatus | "">("");
   const [newOpen, setNewOpen] = useState(false);
   const [view, setView] = useState<IssueView>("status");
+  const [boardOrder, setBoardOrder] = useState<"custom" | "workflow">("custom");
+  const [boardWorkflow, setBoardWorkflow] = useState<{ projectId: string; workflow: Workflow } | null>(null);
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
   const [filtersHydrated, setFiltersHydrated] = useState(false);
   const [moveError, setMoveError] = useState<string | null>(null);
@@ -189,6 +192,7 @@ export default function IssuesPage() {
   useEffect(() => {
     const stored = localStorage.getItem(VIEW_KEY);
     if (stored === "status" || stored === "project" || stored === "board") setView(stored);
+    if (localStorage.getItem(BOARD_ORDER_KEY) === "workflow") setBoardOrder("workflow");
     try {
       const raw = localStorage.getItem(FILTERS_KEY);
       if (raw) {
@@ -228,6 +232,13 @@ export default function IssuesPage() {
     setView(next);
     try {
       localStorage.setItem(VIEW_KEY, next);
+    } catch {}
+  }, []);
+
+  const changeBoardOrder = useCallback((next: "custom" | "workflow") => {
+    setBoardOrder(next);
+    try {
+      localStorage.setItem(BOARD_ORDER_KEY, next);
     } catch {}
   }, []);
 
@@ -290,6 +301,32 @@ export default function IssuesPage() {
   // falls back to the built-in lifecycle (selectedProject undefined).
   const selectedProject = useMemo(() => projects.find((p) => p.id === projectFilter), [projects, projectFilter]);
 
+  // Workflow view needs the workflow's own step order, which the issues route
+  // does not carry. Read it for the selected project while the board is shown.
+  useEffect(() => {
+    if (view !== "board" || !selectedProject || !settings.workflowsEnabled) {
+      setBoardWorkflow(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/projects/${selectedProject.id}/workflow`);
+        if (!res.ok) return;
+        const body = (await res.json()) as { workflow: Workflow | null };
+        if (!cancelled && body.workflow) setBoardWorkflow({ projectId: selectedProject.id, workflow: body.workflow });
+      } catch {
+        // The board falls back to the project's own order.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [view, selectedProject, settings.workflowsEnabled]);
+
+  const workflowForBoard = selectedProject && boardWorkflow?.projectId === selectedProject.id ? boardWorkflow.workflow : null;
+  const canOrderByWorkflow = !!workflowForBoard && Object.keys(workflowForBoard.statuses).length > 0;
+
   // Empty statuses are in the list so a drag can drop into one; the list itself
   // renders them only while a drag is in flight. A selected project supplies
   // its own status set and display order; All Projects keeps the canonical one.
@@ -348,7 +385,12 @@ export default function IssuesPage() {
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <select value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)} className={SELECT_CLASS}>
+          <select
+            value={projectFilter}
+            onChange={(e) => setProjectFilter(e.target.value)}
+            className={SELECT_CLASS}
+            data-testid="issues-project-filter"
+          >
             <option value="">All Projects</option>
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -356,6 +398,18 @@ export default function IssuesPage() {
               </option>
             ))}
           </select>
+          {view === "board" && canOrderByWorkflow && (
+            <Segmented
+              label="Board order"
+              testId="board-order-switch"
+              value={boardOrder}
+              options={[
+                { value: "custom", label: "Custom order" },
+                { value: "workflow", label: "Workflow order" },
+              ]}
+              onChange={changeBoardOrder}
+            />
+          )}
           {view === "status" && (
             <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value as IssueStatus | "")} className={SELECT_CLASS}>
               {ALL_STATUSES.map((s) => (
@@ -404,6 +458,8 @@ export default function IssuesPage() {
           <KanbanBoard
             issues={filtered}
             project={selectedProject}
+            workflow={workflowForBoard}
+            order={boardOrder}
             projectNames={projectNames}
             showProject={!projectFilter}
             onIssueClick={(issue) => router.push(`/issues/${encodeURIComponent(issue.key)}`)}

@@ -4,7 +4,7 @@
 import type { WorkflowAgentRule, WorkflowRun, WorkflowStatusRule } from "@/types";
 
 /** What the workflow is doing with an issue right now, in the order a person cares. */
-export type FlowState = "attention" | "yours" | "running" | "queued";
+export type FlowState = "attention" | "yours" | "asking" | "running" | "queued";
 
 export interface IssueFlow {
   state: FlowState;
@@ -17,16 +17,18 @@ export interface IssueFlow {
   /** The session to watch, for "running". */
   sessionId?: string;
   startedAt?: number;
+  /** The first question, for "asking". */
+  question?: string;
+  /** Queued while the engine is paused, so nothing will take it yet. */
+  paused?: boolean;
 }
 
 /** What happens at one of a project's statuses. */
 export interface StatusInfo {
   status: string;
-  kind: "queue" | "agent" | "human";
-  /** The skill run here, or in the status this queue feeds. */
+  kind: "agent" | "human";
+  /** The skill run here. */
   skill?: string;
-  /** A queue: the status its issues are worked in. */
-  to?: string;
   /** The skill is not in the project's repo, so nothing starts. */
   missing?: boolean;
   review?: "plan";
@@ -49,6 +51,7 @@ export interface WorkflowActivityView {
   queued: ActivityRow[];
   waiting: ActivityRow[];
   attention: (ActivityRow & { reason: string; at: number })[];
+  asking?: (ActivityRow & { runId: string; sessionId: string; question: string; at: number })[];
   statuses?: Record<string, StatusInfo[]>;
   blocked?: { projectId: string; status: string; skill: string }[];
 }
@@ -76,10 +79,9 @@ export function infoForStatus(
   return found;
 }
 
-/** The few words a status's heading carries: what waits here, runs here, or whose it is. */
+/** The few words a status's heading carries: what runs here, or whose it is. */
 export function statusTag(info: StatusInfo): string {
   if (info.kind === "human") return "Yours";
-  if (info.kind === "queue") return "Queue";
   return info.skill ?? "Agent";
 }
 
@@ -87,7 +89,6 @@ export function statusTag(info: StatusInfo): string {
 export function statusTagTitle(info: StatusInfo): string {
   if (info.kind === "human") return info.review === "plan" ? "Issues here wait for you to review the plan" : "Issues here wait for you";
   const missing = info.missing ? `, but there is no "${info.skill}" skill in the repo, so nothing starts` : "";
-  if (info.kind === "queue") return `Issues here wait for an agent, then move to "${info.to}"${missing}`;
   return `An agent runs the "${info.skill}" skill on issues here${missing}`;
 }
 
@@ -99,9 +100,12 @@ export function statusTagTitle(info: StatusInfo): string {
 export function issueFlows(activity: WorkflowActivityView | null | undefined): Map<string, IssueFlow> {
   const flows = new Map<string, IssueFlow>();
   if (!activity) return flows;
-  for (const q of activity.queued) flows.set(q.issueKey, { state: "queued", status: q.status, skill: q.skill });
+  for (const q of activity.queued)
+    flows.set(q.issueKey, { state: "queued", status: q.status, skill: q.skill, ...(activity.paused ? { paused: true } : {}) });
   for (const r of activity.running)
     flows.set(r.issueKey, { state: "running", status: r.status, skill: r.skill, sessionId: r.sessionId, startedAt: r.startedAt });
+  for (const a of activity.asking ?? [])
+    flows.set(a.issueKey, { state: "asking", status: a.status, skill: a.skill, sessionId: a.sessionId, question: a.question });
   for (const w of activity.waiting) flows.set(w.issueKey, { state: "yours", status: w.status });
   for (const a of activity.attention) flows.set(a.issueKey, { state: "attention", status: a.status, skill: a.skill, reason: a.reason });
   return flows;
@@ -110,9 +114,25 @@ export function issueFlows(activity: WorkflowActivityView | null | undefined): M
 export const FLOW_LABEL: Record<FlowState, string> = {
   attention: "Held",
   yours: "Yours",
+  asking: "Asking you",
   running: "Running",
   queued: "Queued",
 };
+
+/** The question texts out of an AskUserQuestion input, `[]` for anything else. */
+export function questionTexts(input: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    const questions = (parsed as { questions?: unknown } | null)?.questions;
+    if (!Array.isArray(questions)) return [];
+    return questions.flatMap((q) => {
+      const text = (q as { question?: unknown } | null)?.question;
+      return typeof text === "string" ? [text] : [];
+    });
+  } catch {
+    return [];
+  }
+}
 
 /** One line on what the workflows are doing, for the bar above the issue list. */
 /** How long something took or has been going: "45s", "4m 12s", "2h 05m". */
@@ -157,17 +177,9 @@ export function statusRows(rules: Rules, order: readonly string[]): StatusRow[] 
   return rows;
 }
 
-/** The statuses an agent works in, for a queue to point at. */
+/** The statuses an agent works in. */
 export function agentStatuses(rules: Rules): string[] {
   return Object.keys(rules).filter((status) => rules[status].kind === "agent");
-}
-
-/** The queues that feed an agent's status. */
-export function queuesFor(rules: Rules, status: string): string[] {
-  return Object.keys(rules).filter((name) => {
-    const rule = rules[name];
-    return rule.kind === "queue" && rule.to === status;
-  });
 }
 
 /** A place on an issue's way through its workflow: where an agent works on it or a person decides. */
@@ -179,9 +191,52 @@ export interface TrackStop {
 }
 
 /**
- * The stops an issue's progress is drawn through, in board order. A queue is
- * not one: it is the wait before the stop it feeds.
+ * The order a workflow's own steps run in: from the first step it lists,
+ * following each step's primary outcome, then any step the walk did not reach.
+ * A send-back is a later choice, so a cycle does not set the order.
  */
+export function workflowStepOrder(rules: Rules): string[] {
+  const steps = Object.keys(rules);
+  if (steps.length === 0) return [];
+  const primary = (rule: WorkflowStatusRule): string | undefined =>
+    rule.kind === "agent" ? rule.next.find(Boolean) : rule.next.find((c) => c.status)?.status;
+  const order: string[] = [];
+  const seen = new Set<string>();
+  const walk = (start: string) => {
+    let status: string | undefined = start;
+    while (status && !seen.has(status)) {
+      const rule = Object.hasOwn(rules, status) ? rules[status] : undefined;
+      if (!rule) break;
+      seen.add(status);
+      order.push(status);
+      status = primary(rule);
+    }
+  };
+  walk(steps[0]);
+  for (const status of steps) walk(status);
+  return order;
+}
+
+/**
+ * The board's columns with the workflow's steps together, in the workflow's
+ * order, where the first step sat. A column the workflow does not use keeps
+ * its own order around them, so the workflow never has to name Backlog, Done
+ * or anything else it does not run.
+ */
+export function orderByWorkflow<T extends { name: string }>(columns: T[], rules: Rules): T[] {
+  const steps = workflowStepOrder(rules);
+  if (steps.length === 0) return columns;
+  const stepSet = new Set(steps);
+  const first = columns.findIndex((column) => stepSet.has(column.name));
+  if (first === -1) return columns;
+  const before = columns.slice(0, first).filter((column) => !stepSet.has(column.name));
+  const after = columns.filter((column, i) => i > first && !stepSet.has(column.name));
+  const byName = new Map(columns.map((column) => [column.name, column]));
+  const block = steps.map((status) => byName.get(status)).filter((column): column is T => column !== undefined);
+  return [...before, ...block, ...after];
+}
+
+/** The stops an issue's progress is drawn through, in board order. */
 export function trackStops(rules: Rules, order: readonly string[]): TrackStop[] {
   const stops: TrackStop[] = [];
   for (const { status, rule } of statusRows(rules, order)) {
@@ -191,11 +246,9 @@ export function trackStops(rules: Rules, order: readonly string[]): TrackStop[] 
   return stops;
 }
 
-/** The stop an issue in `status` is at, or waiting for: -1 when it is at none. */
-export function trackPosition(stops: readonly TrackStop[], rules: Rules, status: string): number {
-  const rule = ruleOf(rules, status);
-  const at = rule?.kind === "queue" ? rule.to : status;
-  return stops.findIndex((s) => s.status === at);
+/** The stop an issue in `status` is at: -1 when it is at none. */
+export function trackPosition(stops: readonly TrackStop[], status: string): number {
+  return stops.findIndex((s) => s.status === status);
 }
 
 /** Where each stop stands for an issue at stop `at`: behind it, on it, or ahead. */
@@ -223,7 +276,6 @@ export function agentSummary(rule: WorkflowAgentRule, modelName?: string): strin
 
 /** A rule as a blank form starts it. */
 export function newRule(kind: WorkflowStatusRule["kind"]): WorkflowStatusRule {
-  if (kind === "queue") return { kind, to: "" };
   if (kind === "human") return { kind, next: [] };
   return { kind, skill: "", next: [""], permission: "bypass" };
 }
@@ -235,11 +287,6 @@ export function newRule(kind: WorkflowStatusRule["kind"]): WorkflowStatusRule {
 export function ruleProblem(rules: Rules, status: string): string | undefined {
   const rule = ruleOf(rules, status);
   if (!rule) return undefined;
-  if (rule.kind === "queue") {
-    if (!rule.to) return "Choose the status an agent works these issues in.";
-    if (ruleOf(rules, rule.to)?.kind !== "agent") return `No agent works in "${rule.to}" yet. Set that status up first.`;
-    return undefined;
-  }
   if (rule.kind === "agent") {
     if (!rule.skill) return "Choose the skill the agent runs.";
     if (rule.next.filter(Boolean).length === 0) return "Choose where the issue goes when the agent finishes.";

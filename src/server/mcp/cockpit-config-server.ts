@@ -411,11 +411,9 @@ function describeWorkflowStatuses(statuses: Record<string, WorkflowStatusRule>):
   return Object.fromEntries(
     Object.entries(statuses).map(([status, rule]) => [
       status,
-      rule.kind === "queue"
-        ? `queue for ${rule.to}`
-        : rule.kind === "agent"
-          ? `agent runs ${rule.skill}, then ${rule.next.join(" or ")}`
-          : `waits for the user${rule.review ? " (plan review)" : ""}`,
+      rule.kind === "agent"
+        ? `agent runs ${rule.skill}, then ${rule.next.join(" or ")}`
+        : `waits for the user${rule.review ? " (plan review)" : ""}`,
     ]),
   );
 }
@@ -508,8 +506,7 @@ const WORKFLOW_STATUSES_SCHEMA = {
   additionalProperties: {
     type: ["object", "null"],
     properties: {
-      kind: { type: "string", enum: ["queue", "agent", "human"] },
-      to: { type: "string", description: "queue: the status an agent works the issue in." },
+      kind: { type: "string", enum: ["agent", "human"] },
       skill: {
         type: "string",
         description: "agent: the skill's folder name under .claude/skills in a project's repo, or under ~/.claude/skills.",
@@ -992,13 +989,17 @@ const TOOL_DEFINITIONS = [
   {
     name: "create_issue",
     description:
-      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one, and every new issue starts in the "Backlog" status.',
+      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one. It starts in the "Backlog" status unless `status` names another status on the project\'s board.',
     inputSchema: {
       type: "object",
       properties: {
         project: { type: "string", description: 'Project id or prefix (e.g. "CK") to create the issue under.' },
         title: { type: "string" },
         description: { type: "string", description: "Markdown body. Optional." },
+        status: {
+          type: "string",
+          description: "A status on the project's board (from list_projects), e.g. Backlog or Refine Ready. Omit for Backlog.",
+        },
         priority: { type: "number", enum: [...PRIORITIES], description: "Linear's 0 (urgent) - 4 (low) scale. Optional." },
         labels: { type: "array", items: { type: "string" }, description: "Optional." },
       },
@@ -1137,7 +1138,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "list_workflows",
     description:
-      "List every project and its workflow. A workflow says what happens to an issue at each of the project's statuses: nothing, it queues for an agent, an agent works on it by running a skill, or it waits for the user. A project uses either its own workflow or a reusable one it selects. For each project: whether it has a workflow, where it comes from (own, reusable, or missing when a selected reusable workflow has been removed), whether it is on, and its statuses that have a rule. Use list_reusable_workflows for the shared definitions themselves.",
+      "List every project and its workflow. A workflow says what happens to an issue at each of the project's statuses: nothing, an agent works on it by running a skill, or it waits for the user. A project uses either its own workflow or a reusable one it selects. For each project: whether it has a workflow, where it comes from (own, reusable, or missing when a selected reusable workflow has been removed), whether it is on, and its statuses that have a rule. Use list_reusable_workflows for the shared definitions themselves.",
     inputSchema: { type: "object", properties: {}, required: [] },
   },
   {
@@ -1155,10 +1156,10 @@ const TOOL_DEFINITIONS = [
     description:
       "Create or change a project's own workflow, or select a reusable one. Give only what changes. `reusable` selects a reusable workflow by name or id, and null returns the project to its own workflow. While a reusable one is selected, this tool cannot change `statuses`, `enabled` or `maxParallel`: change those with update_reusable_workflow, or set reusable: null first. The project's own workflow is kept while a reusable one is selected, so switching back restores it. " +
       "`statuses` is keyed by status name and merges into the workflow: a status you name is set, null clears it (nothing happens there), and the rest are left as they are. A status the project does not have yet is added to its board. " +
-      'Three kinds of rule. {"kind":"queue","to":"Refining"}: issues wait here, and when an agent is free Cockpit moves the issue to `to`, which must be a status with an agent rule. {"kind":"agent","skill":"plan-issue","next":["Plan Review","Needs Detail"]}: while the issue is in this status an agent runs that skill and ends by moving the issue to one of `next`, the only statuses it may move it to. {"kind":"human","review":"plan","next":[{"status":"Implementation Ready","label":"Approve","role":"approve"},{"status":"Refine Ready","label":"Send back","role":"sendBack"}]}: the issue waits for the user; with review "plan" they review the issue\'s plan and the two roles are required, without it each `next` entry is a button. ' +
-      "An agent status needs no queue in front of it: without one, issues that arrive wait and are worked in that status. An agent's `next` may not name its own queue. Done and Cancelled cannot be a queue or have an agent. " +
+      'Two kinds of rule. {"kind":"agent","skill":"plan-issue","next":["Plan Review","Needs Detail"]}: while the issue is in this status an agent runs that skill and ends by moving the issue to one of `next`, the only statuses it may move it to. The status is also where its issues wait for an agent, so a stage is one status: there is no separate queue status, and an issue in it starts as soon as a slot is free. {"kind":"human","review":"plan","next":[{"status":"Implementation","label":"Approve","role":"approve"},{"status":"Refinement","label":"Send back","role":"sendBack"}]}: the issue waits for the user; with review "plan" they review the issue\'s plan and the two roles are required, without it each `next` entry is a button. ' +
+      "An agent's `next` may not name its own status. Done and Cancelled cannot have an agent. " +
       "The skill must exist in the repo at .claude/skills/<skill>/SKILL.md, or in your user skills at ~/.claude/skills/<skill>/SKILL.md; the repo's copy wins. When the rule uses the issue's own worktree (the default is the project folder), a repo skill must be committed and on the project's base branch, since the worktree is cut from it; a user skill is always available. " +
-      "What such a skill must do, since it runs with nobody watching: it is told the issue's key; it reads the issue with get_issue (the description is the requirement, `plan` the approved plan with any review feedback, the comments what came before); it does its work in the directory it is given and makes no worktree or branch of its own; a planning skill writes the plan with set_issue_plan and leaves the description alone; it asks no questions; and its last action is update_issue moving the issue to one of the statuses it is told it may use. " +
+      "What such a skill must do, since it runs with nobody watching: it is told the issue's key; it reads the issue with get_issue (the description is the requirement, `plan` the approved plan with any review feedback, the comments what came before); it does its work in the directory it is given and makes no worktree or branch of its own; a planning skill writes the plan with set_issue_plan and leaves the description alone; it asks with AskUserQuestion only when the outcome depends on the answer, and its run waits for the person; and its last action is update_issue moving the issue to one of the statuses it is told it may use. " +
       "Turning a workflow on lets agents start by themselves and widening an agent's permissions lets them do more unattended: both are the user's decision. Returns the saved workflow and any statuses added to the project.",
     inputSchema: {
       type: "object",
@@ -1207,7 +1208,7 @@ const TOOL_DEFINITIONS = [
     name: "update_reusable_workflow",
     description:
       "Create a reusable workflow, or change one. Omit `reusable` and give a `name` to create; give `reusable` (name or id) to change that one. Changes reach every project using it: a status it names that a project lacks is added to that project's board, and a hidden built-in it names is shown again. A project whose custom status differs only by case from the workflow's spelling is refused, because the shared spelling cannot be changed for one project. " +
-      "`statuses` is keyed by status name and merges: a status you name is set, null clears it, and the rest stay. The rule kinds are the same as update_workflow's: a queue for an agent, an agent running a skill with the statuses it may move to, or a status that waits for a person. `maxParallel` is issues worked at once in each project using it; a rule's `maxParallel` is the same within that status. " +
+      "`statuses` is keyed by status name and merges: a status you name is set, null clears it, and the rest stay. The rule kinds are the same as update_workflow's: an agent running a skill with the statuses it may move to (its issues wait in the same status), or a status that waits for a person. `maxParallel` is issues worked at once in each project using it; a rule's `maxParallel` is the same within that status. " +
       "A skill may be in a project's repo at .claude/skills/<skill>/SKILL.md or in your user skills at ~/.claude/skills/<skill>/SKILL.md; the repo's copy wins. A skill missing from one project's repo but present in your user directory still runs there. " +
       "Removing a status here does not remove it from a project's board; issues in it are never orphaned. Returns the saved workflow and the projects whose boards gained statuses.",
     inputSchema: {
@@ -2299,6 +2300,7 @@ async function handleToolCall(
         }
 
         const description = typeof args.description === "string" ? args.description : undefined;
+        const status = typeof args.status === "string" ? args.status.trim() : undefined;
 
         let priority: 0 | 1 | 2 | 3 | 4 | undefined;
         if (args.priority !== undefined) {
@@ -2319,13 +2321,13 @@ async function handleToolCall(
           labels = args.labels as string[];
         }
 
-        // buildIssue's IssueInput type has no key/id/createdAt/activity/status
-        // field at all (see issue-storage.ts), so nothing the caller put in
-        // args under those names — however plausible-looking — ever reaches
-        // the stored issue. Only the five fields picked out above are read,
-        // and the actor comes from the token, never from args.
+        // buildIssue's IssueInput type has no key/id/createdAt/activity field
+        // at all (see issue-storage.ts), so nothing the caller put in args
+        // under those names — however plausible-looking — ever reaches the
+        // stored issue. Only the fields picked out above are read, and the
+        // actor comes from the token, never from args.
         const actor = actorFromCaller(caller);
-        const issue = buildIssue({ projectId: project.id, title, description, priority, labels }, actor);
+        const issue = buildIssue({ projectId: project.id, title, description, status, priority, labels }, actor);
         saveIssue(issue);
         return { content: [{ type: "text", text: JSON.stringify({ created: issue }, null, 2) }] };
       }

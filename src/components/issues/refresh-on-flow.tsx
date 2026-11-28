@@ -8,7 +8,7 @@ import { useWorkflowFlows } from "@/components/issues/issue-flow";
 export function RefreshOnFlow({ onChange }: { onChange: () => void }) {
   const { activity } = useWorkflowFlows();
   const mark = activity
-    ? [activity.running, activity.queued, activity.waiting, activity.attention]
+    ? [activity.running, activity.queued, activity.waiting, activity.attention, activity.asking ?? []]
         .map((list) => list.map((r) => r.issueKey).join(","))
         .join("|")
     : "";

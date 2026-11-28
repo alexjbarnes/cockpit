@@ -7,9 +7,11 @@ import { PlanBridgeProvider, usePlanBridge } from "@/contexts/plan-bridge";
 import type { Tab, TerminalTab } from "@/contexts/tab-context";
 import { TabProvider, useTabContext } from "@/contexts/tab-context";
 import { useIsDesktop } from "@/hooks/use-is-desktop";
+import { useSessionRightPanel } from "@/hooks/use-session-right-panel";
 import { useSettings } from "@/hooks/use-settings";
 import { useWebSocket } from "@/hooks/use-websocket";
 import { pathBasename } from "@/lib/path";
+import { RIGHT_PANEL_MIN_WIDTH } from "@/lib/session-right-panel";
 import { cn } from "@/lib/utils";
 import { useShell, useShellCwd } from "./app-shell";
 import { ChangesView } from "./changes-view";
@@ -18,6 +20,7 @@ import { DiffView } from "./diff-view";
 import { FilesView } from "./files-view";
 import { SessionPlanView } from "./plan-review/session-plan-view";
 import { ResizeHandle } from "./resize-handle";
+import { SessionRightPanel } from "./session-right-panel";
 import { TabBar } from "./tab-bar";
 
 const TerminalPanel = dynamic(() => import("./terminal-panel").then((m) => m.TerminalPanel), { ssr: false });
@@ -41,10 +44,18 @@ export function TabbedSessionView(props: TabbedSessionViewProps) {
 
 function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessionViewProps) {
   const tabs = useTabContext()!;
-  const { setTabActions } = useShell();
+  const { setTabActions, isWideDesktop } = useShell();
   const isDesktop = useIsDesktop();
   const containerRef = useRef<HTMLDivElement>(null);
   const [splitRatio, setSplitRatio] = useState(0.5);
+  // Files & changes rail: open state and width are remembered per session.
+  const {
+    open: rightOpen,
+    width: rightWidth,
+    setOpen: setRightOpen,
+    setWidth: setRightWidth,
+    toggle: toggleRight,
+  } = useSessionRightPanel(sessionId);
   // Where the CLI is actually working. EnterWorktree moves a session into a
   // git worktree; the file tree, diffs, changes and new terminals follow it,
   // and the tag above the tabs says which worktree it is.
@@ -173,6 +184,7 @@ function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessi
     [tabs, rightPaneTabIds],
   );
 
+  let content: React.ReactNode;
   if (isSplit) {
     const leftFileTabs = fileTabs.filter((t) => !rightPaneTabIds.includes(t.id));
     const leftDiffTabs = diffTabs.filter((t) => !rightPaneTabIds.includes(t.id));
@@ -183,139 +195,157 @@ function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessi
     const rightTerminalTabs = terminalTabs.filter((t) => rightPaneTabIds.includes(t.id));
     const rightHasChanges = hasChanges && rightPaneTabIds.includes("changes");
 
-    return (
-      <>
-        {worktreeTag}
-        <TabBar splitRatio={isSplit ? splitRatio : undefined} />
-        <div ref={containerRef} className="flex-1 min-h-0 flex flex-row">
-          <div
-            className="flex flex-col min-w-0 min-h-0"
-            style={{ width: `${(1 - splitRatio) * 100}%` }}
-            onDragOver={handlePaneDragOver}
-            onDrop={handleLeftPaneDrop}
-          >
-            <ChatView
-              sessionId={sessionId}
-              cwd={liveCwd}
-              initialName={initialName}
-              historyView={historyView}
-              className={cn(activeTabId !== "chat" && "hidden")}
-            />
-            {leftFileTabs.map((tab) => (
-              <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
-                <FilesView cwd={liveCwd} initialFile={tab.filePath} />
-              </div>
-            ))}
-            {leftDiffTabs.map((tab) => (
-              <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
-                <DiffView cwd={liveCwd} filePath={tab.filePath} sessionId={sessionId} />
-              </div>
-            ))}
-            {leftHasChanges && (
-              <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "changes" && "hidden")}>
-                <ChangesView cwd={liveCwd} sessionId={sessionId} embeddedChat={false} />
-              </div>
-            )}
-            {hasPlan && !rightPaneTabIds.includes("plan") && (
-              <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "plan" && "hidden")}>
-                <SessionPlanView sessionId={sessionId} active={activeTabId === "plan"} />
-              </div>
-            )}
-            {leftTerminalTabs.map((tab) => (
-              <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0 min-w-0", activeTabId !== tab.id && "hidden")}>
-                <TerminalPanel
-                  terminalId={tab.terminalId}
-                  cwd={liveCwd}
-                  active={activeTabId === tab.id}
-                  onTerminalReplaced={tabs.replaceTerminalId}
-                />
-              </div>
-            ))}
-          </div>
-          <ResizeHandle onResize={handleResize} />
-          <div
-            className="flex flex-col min-w-0 min-h-0"
-            style={{ width: `${splitRatio * 100}%` }}
-            onDragOver={handlePaneDragOver}
-            onDrop={handleRightPaneDrop}
-          >
-            {rightFileTabs.map((tab) => (
-              <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", splitTabId !== tab.id && "hidden")}>
-                <FilesView cwd={liveCwd} initialFile={tab.filePath} />
-              </div>
-            ))}
-            {rightDiffTabs.map((tab) => (
-              <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", splitTabId !== tab.id && "hidden")}>
-                <DiffView cwd={liveCwd} filePath={tab.filePath} sessionId={sessionId} />
-              </div>
-            ))}
-            {rightHasChanges && (
-              <div className={cn("flex flex-col flex-1 min-h-0", splitTabId !== "changes" && "hidden")}>
-                <ChangesView cwd={liveCwd} sessionId={sessionId} embeddedChat={false} />
-              </div>
-            )}
-            {hasPlan && rightPaneTabIds.includes("plan") && (
-              <div className={cn("flex flex-col flex-1 min-h-0", splitTabId !== "plan" && "hidden")}>
-                <SessionPlanView sessionId={sessionId} active={splitTabId === "plan"} />
-              </div>
-            )}
-            {rightTerminalTabs.map((tab) => (
-              <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0 min-w-0", splitTabId !== tab.id && "hidden")}>
-                <TerminalPanel
-                  terminalId={tab.terminalId}
-                  cwd={liveCwd}
-                  active={splitTabId === tab.id}
-                  onTerminalReplaced={tabs.replaceTerminalId}
-                />
-              </div>
-            ))}
-          </div>
+    content = (
+      <div ref={containerRef} className="flex-1 min-h-0 flex flex-row">
+        <div
+          className="flex flex-col min-w-0 min-h-0"
+          style={{ width: `${(1 - splitRatio) * 100}%` }}
+          onDragOver={handlePaneDragOver}
+          onDrop={handleLeftPaneDrop}
+        >
+          <ChatView
+            sessionId={sessionId}
+            cwd={liveCwd}
+            initialName={initialName}
+            historyView={historyView}
+            className={cn(activeTabId !== "chat" && "hidden")}
+          />
+          {leftFileTabs.map((tab) => (
+            <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
+              <FilesView cwd={liveCwd} initialFile={tab.filePath} />
+            </div>
+          ))}
+          {leftDiffTabs.map((tab) => (
+            <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
+              <DiffView cwd={liveCwd} filePath={tab.filePath} sessionId={sessionId} />
+            </div>
+          ))}
+          {leftHasChanges && (
+            <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "changes" && "hidden")}>
+              <ChangesView cwd={liveCwd} sessionId={sessionId} embeddedChat={false} />
+            </div>
+          )}
+          {hasPlan && !rightPaneTabIds.includes("plan") && (
+            <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "plan" && "hidden")}>
+              <SessionPlanView sessionId={sessionId} active={activeTabId === "plan"} />
+            </div>
+          )}
+          {leftTerminalTabs.map((tab) => (
+            <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0 min-w-0", activeTabId !== tab.id && "hidden")}>
+              <TerminalPanel
+                terminalId={tab.terminalId}
+                cwd={liveCwd}
+                active={activeTabId === tab.id}
+                onTerminalReplaced={tabs.replaceTerminalId}
+              />
+            </div>
+          ))}
         </div>
+        <ResizeHandle onResize={handleResize} />
+        <div
+          className="flex flex-col min-w-0 min-h-0"
+          style={{ width: `${splitRatio * 100}%` }}
+          onDragOver={handlePaneDragOver}
+          onDrop={handleRightPaneDrop}
+        >
+          {rightFileTabs.map((tab) => (
+            <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", splitTabId !== tab.id && "hidden")}>
+              <FilesView cwd={liveCwd} initialFile={tab.filePath} />
+            </div>
+          ))}
+          {rightDiffTabs.map((tab) => (
+            <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", splitTabId !== tab.id && "hidden")}>
+              <DiffView cwd={liveCwd} filePath={tab.filePath} sessionId={sessionId} />
+            </div>
+          ))}
+          {rightHasChanges && (
+            <div className={cn("flex flex-col flex-1 min-h-0", splitTabId !== "changes" && "hidden")}>
+              <ChangesView cwd={liveCwd} sessionId={sessionId} embeddedChat={false} />
+            </div>
+          )}
+          {hasPlan && rightPaneTabIds.includes("plan") && (
+            <div className={cn("flex flex-col flex-1 min-h-0", splitTabId !== "plan" && "hidden")}>
+              <SessionPlanView sessionId={sessionId} active={splitTabId === "plan"} />
+            </div>
+          )}
+          {rightTerminalTabs.map((tab) => (
+            <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0 min-w-0", splitTabId !== tab.id && "hidden")}>
+              <TerminalPanel
+                terminalId={tab.terminalId}
+                cwd={liveCwd}
+                active={splitTabId === tab.id}
+                onTerminalReplaced={tabs.replaceTerminalId}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  } else {
+    content = (
+      <>
+        <ChatView
+          sessionId={sessionId}
+          cwd={liveCwd}
+          initialName={initialName}
+          historyView={historyView}
+          className={cn(activeTabId !== "chat" && "hidden")}
+        />
+        {fileTabs.map((tab) => (
+          <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
+            <FilesView cwd={liveCwd} initialFile={tab.filePath} />
+          </div>
+        ))}
+        {diffTabs.map((tab) => (
+          <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
+            <DiffView cwd={liveCwd} filePath={tab.filePath} sessionId={sessionId} />
+          </div>
+        ))}
+        {hasChanges && (
+          <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "changes" && "hidden")}>
+            <ChangesView cwd={liveCwd} sessionId={sessionId} embeddedChat={false} />
+          </div>
+        )}
+        {hasPlan && (
+          <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "plan" && "hidden")}>
+            <SessionPlanView sessionId={sessionId} active={activeTabId === "plan"} />
+          </div>
+        )}
+        {terminalTabs.map((tab) => (
+          <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0 min-w-0", activeTabId !== tab.id && "hidden")}>
+            <TerminalPanel
+              terminalId={tab.terminalId}
+              cwd={liveCwd}
+              active={activeTabId === tab.id}
+              onTerminalReplaced={tabs.replaceTerminalId}
+            />
+          </div>
+        ))}
       </>
     );
   }
 
   return (
-    <>
-      {worktreeTag}
-      <TabBar splitRatio={isSplit ? splitRatio : undefined} />
-      <ChatView
-        sessionId={sessionId}
-        cwd={liveCwd}
-        initialName={initialName}
-        historyView={historyView}
-        className={cn(activeTabId !== "chat" && "hidden")}
-      />
-      {fileTabs.map((tab) => (
-        <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
-          <FilesView cwd={liveCwd} initialFile={tab.filePath} />
-        </div>
-      ))}
-      {diffTabs.map((tab) => (
-        <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0", activeTabId !== tab.id && "hidden")}>
-          <DiffView cwd={liveCwd} filePath={tab.filePath} sessionId={sessionId} />
-        </div>
-      ))}
-      {hasChanges && (
-        <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "changes" && "hidden")}>
-          <ChangesView cwd={liveCwd} sessionId={sessionId} embeddedChat={false} />
-        </div>
-      )}
-      {hasPlan && (
-        <div className={cn("flex flex-col flex-1 min-h-0", activeTabId !== "plan" && "hidden")}>
-          <SessionPlanView sessionId={sessionId} active={activeTabId === "plan"} />
-        </div>
-      )}
-      {terminalTabs.map((tab) => (
-        <div key={tab.id} className={cn("flex flex-col flex-1 min-h-0 min-w-0", activeTabId !== tab.id && "hidden")}>
-          <TerminalPanel
-            terminalId={tab.terminalId}
-            cwd={liveCwd}
-            active={activeTabId === tab.id}
-            onTerminalReplaced={tabs.replaceTerminalId}
+    <div className="flex-1 min-h-0 flex flex-row">
+      <div className="flex flex-1 min-w-0 min-h-0 flex-col">
+        {worktreeTag}
+        <TabBar
+          splitRatio={isSplit ? splitRatio : undefined}
+          canShowRightPanel={isWideDesktop && !!liveCwd}
+          rightPanelOpen={rightOpen}
+          onToggleRightPanel={toggleRight}
+        />
+        {content}
+      </div>
+      {isWideDesktop && rightOpen && liveCwd && (
+        <>
+          <ResizeHandle
+            onResize={(delta) => setRightWidth((prev) => Math.max(RIGHT_PANEL_MIN_WIDTH, prev + delta))}
+            testId="session-right-panel-resize"
           />
-        </div>
-      ))}
-    </>
+          <SessionRightPanel cwd={liveCwd} width={rightWidth} onClose={() => setRightOpen(false)} />
+        </>
+      )}
+    </div>
   );
 }

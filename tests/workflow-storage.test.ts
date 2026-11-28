@@ -32,7 +32,6 @@ import {
   shapeReusableWorkflow,
   shapeWorkflow,
   WORKFLOW_MAX_RUNS_PER_ISSUE,
-  waitingStatuses,
   workAt,
   workflowForProject,
   workflowStatuses,
@@ -63,11 +62,12 @@ const GATE = {
   kind: "human",
   review: "plan",
   next: [
-    { status: "Implementation Ready", label: "Approve", role: "approve" },
-    { status: "Refine Ready", label: "Send back", role: "sendBack" },
+    { status: "Implementation", label: "Approve", role: "approve" },
+    { status: "Refining", label: "Send back", role: "sendBack" },
   ],
 };
-const RULES = { "Refine Ready": { kind: "queue", to: "Refining" }, Refining: PLAN, "Plan Review": GATE };
+const IMPLEMENT = { kind: "agent", skill: "implement-issue", next: ["Code Review"] };
+const RULES = { Refining: PLAN, "Plan Review": GATE, Implementation: IMPLEMENT };
 
 const shape = (statuses: unknown, over: Record<string, unknown> = {}) => shapeWorkflow(project, { statuses, ...over }).workflow;
 
@@ -81,7 +81,7 @@ function run(over: Partial<WorkflowRun> = {}): WorkflowRun {
     sessionId: "sess-1",
     status: "success",
     startedAt: 100,
-    from: "Refine Ready",
+    from: "Refining",
     toolsUsed: [],
     messageCount: 0,
     cwd: "/repo",
@@ -92,7 +92,6 @@ function run(over: Partial<WorkflowRun> = {}): WorkflowRun {
 describe("what counts as a workflow", () => {
   it("keeps each rule to what its kind uses, with the defaults filled in", () => {
     const w = shape({
-      "Refine Ready": { kind: "queue", to: "Refining", skill: "ignored" },
       Refining: {
         ...PLAN,
         model: " opus ",
@@ -115,7 +114,6 @@ describe("what counts as a workflow", () => {
       "Code Review": { kind: "human", next: ["Accepted", { status: "Implementation Ready", label: "Send back", role: "sendBack" }] },
     });
     expect(w).toMatchObject({ projectId: project.id, enabled: true, maxParallel: 2 });
-    expect(w.statuses["Refine Ready"]).toEqual({ kind: "queue", to: "Refining" });
     expect(w.statuses.Refining).toEqual({
       kind: "agent",
       skill: "plan-issue",
@@ -161,14 +159,6 @@ describe("what counts as a workflow", () => {
   it.each([
     ["a rule that is not an object", { Refining: "agent" }, /rule is an object/],
     ["an unknown kind", { Refining: { kind: "robot" } }, /kind must be/],
-    ["a queue with nowhere to go", { "Refine Ready": { kind: "queue" } }, /to \(the status an agent works it in\) is required/],
-    [
-      "a queue for a status no agent works in",
-      { "Refine Ready": { kind: "queue", to: "Plan Review" }, "Plan Review": GATE },
-      /no agent works in "Plan Review"/,
-    ],
-    ["a queue for a status with no rule", { "Refine Ready": { kind: "queue", to: "Refining" } }, /no agent works in "Refining"/],
-    ["a queue for itself", { "Refine Ready": { kind: "queue", to: "Refine Ready" } }, /sends issues to itself/],
     ["an agent with no skill", { Refining: { kind: "agent", next: ["Done"] } }, /skill is required/],
     ["a skill that is not a folder name", { Refining: { ...PLAN, skill: "../etc" } }, /not a skill name/],
     ["an agent with nowhere to send the issue", { Refining: { ...PLAN, next: [] } }, /at least one status/],
@@ -176,13 +166,7 @@ describe("what counts as a workflow", () => {
     ["an agent whose next holds something else", { Refining: { ...PLAN, next: [5] } }, /must be a status name/],
     ["an agent that moves the issue to its own status", { Refining: { ...PLAN, next: ["Refining"] } }, /cannot move an issue to itself/],
     ["an agent that lists a status twice", { Refining: { ...PLAN, next: ["Done", "Done"] } }, /lists the status "Done" twice/],
-    [
-      "an agent that sends the issue back to its own queue",
-      { "Refine Ready": { kind: "queue", to: "Refining" }, Refining: { ...PLAN, next: ["Refine Ready"] } },
-      /its own queue/,
-    ],
     ["an agent at Done", { Done: { ...PLAN, next: ["Backlog"] } }, /comes to rest/],
-    ["a queue at Cancelled", { Cancelled: { kind: "queue", to: "Refining" }, Refining: PLAN }, /comes to rest/],
     ["a bad permission", { Refining: { ...PLAN, permission: "yolo" } }, /permission must be one of/],
     ["a bad thinking level", { Refining: { ...PLAN, thinkingLevel: "galaxy" } }, /thinkingLevel must be one of/],
     ["a bad runtime", { Refining: { ...PLAN, runtime: "telnet" } }, /runtime must be/],
@@ -223,22 +207,16 @@ describe("changing a workflow", () => {
   it("merges the statuses named into the ones it has, and clears with null or kind none", () => {
     const first = setProjectWorkflow(project, { statuses: RULES, maxParallel: 4 }).workflow;
     const second = setProjectWorkflow(project, {
-      statuses: { "Implementation Ready": { kind: "agent", skill: "implement-issue", next: ["Code Review"] }, "Plan Review": null },
+      statuses: { Implementation: { kind: "agent", skill: "implement-issue", next: ["Code Review"] }, "Plan Review": null },
     }).workflow;
-    expect(Object.keys(second.statuses).sort()).toEqual(["Implementation Ready", "Refine Ready", "Refining"]);
+    expect(Object.keys(second.statuses).sort()).toEqual(["Implementation", "Refining"]);
     expect(second).toMatchObject({ maxParallel: 4, createdAt: first.createdAt });
-    const third = setProjectWorkflow(project, { statuses: { "Implementation Ready": { kind: "none" } }, enabled: false }).workflow;
-    expect(Object.keys(third.statuses).sort()).toEqual(["Refine Ready", "Refining"]);
+    const third = setProjectWorkflow(project, { statuses: { Implementation: { kind: "none" } }, enabled: false }).workflow;
+    expect(Object.keys(third.statuses).sort()).toEqual(["Refining"]);
     expect(third.enabled).toBe(false);
     // Clearing what the project never had is nothing to do, and adds nothing.
     expect(setProjectWorkflow(project, { statuses: { "No Such Status": null } }).added).toEqual([]);
     expect(getProject(project.id)?.customStatuses).toBeUndefined();
-  });
-
-  it("checks the result as a whole, so a queue cannot be left pointing at nothing", () => {
-    setProjectWorkflow(project, { statuses: RULES });
-    expect(() => setProjectWorkflow(project, { statuses: { Refining: null } })).toThrow(/no agent works in "Refining"/);
-    expect(workflowForProject(project)?.statuses.Refining).toBeDefined();
   });
 
   it("replaces the whole workflow when asked to", () => {
@@ -270,10 +248,10 @@ describe("changing a workflow", () => {
 
 describe("fitting the project's statuses", () => {
   it("uses the project's own spelling of a status, whatever case it was given in", () => {
-    const w = shape({ "refine ready": { kind: "queue", to: "REFINING" }, refining: { ...PLAN, next: ["plan review"] } });
-    expect(Object.keys(w.statuses)).toEqual(["Refine Ready", "Refining"]);
-    expect(w.statuses["Refine Ready"]).toEqual({ kind: "queue", to: "Refining" });
+    const w = shape({ refining: { ...PLAN, next: ["plan review"] }, "PLAN REVIEW": GATE });
+    expect(Object.keys(w.statuses)).toEqual(["Refining", "Plan Review"]);
     expect(w.statuses.Refining).toMatchObject({ next: ["Plan Review"] });
+    expect(w.statuses["Plan Review"]).toMatchObject({ kind: "human" });
   });
 
   it("adds a status the project lacks to its board, once, and says so", () => {
@@ -316,23 +294,19 @@ describe("fitting the project's statuses", () => {
 });
 
 describe("reading the work out of a workflow", () => {
-  it("gives each agent's status with the queues that feed it", () => {
+  it("gives each status an agent works in", () => {
     const w = shape({
       ...RULES,
-      Urgent: { kind: "queue", to: "Refining" },
-      "Implementation Ready": { kind: "agent", skill: "implement-issue", next: ["Code Review"] },
+      Review: { kind: "agent", skill: "review-issue", next: ["Code Review"] },
     });
     const work = agentWork(w);
-    expect(work.map((x) => [x.workStatus, x.queues, x.rule.skill])).toEqual([
-      ["Refining", ["Refine Ready", "Urgent"], "plan-issue"],
-      ["Implementation Ready", [], "implement-issue"],
+    expect(work.map((x) => [x.workStatus, x.rule.skill])).toEqual([
+      ["Refining", "plan-issue"],
+      ["Implementation", "implement-issue"],
+      ["Review", "review-issue"],
     ]);
-    // Where its issues wait: its queues, or itself when nothing feeds it.
-    expect(waitingStatuses(work[0])).toEqual(["Refine Ready", "Urgent"]);
-    expect(waitingStatuses(work[1])).toEqual(["Implementation Ready"]);
-    expect(workAt(w, "Refine Ready")?.workStatus).toBe("Refining");
-    expect(workAt(w, "Urgent")?.workStatus).toBe("Refining");
     expect(workAt(w, "Refining")?.workStatus).toBe("Refining");
+    expect(workAt(w, "Implementation")?.workStatus).toBe("Implementation");
     expect(workAt(w, "Plan Review")).toBeUndefined();
     expect(workAt(w, "Backlog")).toBeUndefined();
     expect(ruleAt(w, "Plan Review")?.kind).toBe("human");
@@ -340,7 +314,7 @@ describe("reading the work out of a workflow", () => {
     // A status is looked up by its own name only.
     expect(ruleAt(w, "toString")).toBeUndefined();
     expect(workflowStatuses(w).sort()).toEqual(
-      ["Code Review", "Implementation Ready", "Needs Detail", "Plan Review", "Refine Ready", "Refining", "Urgent"].sort(),
+      ["Code Review", "Implementation", "Needs Detail", "Plan Review", "Refining", "Review"].sort(),
     );
   });
 
@@ -500,7 +474,7 @@ describe("reusable workflows", () => {
     project = assignReusableWorkflow(project, shared.id);
     const second = assignReusableWorkflow(other, shared.id);
 
-    const updated = setReusableWorkflow({ id: shared.id, statuses: { Waiting: { kind: "queue", to: "Refining" } } });
+    const updated = setReusableWorkflow({ id: shared.id, statuses: { Waiting: { kind: "human", next: [] } } });
     expect(updated.projects.map((p) => p.id).sort()).toEqual([project.id, second.id].sort());
     for (const p of [getProject(project.id), getProject(second.id)]) {
       expect(p?.customStatuses?.map((s) => s.name)).toContain("Waiting");

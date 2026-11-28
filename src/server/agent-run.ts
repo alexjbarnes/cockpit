@@ -13,6 +13,7 @@ import { logDiag } from "./debug-logger";
 import { parseErrorBlock } from "./inbox";
 import type { RunContext, WorkflowRunContext } from "./mcp/run-context";
 import { INBOX_TOOL_NAME, isMcpToolAllowed, isToolAllowed } from "./run-permissions";
+import { onSessionQuestionAnswered, onSessionRequestResolved, type SessionQuestionAnswer } from "./session-attention";
 import type { SessionManager } from "./session-manager";
 import type { SessionRuntime } from "./session-prefs";
 import { countTranscriptMessages } from "./transcript";
@@ -94,6 +95,15 @@ export interface AgentRunSpec<R extends AgentRunRecord> {
   released?: (record: R) => void;
   /** The owner stopped the run itself and the runner has let go. */
   stopped?: (record: R) => void;
+  /** Present: an AskUserQuestion is left for a person whatever `permissions`
+   *  says, and the time limit stops while one is open. */
+  questions?: {
+    asked(record: R, question: { requestId: string; input: string }): void;
+    /** No longer open, however it went: answered, or dropped with its turn or its session. */
+    closed(record: R, requestId: string): void;
+    /** Called only for a question this run asked. */
+    answered(record: R, answer: SessionQuestionAnswer): void;
+  };
 }
 
 /**
@@ -138,6 +148,10 @@ export function startAgentRun<R extends AgentRunRecord>(
   // that nothing here will deliver, and cleanup is about to kill the PTY.
   const pendingTasks = new Set<string>();
   const permissions = spec.permissions;
+  // Open questions stop the clock; asked ones are never removed, so an answer
+  // that arrives after its question closed is still known to be this run's.
+  const openQuestions = new Set<string>();
+  const askedQuestions = new Set<string>();
 
   const unsubEvent = sessionManager.subscribe(sessionId, (event) => {
     if (event.type === "tool_use_start" && event.toolId) {
@@ -198,7 +212,13 @@ export function startAgentRun<R extends AgentRunRecord>(
       }
       jlog("task-sync", { tasks: (event.tasks ?? []).map((t) => ({ taskId: t.taskId, status: t.status })), pending: pendingTasks.size });
     } else if (event.type === "permission_request" && event.requestId) {
-      if (permissions.kind === "ask") {
+      if (spec.questions && event.toolName === "AskUserQuestion") {
+        openQuestions.add(event.requestId);
+        askedQuestions.add(event.requestId);
+        stopClock();
+        jlog("question", { requestId: event.requestId });
+        spec.questions.asked(run, { requestId: event.requestId, input: event.toolInput ?? "" });
+      } else if (permissions.kind === "ask") {
         // A person answers, through the session's own card, banner or push.
         jlog("permission", { toolName: event.toolName ?? "unknown", requestId: event.requestId, ask: true });
       } else if (permissions.kind === "bypass") {
@@ -295,16 +315,51 @@ export function startAgentRun<R extends AgentRunRecord>(
   let sawRunning = false;
   let statusEvents = 0;
 
-  const timeout = setTimeout(() => {
-    jlog("watchdog-fired", {
-      maxMs,
-      elapsedMs: Date.now() - sentAt,
-      sawRunning,
-      messageCount: run.messageCount,
-      toolCount: run.toolsUsed.length,
+  // The time limit is a clock that stops while a question is open.
+  let remainingMs = maxMs;
+  let clockStartedAt = Date.now();
+  let timeout: ReturnType<typeof setTimeout> | null = null;
+  function stopClock(): void {
+    if (!timeout) return;
+    clearTimeout(timeout);
+    timeout = null;
+    remainingMs -= Date.now() - clockStartedAt;
+  }
+  function startClock(): void {
+    if (timeout || openQuestions.size > 0 || run.status !== "running") return;
+    clockStartedAt = Date.now();
+    timeout = setTimeout(
+      () => {
+        jlog("watchdog-fired", {
+          maxMs,
+          elapsedMs: Date.now() - sentAt,
+          sawRunning,
+          messageCount: run.messageCount,
+          toolCount: run.toolsUsed.length,
+        });
+        cleanup("timeout");
+      },
+      Math.max(remainingMs, 1000),
+    );
+  }
+  startClock();
+
+  if (spec.questions) {
+    const questions = spec.questions;
+    const unsubResolved = onSessionRequestResolved((id, requestId) => {
+      if (id !== sessionId || !openQuestions.delete(requestId)) return;
+      startClock();
+      questions.closed(run, requestId);
     });
-    cleanup("timeout");
-  }, maxMs);
+    const unsubAnswered = onSessionQuestionAnswered((answer) => {
+      if (answer.sessionId === sessionId && askedQuestions.has(answer.requestId)) questions.answered(run, answer);
+    });
+    void done.then(() => {
+      unsubResolved();
+      unsubAnswered();
+      stopClock();
+    });
+  }
 
   const unsubStatus = sessionManager.onStatus(sessionId, (status) => {
     statusEvents++;
@@ -376,7 +431,7 @@ export function startAgentRun<R extends AgentRunRecord>(
     if (run.status === "stopped") {
       cleaned = true;
       jlog("cleanup-guard-stopped", { elapsedMs: Date.now() - sentAt });
-      clearTimeout(timeout);
+      stopClock();
       settle(run);
       spec.stopped?.(run);
       return;
@@ -391,7 +446,7 @@ export function startAgentRun<R extends AgentRunRecord>(
       toolCount: run.toolsUsed.length,
       lastTextLen: lastAssistantText.length,
     });
-    clearTimeout(timeout);
+    stopClock();
     unsubEvent?.();
     unsubStatus?.();
     unsubError?.();
