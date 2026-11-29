@@ -1,6 +1,6 @@
 "use client";
 
-import { FolderTree, Terminal, X } from "lucide-react";
+import { FolderTree, Monitor, Terminal, X } from "lucide-react";
 import Image from "next/image";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, type ReactNode, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -51,7 +51,7 @@ export interface TabActions {
   openFile: (filePath: string) => void;
   openDiff: (filePath: string) => void;
   openChanges: () => void;
-  openTerminal?: (terminalId: string, label?: string) => void;
+  openTerminal?: (terminalId: string, label?: string, opts?: { sessionTui?: boolean }) => void;
 }
 
 interface ShellContextValue {
@@ -237,6 +237,48 @@ function NewTerminalButton({ cwd }: { cwd: string }) {
   return (
     <Button variant="ghost" size="icon" onClick={handleClick} disabled={creating} title="New terminal (Ctrl+`)">
       <Terminal className="h-4 w-4" />
+    </Button>
+  );
+}
+
+/** Opens a tab on the session's own CLI, the fallback for dialogs cockpit has
+ *  no card for. Enabled only while the process is up; a 409 means it went away
+ *  between the info update and the click, which reads as "not running". */
+function ClaudeTuiButton({ sessionId }: { sessionId: string }) {
+  const { tabActions, processAlive, setProcessAlive } = useShell();
+  const [creating, setCreating] = useState(false);
+
+  const handleClick = useCallback(async () => {
+    if (!tabActions?.openTerminal) return;
+    setCreating(true);
+    try {
+      const res = await fetch("/api/terminal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId }),
+      });
+      if (res.status === 409) {
+        setProcessAlive(false);
+        return;
+      }
+      if (!res.ok) return;
+      const { terminalId } = await res.json();
+      tabActions.openTerminal(terminalId, "Claude TUI", { sessionTui: true });
+    } finally {
+      setCreating(false);
+    }
+  }, [sessionId, tabActions, setProcessAlive]);
+
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      onClick={handleClick}
+      disabled={creating || !processAlive}
+      title={processAlive ? "Claude TUI" : "Send a message to start the session"}
+      data-testid="btn-claude-tui"
+    >
+      <Monitor className="h-4 w-4" />
     </Button>
   );
 }
@@ -463,6 +505,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       runtime,
       setRuntime,
       processAlive,
+      setProcessAlive,
       backgroundTasks,
       initData,
       sidebarSectionsMap,
@@ -525,6 +568,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                           <>
                             <SessionIssuesButton />
                             {cwd && <NewTerminalButton cwd={cwd} />}
+                            {runtime === "pty" && sessionId && <ClaudeTuiButton sessionId={sessionId} />}
                             <SearchButton />
                             {cwd && <BackgroundTasksButton tasks={backgroundTasks} />}
                           </>

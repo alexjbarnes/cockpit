@@ -39,6 +39,12 @@ export interface TerminalTab {
   id: string;
   terminalId: string;
   label: string;
+  /** Attached to the session's own Claude PTY rather than a cockpit shell. */
+  sessionTui?: boolean;
+}
+
+export interface OpenTerminalOptions {
+  sessionTui?: boolean;
 }
 
 export type Tab = ChatTab | FileTab | DiffTab | ChangesTab | TerminalTab | PlanTab;
@@ -58,7 +64,7 @@ export interface TabContextValue {
   openFile: (filePath: string) => void;
   openDiff: (filePath: string) => void;
   openChanges: () => void;
-  openTerminal: (terminalId: string, label?: string) => void;
+  openTerminal: (terminalId: string, label?: string, opts?: OpenTerminalOptions) => void;
   /** Open the session's plan. `beside` puts it in the split next to the chat
    *  when nothing is there yet; `quiet` adds the tab without leaving the one
    *  being looked at. */
@@ -109,14 +115,17 @@ const DEFAULT_STATE: TabState = {
   rightPaneTabIds: [],
 };
 
-interface PersistedTab {
+export interface PersistedTab {
   type: "file" | "diff" | "changes" | "terminal" | "plan";
   filePath?: string;
   terminalId?: string;
   label?: string;
+  sessionTui?: boolean;
 }
 
-function deserializeTabs(persisted: PersistedTab[]): Tab[] {
+/** Exported for the restore test: the flag has to survive a reload, or a
+ *  Claude TUI tab comes back as an ordinary shell reconnect. */
+export function deserializeTabs(persisted: PersistedTab[]): Tab[] {
   const tabs: Tab[] = [CHAT_TAB];
   for (const p of persisted) {
     if (p.type === "changes") {
@@ -128,13 +137,19 @@ function deserializeTabs(persisted: PersistedTab[]): Tab[] {
     } else if (p.type === "diff" && p.filePath) {
       tabs.push({ type: "diff", id: diffTabId(p.filePath), filePath: p.filePath, label: pathBasename(p.filePath) || p.filePath });
     } else if (p.type === "terminal" && p.terminalId) {
-      tabs.push({ type: "terminal", id: terminalTabId(p.terminalId), terminalId: p.terminalId, label: p.label || "Terminal" });
+      tabs.push({
+        type: "terminal",
+        id: terminalTabId(p.terminalId),
+        terminalId: p.terminalId,
+        label: p.label || "Terminal",
+        ...(p.sessionTui ? { sessionTui: true } : {}),
+      });
     }
   }
   return tabs;
 }
 
-function serializeTabs(tabs: Tab[]): PersistedTab[] {
+export function serializeTabs(tabs: Tab[]): PersistedTab[] {
   const out: PersistedTab[] = [];
   for (const t of tabs) {
     if (t.type === "chat") continue;
@@ -143,7 +158,12 @@ function serializeTabs(tabs: Tab[]): PersistedTab[] {
     } else if (t.type === "plan") {
       out.push({ type: "plan" });
     } else if (t.type === "terminal") {
-      out.push({ type: "terminal", terminalId: t.terminalId, label: t.label });
+      out.push({
+        type: "terminal",
+        terminalId: t.terminalId,
+        label: t.label,
+        ...(t.sessionTui ? { sessionTui: true } : {}),
+      });
     } else {
       out.push({ type: t.type, filePath: t.filePath });
     }
@@ -278,14 +298,20 @@ export function TabProvider({ sessionId, children }: { sessionId: string; childr
     });
   }, []);
 
-  const openTerminal = useCallback((termId: string, label?: string) => {
+  const openTerminal = useCallback((termId: string, label?: string, opts?: OpenTerminalOptions) => {
     const id = terminalTabId(termId);
     setState((prev) => {
       const existing = prev.tabs.find((t) => t.id === id);
       if (existing) {
         return { ...prev, activeTabId: id };
       }
-      const tab: TerminalTab = { type: "terminal", id, terminalId: termId, label: label || "Terminal" };
+      const tab: TerminalTab = {
+        type: "terminal",
+        id,
+        terminalId: termId,
+        label: label || "Terminal",
+        ...(opts?.sessionTui ? { sessionTui: true } : {}),
+      };
       return { ...prev, tabs: [...prev.tabs, tab], activeTabId: id };
     });
   }, []);

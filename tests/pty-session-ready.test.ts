@@ -196,7 +196,7 @@ describe("PtySession workspace trust", () => {
       await vi.advanceTimersByTimeAsync(300);
       // Dialog gone — the CLI decided not to ask after all, or its trust
       // arrived another way — and the REPL painting in its place.
-      (session as unknown as { buffer: string }).buffer = "";
+      (session as unknown as { replay: { buffer: string } }).replay.buffer = "";
       emit(FIRST_BURST);
       await vi.advanceTimersByTimeAsync(5000);
 

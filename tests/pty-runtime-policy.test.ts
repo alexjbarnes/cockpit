@@ -187,8 +187,43 @@ describe("TUI-only permission dialog rescue", () => {
     ).toBeUndefined();
     const visible = events.filter((e) => e.type === "system_message" && !(e.text ?? "").startsWith("__"));
     expect(visible).toHaveLength(1);
-    expect(visible[0].text).toContain("terminal");
+    expect(visible[0].text).toContain("Claude TUI tab");
     expect(visible[0].text).toContain("API key");
+  });
+
+  it("points a blocked send at the Claude TUI tab", async () => {
+    const errors: string[] = [];
+    const runtime = new PtyRuntime({
+      sessionId: "s-policy-test",
+      cwd: "/tmp",
+      cliSessionId: "cli-1",
+      hookRouter: { register: vi.fn(), unregister: vi.fn(), getUrl: vi.fn(() => "http://127.0.0.1:1") } as never,
+      onEvents: () => {},
+      onError: (err) => errors.push(err),
+      onExit: () => {},
+    });
+    await runtime.start();
+    // What the CLI paints while a dialog is open: its question, then a footer
+    // with Esc and an Enter affordance. Nothing after it, so it reads as live.
+    (runtime as never as { ptyOutputBuffer: string }).ptyOutputBuffer =
+      "Permission required\nDo you want to allow this?\nEsc to cancel\nEnter to confirm";
+
+    await runtime.sendUserText("hello");
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("Claude TUI tab");
+  });
+
+  it("points an Esc-refused dialog at the Claude TUI tab", async () => {
+    const { runtime, events } = makeRuntime("manual");
+    await runtime.start();
+    // A dialog that ignores Esc: every pass still finds one.
+    (runtime as never as { blockingDialogOnScreen(): string | null }).blockingDialogOnScreen = () => "Stubborn dialog";
+
+    await (runtime as never as { clearBlockingDialogs(): Promise<void> }).clearBlockingDialogs();
+
+    const visible = events.filter((e) => e.type === "system_message" && !(e.text ?? "").startsWith("__"));
+    expect(visible.at(-1)?.text).toContain("Claude TUI tab");
   });
 
   // Observed live 2026-08-12 with AskUserQuestion: the PermissionRequest hook

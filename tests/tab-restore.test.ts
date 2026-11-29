@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { deserializeTabs, serializeTabs } from "@/contexts/tab-context";
 import { replaceTerminalTabId, restoreSplit, tabLayoutSignature } from "@/lib/tab-restore";
 
 const open = ["chat", "file::/repo/NOTE.md", "terminal::t1"];
@@ -76,6 +77,19 @@ describe("tabLayoutSignature", () => {
 });
 
 import { openPlanTab } from "@/lib/tab-restore";
+
+describe("Claude TUI tab persistence", () => {
+  it("round-trips the sessionTui flag and label", () => {
+    const tabs = deserializeTabs([{ type: "terminal", terminalId: "t1", label: "Claude TUI", sessionTui: true }]);
+    expect(tabs).toContainEqual({ type: "terminal", id: "terminal::t1", terminalId: "t1", label: "Claude TUI", sessionTui: true });
+    expect(serializeTabs(tabs)).toEqual([{ type: "terminal", terminalId: "t1", label: "Claude TUI", sessionTui: true }]);
+  });
+
+  it("leaves an ordinary shell terminal without the flag", () => {
+    const tabs = deserializeTabs([{ type: "terminal", terminalId: "t2", label: "Terminal" }]);
+    expect(serializeTabs(tabs)).toEqual([{ type: "terminal", terminalId: "t2", label: "Terminal" }]);
+  });
+});
 
 describe("openPlanTab", () => {
   const plan = { id: "plan" };

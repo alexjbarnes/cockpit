@@ -1318,6 +1318,27 @@ export class SessionManager {
     return () => session.emitter.off("program_status", handler);
   }
 
+  /** Follow this session's CLI spawns. A terminal attached to the session uses
+   *  it to move to the new process rather than the dead one. The listener is
+   *  called once per ready spawn. */
+  onSpawn(id: string, listener: () => void): (() => void) | null {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    const handler = () => listener();
+    session.emitter.on("spawn", handler);
+    return () => session.emitter.off("spawn", handler);
+  }
+
+  /** The live CLI process a Claude TUI tab can attach to. Undefined when the
+   *  session is idle, has no attachable terminal (the stream runtime), or its
+   *  spawn is still coming up. */
+  getTerminalSource(sessionId: string): HarnessProcess | undefined {
+    const session = this.sessions.get(sessionId);
+    const process = session?.harnessProcess;
+    if (!process?.isAlive || !process.attachTerminal) return undefined;
+    return process;
+  }
+
   onError(id: string, listener: (error: string) => void): (() => void) | null {
     const session = this.sessions.get(id);
     if (!session) return null;
@@ -2496,11 +2517,9 @@ export class SessionManager {
       // The exit cleanup skips a process killed here, so clear its status now.
       this.clearProgramStatus(session, session.info.id);
     }
-    // A deliberate kill also skips the exit callback's flag reset.
-    if (session.info.processAlive) {
-      session.info.processAlive = false;
-      this.emitInfoUpdated(session, session.info.id);
-    }
+    // The exit cleanup skips a process killed here, so the TUI button's state
+    // is cleared here too.
+    this.setProcessAlive(session, session.info.id, false);
     // The process and every hook bridge it held are gone, so a request it was
     // waiting on can no longer be answered. A child's request can now be
     // pending while the session is idle, so this is not only a mid-turn case.
@@ -2923,6 +2942,14 @@ export class SessionManager {
 
   private emitInfoUpdated(session: Session, sessionId: string): void {
     session.emitter.emit("info_updated", sessionId, { ...session.info });
+  }
+
+  /** Keep the TUI button's enabled state in step with the process, without
+   *  re-sending info that did not change. */
+  private setProcessAlive(session: Session, sessionId: string, alive: boolean): void {
+    if (!!session.info.processAlive === alive) return;
+    session.info.processAlive = alive;
+    this.emitInfoUpdated(session, sessionId);
   }
 
   onSystem(id: string, listener: (text: string) => void): (() => void) | null {
@@ -3576,6 +3603,9 @@ Additional Cockpit rules beyond the CLI's defaults:
 
     let handle: HarnessProcess;
     session.spawning = true;
+    // The TUI button is enabled only once the process can actually be
+    // attached; a spawn in progress is not attachable yet.
+    this.setProcessAlive(session, sessionId, false);
     // The transcript's newest agents_killed marker predates this process. The
     // watcher's first read establishes it as the baseline rather than killing
     // an agent this spawn starts.
@@ -3586,6 +3616,7 @@ Additional Cockpit rules beyond the CLI's defaults:
       session.spawning = false;
       const msg = err instanceof Error ? err.message : String(err);
       this.log(sessionId, `spawn failed: ${msg}`);
+      this.setProcessAlive(session, sessionId, false);
       session.info.status = "idle";
       session.emitter.emit("status", sessionId, "idle");
       session.emitter.emit("error", sessionId, msg);
@@ -3600,18 +3631,23 @@ Additional Cockpit rules beyond the CLI's defaults:
       .then(() => {
         session.spawning = false;
         this.log(sessionId, "CLI ready");
-        // Attachable only now the PTY exists. A newer process that replaced
-        // this one while it started owns the flag.
+        // A handle killed while it was starting is not the session's process
+        // any more, and must not report the replacement alive. Attachable only
+        // now the PTY exists.
         if (session.harnessProcess !== handle) return;
-        session.info.processAlive = true;
-        this.emitInfoUpdated(session, sessionId);
+        this.setProcessAlive(session, sessionId, true);
+        // A Claude TUI tab attached to the old process moves to this one.
+        session.emitter.emit("spawn", sessionId);
         if (continuing) this.emitSystem(session, sessionId, "Cockpit restarted; continuing the unfinished turn.");
       })
       .catch((err: unknown) => {
         session.spawning = false;
         const msg = err instanceof Error ? err.message : String(err);
         this.log(sessionId, `runtime start failed: ${msg}`);
-        if (session.harnessProcess === handle) session.harnessProcess = null;
+        if (session.harnessProcess === handle) {
+          session.harnessProcess = null;
+          this.setProcessAlive(session, sessionId, false);
+        }
         // A workspace the CLI will not open is the one spawn failure the user
         // can fix from here, so it goes out as its own signal and the client
         // offers the grant. Everything else is just an error.
@@ -3672,8 +3708,7 @@ Additional Cockpit rules beyond the CLI's defaults:
         session.spawning = false;
         session.streamingSnapshot = null;
         // Nothing can be attached to a process that is gone.
-        session.info.processAlive = false;
-        this.emitInfoUpdated(session, sessionId);
+        this.setProcessAlive(session, sessionId, false);
         // The process's background work died with it, and the runtime clears
         // its own set without an event (a late exit must not zero a newer
         // process's count). This guarded callback is the safe place to drop

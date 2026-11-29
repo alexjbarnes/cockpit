@@ -11,6 +11,10 @@ export type SessionRuntime = "stream" | "pty";
 export interface PersistedTab {
   type: "file" | "diff" | "changes" | "terminal" | "plan";
   filePath?: string;
+  terminalId?: string;
+  label?: string;
+  /** A terminal tab attached to the session's own Claude TUI, not a shell. */
+  sessionTui?: boolean;
 }
 
 export interface SessionPrefs {

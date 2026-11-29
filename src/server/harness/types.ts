@@ -132,6 +132,19 @@ export interface HarnessProcess {
   getProgramStatus?(): ProgramStatusSnapshot;
   /** The CLI process's pid, for a terminal attached to the same PTY. PTY only. */
   getPid?(): number;
+  /** Follow the live PTY output, for a Claude TUI tab. PTY only; the stream
+   *  transport leaves every terminal member undefined. */
+  attachTerminal?(listener: (data: string) => void): () => void;
+  /** The raw PTY stream so far, for a terminal that attaches mid-session. */
+  getTerminalBuffer?(): string;
+  /** The PTY's size, which an attached terminal view may change. */
+  getTerminalSize?(): { cols: number; rows: number };
+  /** Raw keystrokes from the terminal view into the CLI's own TUI. */
+  writeTerminal?(data: string): void;
+  /** Resize the PTY as the terminal view is fitted. */
+  resizeTerminal?(cols: number, rows: number): void;
+  /** Put the PTY back at the size the terminal view found it at. */
+  restoreSize?(cols: number, rows: number): void;
   interrupt(): void;
   /** reason is forwarded to Claude's end_session control request for its own
    *  logging; harnesses without an equivalent concept just ignore it. */
