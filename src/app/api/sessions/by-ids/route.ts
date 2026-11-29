@@ -1,6 +1,7 @@
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import { isCwdIgnored } from "@/lib/ignored-folders";
+import { blockedFromSnapshot } from "@/lib/session-blocked";
 import { isUserSetName, scannedSessionName } from "@/lib/session-name";
 import { validateSession } from "@/server/auth";
 import { debugLog } from "@/server/debug-logger";
@@ -78,6 +79,10 @@ export async function GET(req: NextRequest) {
       // leaving it out overwrote the websocket's count with undefined every few
       // seconds and the background-agent dot went out.
       session.agentCount = running.agentCount;
+      // The scan cannot know about a TUI dialog; the PTY's report is the only source.
+      const blocked = blockedFromSnapshot(manager.getProgramStatus(hit.id));
+      if (blocked) session.blocked = blocked;
+      else delete session.blocked;
     }
     // A live session in memory is usually still called after its folder until
     // something derives a name, while the scan has the stored title (or the

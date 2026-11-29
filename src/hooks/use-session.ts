@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { deriveAgentTasks } from "@/lib/agent-tasks";
 import { type ContextSize, DEFAULT_CONTEXT_SIZE, resolveModel } from "@/lib/models";
 import type { PlanAnswerExtras } from "@/lib/plan-review/approval";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import { turnStartFromElapsed } from "@/lib/turn-anchor";
 import type {
   BackgroundTask,
@@ -109,6 +110,8 @@ interface UseSessionReturn {
   queuedMessages: Array<{ id: string; text: string }>;
   queuePaused: boolean;
   backgroundTasks: BackgroundTask[];
+  /** Claude's own state from the CLI's OSC 7501 reports. */
+  programStatus: ProgramStatusSnapshot;
   btw: BtwState | null;
   promptHistory: string[];
   /** promptHistory plus prompts from other sessions, for the composer's
@@ -191,6 +194,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   const [initData, setInitData] = useState<InitData | null>(null);
   const [activeModelId, setActiveModelId] = useState<string | null>(null);
   const [hookTasks, setHookTasks] = useState<BackgroundTask[]>([]);
+  const [programStatus, setProgramStatus] = useState<ProgramStatusSnapshot>({ root: null, children: [] });
   const [btw, setBtw] = useState<BtwState | null>(null);
   const [promptHistory, setPromptHistory] = useState<string[]>([]);
   const [suggestionHistory, setSuggestionHistory] = useState<string[]>([]);
@@ -809,6 +813,11 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
             const keptCompletions = prev.filter((t) => t.status === "completed" && !synced.has(t.taskId));
             return [...msg.tasks, ...keptCompletions];
           });
+          break;
+        }
+
+        case "session:program_status": {
+          setProgramStatus({ root: msg.root ?? null, children: msg.children ?? [] });
           break;
         }
 
@@ -1569,6 +1578,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
     queuedMessages,
     queuePaused,
     backgroundTasks,
+    programStatus,
     btw,
     promptHistory,
     suggestionHistory,

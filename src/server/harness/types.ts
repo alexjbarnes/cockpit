@@ -1,4 +1,5 @@
 import type { ContextSize } from "@/lib/models";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import type { ParsedEvent } from "@/server/event-parser";
 import type { PermissionAnswerer } from "@/server/hook-router";
 import type { SessionRuntime } from "@/server/session-prefs";
@@ -111,6 +112,11 @@ export interface HarnessProcess {
    *  the turn that launched it ended, so a returning page is told from this
    *  rather than from events it may have missed. */
   getRunningTaskIds?(): string[];
+  /** Claude's own state, from the OSC 7501 reports the PTY runtime parses.
+   *  PTY only; the stream transport leaves it undefined. */
+  getProgramStatus?(): ProgramStatusSnapshot;
+  /** The CLI process's pid, for a terminal attached to the same PTY. PTY only. */
+  getPid?(): number;
   interrupt(): void;
   /** reason is forwarded to Claude's end_session control request for its own
    *  logging; harnesses without an equivalent concept just ignore it. */

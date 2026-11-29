@@ -1,5 +1,6 @@
 import type { ContextSize } from "@/lib/models";
 import type { PlanAnnotation, PlanReviewOutcome } from "@/lib/plan-review/types";
+import type { ProgramStatusRecord } from "@/lib/program-status";
 
 export interface SessionInfo {
   id: string;
@@ -19,6 +20,9 @@ export interface SessionInfo {
   /** Subagents the session launched that are still running. A session can be
    *  idle and accepting input while these work on. */
   agentCount?: number;
+  /** Claude is blocked on a TUI dialog that raised no hook request (OSC 7501).
+   *  A real hook request is still surfaced by pendingRequestCount, which wins. */
+  blocked?: { kind?: "permission" | "question" | "auth"; msg?: string };
   /** What this session sends out when it finishes, asks, or waits for
    *  approval. Absent means silent, which is the default. */
   notifications?: SessionNotifications;
@@ -862,6 +866,7 @@ export type ServerMessage =
   | { type: "session:status"; sessionId: string; status: "idle" | "running" }
   | { type: "session:pending"; sessionId: string; count: number }
   | { type: "session:agents"; sessionId: string; count: number }
+  | { type: "session:program_status"; sessionId: string; root: ProgramStatusRecord | null; children: ProgramStatusRecord[] }
   | { type: "session:fs_changed"; cwd: string }
   | { type: "session:error"; sessionId: string; error: string }
   | {

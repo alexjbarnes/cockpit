@@ -247,6 +247,11 @@ export function createWebSocketHandler(
       });
       if (unsubAgents) cleanups.push(unsubAgents);
 
+      const unsubProgramStatus = sessionManager.onProgramStatus(sessionId, (snapshot) => {
+        send(ws, { type: "session:program_status", sessionId, root: snapshot.root, children: snapshot.children });
+      });
+      if (unsubProgramStatus) cleanups.push(unsubProgramStatus);
+
       const unsubError = sessionManager.onError(sessionId, (error) => {
         send(ws, { type: "session:error", sessionId, error });
       });
@@ -469,7 +474,6 @@ export function createWebSocketHandler(
             if (tasksOnConnect.length > 0) {
               send(ws, { type: "session:task_sync", sessionId: msg.sessionId, tasks: tasksOnConnect });
             }
-
             // A page arriving mid-turn resumes the turn counter from the user's
             // message instead of restarting it from now, which is what leaving
             // a long turn and coming back used to do.
@@ -523,6 +527,18 @@ export function createWebSocketHandler(
                 ...turnTiming,
               });
             }
+
+            // Claude's own state too, so a reloaded page knows a TUI dialog is
+            // waiting even though the reports that said so were sent before it
+            // connected. After history: a reconnect's first message must stay
+            // the history+status snapshot.
+            const programStatusOnConnect = sessionManager.getProgramStatus(msg.sessionId);
+            send(ws, {
+              type: "session:program_status",
+              sessionId: msg.sessionId,
+              root: programStatusOnConnect.root,
+              children: programStatusOnConnect.children,
+            });
 
             // Send in-progress streaming message if the CLI is mid-response.
             // Skip for PTY sessions - the transcript watcher provides message content.
@@ -896,6 +912,13 @@ export function createWebSocketHandler(
               send(ws, { type: "session:agents", sessionId: id, count });
             });
             if (unsubAgents) watchCleanups.push(unsubAgents);
+
+            // The sidebar shows a blocked dot for a session it is not open on,
+            // so it must hear about the report the session page would receive.
+            const unsubProgramStatus = sessionManager.onProgramStatus(id, (snapshot) => {
+              send(ws, { type: "session:program_status", sessionId: id, root: snapshot.root, children: snapshot.children });
+            });
+            if (unsubProgramStatus) watchCleanups.push(unsubProgramStatus);
 
             const unsubInfo = sessionManager.onInfoUpdated(id, (info) => {
               send(ws, { type: "session:info_updated", sessionId: id, info });

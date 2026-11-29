@@ -134,7 +134,8 @@ vi.mock("@/server/transcript-watcher", () => {
   return { TranscriptWatcher: MockTranscriptWatcher };
 });
 
-import { ONE_M_CREDITS_REQUIRED, REQUEST_SETTLED } from "@/server/event-parser";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
+import { ONE_M_CREDITS_REQUIRED, type ParsedEvent, REQUEST_SETTLED } from "@/server/event-parser";
 import { buildContent } from "@/server/harness/claude-stream-adapter";
 import { SessionManager } from "@/server/session-manager";
 import { createStreamState } from "@/server/stream-processor";
@@ -6487,6 +6488,40 @@ describe("SessionManager", () => {
       const proposal = s.pendingRequests.get("req-stop-named").configProposal;
       expect(proposal.action).toBe("stop");
       expect(proposal.displayName).toBe("Tech roundup");
+    });
+  });
+
+  describe("program status from the PTY", () => {
+    it("stores a reported snapshot and clears it, emitting an empty one, when the process exits", async () => {
+      const session = manager.createSession("/tmp/pty-program-status", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+      capturedPtyOpts = null;
+      manager.ensureProcess(session.id);
+      await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
+
+      const updates: ProgramStatusSnapshot[] = [];
+      s.emitter.on("program_status", (_id: string, snapshot: ProgramStatusSnapshot) => updates.push(snapshot));
+      const onEvents = capturedPtyOpts!.onEvents as (events: ParsedEvent[]) => void;
+      const snapshot: ProgramStatusSnapshot = {
+        root: { id: null, state: "blocked", kind: "permission", msg: "approve Bash: touch probe-marker.txt" },
+        children: [],
+      };
+      onEvents([{ type: "system_message", text: `__program_status::${JSON.stringify(snapshot)}` }]);
+
+      expect(s.programStatus).toEqual(snapshot);
+      expect(manager.getProgramStatus(session.id)).toEqual(snapshot);
+      expect(updates).toEqual([snapshot]);
+
+      // A duplicate report is not re-emitted.
+      onEvents([{ type: "system_message", text: `__program_status::${JSON.stringify(snapshot)}` }]);
+      expect(updates).toHaveLength(1);
+
+      const onExit = capturedPtyOpts!.onExit as (info: { exitCode: number }) => void;
+      onExit({ exitCode: 0 });
+
+      expect(s.programStatus).toBeUndefined();
+      expect(updates.at(-1)).toEqual({ root: null, children: [] });
+      expect(manager.getProgramStatus(session.id)).toEqual({ root: null, children: [] });
     });
   });
 });

@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   scanSessionsByIds: vi.fn(),
   listActiveSessions: vi.fn((): unknown[] => []),
   listKnownSessions: vi.fn((): unknown[] => []),
+  getProgramStatus: vi.fn((): unknown => ({ root: null, children: [] })),
 }));
 
 vi.mock("@/server/auth", () => ({ validateSession: (t: string) => t === "valid" }));
@@ -30,6 +31,7 @@ vi.mock("@/server/singleton", () => ({
   getSessionManager: () => ({
     listActiveSessions: h.listActiveSessions,
     listKnownSessions: h.listKnownSessions,
+    getProgramStatus: h.getProgramStatus,
   }),
 }));
 
@@ -94,5 +96,36 @@ describe("live-only session fields survive the poll", () => {
     const body = (await res.json()) as { sessions: SessionInfo[] };
 
     expect(body.sessions[0].agentCount).toBeUndefined();
+  });
+
+  it("overlays the blocked dot from the PTY's program status, in both list routes", async () => {
+    h.scanSessionsByIds.mockResolvedValue([onDisk("s1")]);
+    h.scanAllSessions.mockResolvedValue([{ cwd: "/w", dirName: "w", sessions: [onDisk("s1")], totalSessionCount: 1 }]);
+    h.listActiveSessions.mockReturnValue([live("s1")]);
+    h.getProgramStatus.mockReturnValue({
+      root: { id: null, state: "blocked", kind: "permission", msg: "approve Bash" },
+      children: [],
+    });
+
+    const byIds = (await (await GET_BY_IDS(authedReq("http://localhost/api/sessions/by-ids?ids=s1"))).json()) as {
+      sessions: SessionInfo[];
+    };
+    expect(byIds.sessions[0].blocked).toEqual({ kind: "permission", msg: "approve Bash" });
+
+    const list = (await (await GET_LIST(authedReq("http://localhost/api/sessions"))).json()) as {
+      groups: { sessions: SessionInfo[] }[];
+    };
+    expect(list.groups[0].sessions[0].blocked).toEqual({ kind: "permission", msg: "approve Bash" });
+  });
+
+  it("drops a blocked state once the report is no longer blocked", async () => {
+    h.scanSessionsByIds.mockResolvedValue([onDisk("s1")]);
+    h.listActiveSessions.mockReturnValue([live("s1")]);
+    h.getProgramStatus.mockReturnValue({ root: { id: null, state: "done" }, children: [] });
+
+    const res = await GET_BY_IDS(authedReq("http://localhost/api/sessions/by-ids?ids=s1"));
+    const body = (await res.json()) as { sessions: SessionInfo[] };
+
+    expect(body.sessions[0].blocked).toBeUndefined();
   });
 });
