@@ -147,8 +147,15 @@ function programStatusPayload(snapshot: ProgramStatusSnapshot): string {
 function programStatusSignature(snapshot: ProgramStatusSnapshot): string {
   const root = snapshot.root;
   return JSON.stringify({
-    root: root ? [root.state, root.kind ?? "", root.msg ?? ""] : null,
-    children: snapshot.children.map((child) => [child.id, child.state, child.kind ?? "", child.msg ?? ""]),
+    root: root ? [root.state, root.kind ?? "", root.msg ?? "", root.app ?? "", root.title ?? ""] : null,
+    children: snapshot.children.map((child) => [
+      child.id,
+      child.state,
+      child.kind ?? "",
+      child.msg ?? "",
+      child.app ?? "",
+      child.title ?? "",
+    ]),
   });
 }
 
@@ -265,6 +272,8 @@ export class PtyRuntime {
   /** A 7501 frame split across chunks, held out of the screen buffer until the
    *  next chunk completes it. Reports must never reach the dialog detector. */
   private programStatusCarry = "";
+  /** Inside an over-cap 7501 frame whose terminator has not arrived yet. */
+  private programStatusDiscard = false;
   /** Signature of the last emitted snapshot, so only a visible change goes out. */
   private programStatusSignature: string | null = null;
   /** The query arrives once; this keeps the diagnostic to one line per spawn. */
@@ -329,8 +338,9 @@ export class PtyRuntime {
   /** Strip complete 7501 frames from a chunk, carrying any partial frame so it
    *  never reaches the screen buffer. */
   private stripProgramStatusFrames(chunk: string): string {
-    const stripped = stripProgramStatusFrames(this.programStatusCarry + chunk);
+    const stripped = stripProgramStatusFrames(this.programStatusCarry + chunk, this.programStatusDiscard);
     this.programStatusCarry = stripped.carry;
+    this.programStatusDiscard = stripped.discarding;
     return stripped.text;
   }
 
@@ -338,16 +348,21 @@ export class PtyRuntime {
     this.programStatus.reset();
     this.programScanner = createProgramStatusScanner();
     this.programStatusCarry = "";
+    this.programStatusDiscard = false;
     this.programStatusSignature = null;
     this.programStatusProbed = false;
   }
 
-  /** The process is gone: forget its records and tell the session so a dead
-   *  session cannot keep showing blocked. */
-  private clearProgramStatus(): void {
+  /** The process is gone: forget its records. `emit` tells every open page,
+   *  including a stale exit that the session manager's own guard would drop —
+   *  so a natural exit leaves the empty snapshot to the manager's guarded
+   *  callback, where a newer process's state cannot be cleared by the old one. */
+  private clearProgramStatus(opts?: { emit?: boolean }): void {
     const had = this.programStatus.root() !== null || this.programStatus.descendants().length > 0;
     this.resetProgramStatus();
-    if (had) this.emit([{ type: "system_message", text: `__program_status::${programStatusPayload({ root: null, children: [] })}` }]);
+    if (had && opts?.emit !== false) {
+      this.emit([{ type: "system_message", text: `__program_status::${programStatusPayload({ root: null, children: [] })}` }]);
+    }
   }
 
   async start(initialText?: string): Promise<void> {
@@ -402,7 +417,9 @@ export class PtyRuntime {
       },
       onExit: (info) => {
         this.exited = true;
-        this.clearProgramStatus();
+        // Silent: the manager's guarded exit callback emits the empty snapshot,
+        // and a late exit from a replaced process must not clear the new one.
+        this.clearProgramStatus({ emit: false });
         this.stopHeldWatch();
         this.opts.onExit(info);
         this.cleanup().catch(() => {});

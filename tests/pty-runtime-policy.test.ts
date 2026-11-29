@@ -826,14 +826,26 @@ describe("OSC 7501 program status", () => {
     expect(internals.getProgramStatus().root?.msg).toBe("approve Bash: touch probe-marker.txt");
   });
 
-  it("resets its records and emits an empty snapshot when the process exits", async () => {
+  it("resets its records on exit, leaving the empty snapshot to the manager's guarded callback", async () => {
     const { runtime, events, pty, feed } = await startedRuntime();
     feed("\x1b]7501;state=blocked:kind=question:msg=YWJj\x07");
     expect(programStatusMessages(events).at(-1)?.root?.state).toBe("blocked");
+    const before = programStatusMessages(events).length;
 
     pty.opts.onExit?.({ exitCode: 0 });
-    expect(programStatusMessages(events).at(-1)).toEqual({ root: null, children: [] });
+    // A late exit from a replaced process must not clear a newer process's
+    // state through the unguarded event path.
+    expect(programStatusMessages(events)).toHaveLength(before);
     expect((runtime as never as Internals).getProgramStatus()).toEqual({ root: null, children: [] });
+  });
+
+  it("keeps an over-cap frame split across chunks out of the screen buffer", async () => {
+    const { runtime, feed } = await startedRuntime();
+    feed(`\x1b]7501;state=blocked:msg=${"A".repeat(4200)}`);
+    feed(`${"A".repeat(800)}\x07visible`);
+    const internals = runtime as never as Internals;
+    expect(internals.ptyOutputBuffer).not.toContain("AAAA");
+    expect(internals.ptyOutputBuffer).toContain("visible");
   });
 
   it("exposes the pid for a terminal attached to the same PTY", async () => {

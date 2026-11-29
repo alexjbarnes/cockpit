@@ -251,6 +251,14 @@ export function createProgramStatusScanner(): (chunk: string) => ProgramStatusEv
   };
 }
 
+export interface ProgramStatusStripResult {
+  text: string;
+  carry: string;
+  /** The chunk ended inside an over-cap frame that is being discarded. Pass it
+   *  back on the next chunk so the frame's tail cannot reach the screen. */
+  discarding: boolean;
+}
+
 /**
  * Remove complete OSC 7501 query and report frames from a chunk destined for
  * the screen buffer or `onPtyData`. An unterminated frame is returned as
@@ -258,9 +266,20 @@ export function createProgramStatusScanner(): (chunk: string) => ProgramStatusEv
  * completes it; a split frame must never leave `state=blocked:msg=...` where
  * the dialog detector can read it. Other OSC and CSI sequences are untouched.
  */
-export function stripProgramStatusFrames(input: string): { text: string; carry: string } {
+export function stripProgramStatusFrames(input: string, discarding = false): ProgramStatusStripResult {
   let text = "";
   let cursor = 0;
+  if (discarding) {
+    // Mid-way through a frame already discarded for exceeding the cap: drop
+    // everything up to its terminator, wherever it lands.
+    const end = findOscTerminator(input, 0, input.length);
+    if (end === null) {
+      // A trailing ESC may be half of ST; hold it so the next chunk can tell.
+      return { text: "", carry: input.endsWith("\x1b") ? "\x1b" : "", discarding: true };
+    }
+    cursor = end.index + (end.length === 0 ? 1 : end.length);
+    discarding = false;
+  }
   while (cursor < input.length) {
     const esc = input.indexOf("\x1b", cursor);
     if (esc === -1) {
@@ -271,7 +290,7 @@ export function stripProgramStatusFrames(input: string): { text: string; carry: 
       const rest = input.slice(esc);
       if (rest.length < PROGRAM_STATUS_OSC_PREFIX.length && PROGRAM_STATUS_OSC_PREFIX.startsWith(rest)) {
         text += input.slice(cursor, esc);
-        return { text, carry: rest };
+        return { text, carry: rest, discarding: false };
       }
       text += input.slice(cursor, esc + 1);
       cursor = esc + 1;
@@ -283,18 +302,18 @@ export function stripProgramStatusFrames(input: string): { text: string; carry: 
       const retainable = PROGRAM_STATUS_MAX_BODY_BYTES + (input.endsWith("\x1b") ? 1 : 0);
       if (input.length - bodyStart <= retainable) {
         text += input.slice(cursor, esc);
-        return { text, carry: input.slice(esc) };
+        return { text, carry: input.slice(esc), discarding: false };
       }
       // No terminator inside the cap means the frame runs past this chunk's end;
-      // drop the rest rather than let an over-cap report reach the screen.
+      // drop the rest, and keep discarding until its terminator arrives.
       text += input.slice(cursor, esc);
-      return { text, carry: "" };
+      return { text, carry: "", discarding: true };
     }
     // Drop the frame; leave a non-ST ESC terminator for the next pass to keep.
     text += input.slice(cursor, esc);
     cursor = terminator.index + terminator.length;
   }
-  return { text, carry: "" };
+  return { text, carry: "", discarding: false };
 }
 
 const ROOT_KEY = "";

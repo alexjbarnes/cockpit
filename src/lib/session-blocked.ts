@@ -17,6 +17,15 @@ export function blockedFromSnapshot(snapshot: ProgramStatusSnapshot): SessionBlo
   };
 }
 
+/** The dot's title: the dialog kind and its one-line message, whichever the
+ *  CLI reported, with a plain fallback when it named neither. */
+export function blockedTitle(blocked: SessionBlocked): string {
+  const kind = blocked.kind ? `${blocked.kind} dialog` : "";
+  if (kind && blocked.msg) return `${kind}: ${blocked.msg}`;
+  if (kind) return `Waiting on a ${kind} in the terminal`;
+  return blocked.msg || "Waiting on a dialog in the terminal";
+}
+
 /** Apply a live `session:program_status` snapshot to the sidebar's list. */
 export function applyProgramStatusToSessions(sessions: SessionInfo[], sessionId: string, snapshot: ProgramStatusSnapshot): SessionInfo[] {
   const blocked = blockedFromSnapshot(snapshot);

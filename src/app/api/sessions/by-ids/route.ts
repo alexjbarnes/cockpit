@@ -79,8 +79,10 @@ export async function GET(req: NextRequest) {
       // leaving it out overwrote the websocket's count with undefined every few
       // seconds and the background-agent dot went out.
       session.agentCount = running.agentCount;
-      // The scan cannot know about a TUI dialog; the PTY's report is the only source.
-      const blocked = blockedFromSnapshot(manager.getProgramStatus(hit.id));
+      // The scan cannot know about a TUI dialog; the PTY's report is the only
+      // source. Key it by the live session's id: after /clear the scan's id is
+      // the CLI id and the manager is keyed by the cockpit id.
+      const blocked = blockedFromSnapshot(manager.getProgramStatus(running.id));
       if (blocked) session.blocked = blocked;
       else delete session.blocked;
     }

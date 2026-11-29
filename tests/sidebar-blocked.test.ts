@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ProgramStatusSnapshot } from "@/lib/program-status";
-import { applyProgramStatusToSessions, blockedFromSnapshot } from "@/lib/session-blocked";
+import { applyProgramStatusToSessions, blockedFromSnapshot, blockedTitle } from "@/lib/session-blocked";
 import type { SessionInfo } from "@/types";
 
 function session(id: string, extra: Partial<SessionInfo> = {}): SessionInfo {
@@ -28,6 +28,15 @@ describe("the sidebar blocked dot", () => {
 
   it("keeps a kind-less blocked report as an unnamed waiting state", () => {
     expect(blockedFromSnapshot({ root: { id: null, state: "blocked" }, children: [] })).toEqual({});
+  });
+
+  it("titles the dot with the dialog's kind and its message", () => {
+    expect(blockedTitle({ kind: "permission", msg: "approve Bash: touch probe-marker.txt" })).toBe(
+      "permission dialog: approve Bash: touch probe-marker.txt",
+    );
+    expect(blockedTitle({ kind: "question" })).toBe("Waiting on a question dialog in the terminal");
+    expect(blockedTitle({ msg: "dialog open" })).toBe("dialog open");
+    expect(blockedTitle({})).toBe("Waiting on a dialog in the terminal");
   });
 
   it("updates the matching list item and leaves the others alone", () => {

@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { useSettings } from "@/hooks/use-settings";
 import { useWebSocket } from "@/hooks/use-websocket";
 import { type NewSessionInput, newSessionBody } from "@/lib/new-session";
-import { applyProgramStatusToSessions } from "@/lib/session-blocked";
+import { applyProgramStatusToSessions, blockedTitle } from "@/lib/session-blocked";
 import { createStaleGuard } from "@/lib/stale-guard";
 import { addUnreadSession, clearUnreadSession, getUnreadSessions } from "@/lib/unread-sessions";
 import { cn } from "@/lib/utils";
@@ -241,11 +241,7 @@ function SortableSessionRow({
           // The dot means "waiting on you"; the title says which dialog.
           <>
             <div className="absolute h-4 w-4 rounded-full bg-blue-500/20 animate-ping" />
-            <div
-              className="h-2.5 w-2.5 rounded-full bg-blue-500"
-              title={session.blocked.msg || "Waiting on a dialog in the terminal"}
-              data-testid="status-blocked"
-            />
+            <div className="h-2.5 w-2.5 rounded-full bg-blue-500" title={blockedTitle(session.blocked)} data-testid="status-blocked" />
           </>
         ) : session.status === "running" ? (
           <>

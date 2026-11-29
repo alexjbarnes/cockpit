@@ -141,7 +141,7 @@ describe("createProgramStatusScanner", () => {
 describe("stripProgramStatusFrames", () => {
   it("removes complete query and report frames and keeps surrounding text", () => {
     const input = "before\x1b]7501;?\x07middle\x1b]7501;state=blocked:msg=YWJj\x1b\\after";
-    expect(stripProgramStatusFrames(input)).toEqual({ text: "beforemiddleafter", carry: "" });
+    expect(stripProgramStatusFrames(input)).toEqual({ text: "beforemiddleafter", carry: "", discarding: false });
   });
 
   it("holds a split frame out of the buffer until the next chunk", () => {
@@ -149,19 +149,35 @@ describe("stripProgramStatusFrames", () => {
     expect(first.text).toBe("screen");
     expect(first.carry).toBe("\x1b]7501;state=blocked:msg=YW");
     const second = stripProgramStatusFrames(`${first.carry}Jj\x07next`);
-    expect(second).toEqual({ text: "next", carry: "" });
+    expect(second).toEqual({ text: "next", carry: "", discarding: false });
   });
 
   it("holds a split introducer too", () => {
     const first = stripProgramStatusFrames("screen\x1b]75");
-    expect(first).toEqual({ text: "screen", carry: "\x1b]75" });
+    expect(first).toEqual({ text: "screen", carry: "\x1b]75", discarding: false });
     const second = stripProgramStatusFrames(`${first.carry}01;state=idle\x07`);
-    expect(second).toEqual({ text: "", carry: "" });
+    expect(second).toEqual({ text: "", carry: "", discarding: false });
+  });
+
+  it("keeps discarding an over-cap frame split across chunks", () => {
+    const first = stripProgramStatusFrames(`\x1b]7501;state=blocked:msg=${"A".repeat(4200)}`);
+    expect(first).toEqual({ text: "", carry: "", discarding: true });
+    // The old frame's body continues in the next chunk, with no ESC of its own.
+    const second = stripProgramStatusFrames(`${"A".repeat(800)}\x07visible`, first.discarding);
+    expect(second).toEqual({ text: "visible", carry: "", discarding: false });
+  });
+
+  it("holds a trailing ESC while discarding, so the next chunk can finish ST", () => {
+    const first = stripProgramStatusFrames(`\x1b]7501;state=blocked:msg=${"A".repeat(4200)}`);
+    const second = stripProgramStatusFrames(`tail\x1b`, first.discarding);
+    expect(second).toEqual({ text: "", carry: "\x1b", discarding: true });
+    const third = stripProgramStatusFrames(`${second.carry}\\visible`, second.discarding);
+    expect(third).toEqual({ text: "visible", carry: "", discarding: false });
   });
 
   it("leaves other OSC and CSI sequences alone", () => {
     const input = "\x1b]0;title\x07\x1b[2J\x1b[?25lhello";
-    expect(stripProgramStatusFrames(input)).toEqual({ text: input, carry: "" });
+    expect(stripProgramStatusFrames(input)).toEqual({ text: input, carry: "", discarding: false });
   });
 });
 

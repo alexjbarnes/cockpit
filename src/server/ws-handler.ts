@@ -893,6 +893,9 @@ export function createWebSocketHandler(
           watchCleanups = [];
 
           for (const id of msg.sessionIds) {
+            // An open session already holds a full subscription (session:connect);
+            // watching it again would send every change twice to this socket.
+            if (sessionCleanups.has(id)) continue;
             const unsubStatus = sessionManager.onStatus(id, (status) => {
               console.log(`[ws] onStatus (watch) fired: ${id.slice(0, 8)} -> ${status}`);
               send(ws, { type: "session:status", sessionId: id, status });
