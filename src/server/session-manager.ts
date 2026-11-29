@@ -72,6 +72,7 @@ import { findChainForCliSession, getSessionPrefs, type SessionRuntime, setSessio
 import { getCockpitMcp } from "./singleton";
 import { createStreamState, processEvents, type StreamState } from "./stream-processor";
 import {
+  CONTINUATION_PROMPT,
   findSessionCwd,
   invalidateGlobalPromptHistory,
   loadGlobalPromptHistory,
@@ -83,6 +84,7 @@ import {
   sumTranscriptUsage,
   type TaskNotification,
   transcriptExists,
+  turnState,
 } from "./transcript";
 
 export type { SessionRuntime };
@@ -2494,6 +2496,11 @@ export class SessionManager {
       // The exit cleanup skips a process killed here, so clear its status now.
       this.clearProgramStatus(session, session.info.id);
     }
+    // A deliberate kill also skips the exit callback's flag reset.
+    if (session.info.processAlive) {
+      session.info.processAlive = false;
+      this.emitInfoUpdated(session, session.info.id);
+    }
     // The process and every hook bridge it held are gone, so a request it was
     // waiting on can no longer be answered. A child's request can now be
     // pending while the session is idle, so this is not only a mid-turn case.
@@ -3396,6 +3403,19 @@ Additional Cockpit rules beyond the CLI's defaults:
     const willResume = transcriptExists(session.cliSessionId, session.info.cwd);
     this.log(sessionId, `spawning CLI process (resume=${willResume}, model=${session.info.model || "sonnet"}, runtime=${session.runtime})`);
 
+    // A restored session whose last turn a restart cut short is sent the
+    // continuation prompt as its first message, which is what makes the CLI
+    // repair the orphaned tool call itself. A session that merely ended with
+    // background work pending is spawned idle: the pending result is collected
+    // by the user's next message (or a workflow's continuation prompt).
+    let initialText = text;
+    let continuing = false;
+    if (!text && willResume && turnState(session.cliSessionId, session.info.cwd) === "interrupted") {
+      initialText = CONTINUATION_PROMPT;
+      continuing = true;
+      this.log(sessionId, "restored session was mid-turn: continuing it");
+    }
+
     const resolved = resolveProviderModel(session.info.model ?? "sonnet");
 
     // A provider-qualified model that no longer resolves has been delisted, or
@@ -3545,7 +3565,7 @@ Additional Cockpit rules beyond the CLI's defaults:
       modelSlots: session.modelSlots,
       appendSystemPrompt,
       mcpConfigPath,
-      text,
+      text: initialText,
       images,
       documents,
       reminderText: reminder,
@@ -3580,6 +3600,12 @@ Additional Cockpit rules beyond the CLI's defaults:
       .then(() => {
         session.spawning = false;
         this.log(sessionId, "CLI ready");
+        // Attachable only now the PTY exists. A newer process that replaced
+        // this one while it started owns the flag.
+        if (session.harnessProcess !== handle) return;
+        session.info.processAlive = true;
+        this.emitInfoUpdated(session, sessionId);
+        if (continuing) this.emitSystem(session, sessionId, "Cockpit restarted; continuing the unfinished turn.");
       })
       .catch((err: unknown) => {
         session.spawning = false;
@@ -3645,6 +3671,9 @@ Additional Cockpit rules beyond the CLI's defaults:
         session.harnessProcess = null;
         session.spawning = false;
         session.streamingSnapshot = null;
+        // Nothing can be attached to a process that is gone.
+        session.info.processAlive = false;
+        this.emitInfoUpdated(session, sessionId);
         // The process's background work died with it, and the runtime clears
         // its own set without an event (a late exit must not zero a newer
         // process's count). This guarded callback is the safe place to drop

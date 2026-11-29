@@ -3,7 +3,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/server/transcript", () => ({ countTranscriptMessages: vi.fn(() => 0) }));
+vi.mock("@/server/transcript", () => ({
+  countTranscriptMessages: vi.fn(() => 0),
+  readLastAssistantText: vi.fn(() => null),
+  CONTINUATION_PROMPT: "Continue from where you left off.",
+}));
 
 import { type AgentRunRecord, type AgentRunSpec, startAgentRun } from "@/server/agent-run";
 import { emitSessionQuestionAnswered, emitSessionRequestResolved } from "@/server/session-attention";
