@@ -32,6 +32,13 @@ export class TranscriptWatcher {
     } else {
       this.watchWithPoll();
     }
+    // Report the tail as it stands now. The session manager needs it as the
+    // baseline for the CLI's `agents_killed` marker: a marker already in the
+    // transcript belongs to an earlier process, and reading it only when the
+    // next write arrives would apply it to agents this process started. The
+    // size starts below any real transcript so even an empty one is reported.
+    this.lastSize = -1;
+    void this.reload();
   }
 
   async stop(): Promise<void> {

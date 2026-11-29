@@ -2171,6 +2171,156 @@ describe("SessionManager", () => {
     });
   });
 
+  // Phase 5 of CK-103: a child that failed or was killed cannot still be
+  // waiting on an answer, and the CLI's agents_killed marker ends the rows
+  // that were running.
+  describe("a dead child drops its requests", () => {
+    function withTwoBlockedChildren() {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      for (const agentId of ["agent-dead", "agent-live"]) {
+        s.pendingRequests.set(`req-${agentId}`, {
+          type: "question",
+          requestId: `req-${agentId}`,
+          toolName: "AskUserQuestion",
+          toolInput: "",
+          agent: { id: agentId, description: agentId },
+          blockedKind: "question",
+        });
+        s.backgroundTasks.push({
+          taskId: agentId,
+          toolUseId: agentId,
+          status: "blocked",
+          description: agentId,
+          blockedKind: "question",
+        });
+      }
+      const events: ParsedEvent[] = [];
+      s.emitter.on("event", (_id: string, event: ParsedEvent) => events.push(event));
+      return { session, s, events };
+    }
+
+    function feedTaskUpdate(session: { id: string }, s: unknown, status: "failed" | "killed", taskId: string) {
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [
+          {
+            type: "task_update",
+            taskInfo: { taskId, toolUseId: taskId, status, description: taskId, summary: status === "failed" ? "boom" : undefined },
+          } as ParsedEvent,
+        ],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+    }
+
+    for (const status of ["failed", "killed"] as const) {
+      it(`drops the ${status} agent's requests, keeps its row terminal and leaves another child alone`, () => {
+        const { session, s, events } = withTwoBlockedChildren();
+
+        feedTaskUpdate(session, s, status, "agent-dead");
+
+        expect(manager.getPendingRequests(session.id).map((r) => r.requestId)).toEqual(["req-agent-live"]);
+        expect(s.backgroundTasks.find((t: { taskId: string }) => t.taskId === "agent-dead")?.status).toBe(status);
+        // The drop must not unblock the row it just made terminal.
+        expect(
+          events.filter((e) => e.type === "task_update" && e.taskInfo?.taskId === "agent-dead").map((e) => e.taskInfo?.status),
+        ).toEqual([status]);
+        // The updated row is moved to the end of the stored list; the set is
+        // what matters.
+        expect(manager.getBackgroundTasks(session.id)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ taskId: "agent-dead", status }),
+            expect.objectContaining({ taskId: "agent-live", status: "blocked" }),
+          ]),
+        );
+        expect(manager.getBackgroundTasks(session.id)).toHaveLength(2);
+      });
+    }
+
+    it("drops a failed notification's requests too", () => {
+      const { session, s } = withTwoBlockedChildren();
+
+      (manager as any).applyTaskNotifications(s, session.id, [
+        { taskId: "agent-dead", toolUseId: "agent-dead", status: "failed", summary: 'Agent "x" failed: boom', at: 1000 },
+      ]);
+
+      expect(manager.getPendingRequests(session.id).map((r) => r.requestId)).toEqual(["req-agent-live"]);
+      expect(s.backgroundTasks.find((t: { taskId: string }) => t.taskId === "agent-dead")?.status).toBe("failed");
+    });
+  });
+
+  describe("the CLI's agents_killed marker", () => {
+    function sessionWithRunningAgents(running: string[]) {
+      const session = manager.createSession("/tmp/pty-test", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+      const markAgentsKilled = vi.fn(() => {
+        running.length = 0;
+      });
+      s.harnessProcess = { isAlive: true, getRunningTaskIds: () => [...running], markAgentsKilled } as never;
+      s.backgroundTasks = running.map((id) => ({ taskId: id, toolUseId: id, status: "running" as const, description: id }));
+      const events: ParsedEvent[] = [];
+      s.emitter.on("event", (_id: string, event: ParsedEvent) => events.push(event));
+      const { callbacks } = (manager as any).buildHarnessCallbacks(s, session.id, createStreamState());
+      return { session, s, events, markAgentsKilled, callbacks };
+    }
+
+    it("takes the first marker after a spawn as the baseline and leaves the new agent running", () => {
+      const { s, markAgentsKilled, callbacks } = sessionWithRunningAgents(["agent-new"]);
+      s.agentsKilledBaselinePending = true;
+
+      callbacks.onTranscriptUpdate([], null, [], 1_000);
+
+      expect(s.agentsKilledAt).toBe(1_000);
+      expect(s.agentsKilledBaselinePending).toBe(false);
+      expect(s.backgroundTasks).toMatchObject([{ taskId: "agent-new", status: "running" }]);
+      expect(markAgentsKilled).not.toHaveBeenCalled();
+    });
+
+    it("marks every running agent killed on a newer marker, emits one sync and clears the runtime set", () => {
+      const { s, events, markAgentsKilled, callbacks } = sessionWithRunningAgents(["agent-1", "agent-2"]);
+      s.agentsKilledAt = 1_000;
+      s.agentsKilledBaselinePending = false;
+      // One row already finished: the marker cannot improve it.
+      s.backgroundTasks.push({ taskId: "agent-done", toolUseId: "agent-done", status: "completed", description: "done" });
+
+      callbacks.onTranscriptUpdate([], null, [], 2_000);
+
+      expect(s.agentsKilledAt).toBe(2_000);
+      expect(s.backgroundTasks).toMatchObject([
+        { taskId: "agent-1", status: "killed" },
+        { taskId: "agent-2", status: "killed" },
+        { taskId: "agent-done", status: "completed" },
+      ]);
+      expect(events.filter((e) => e.type === "task_sync")).toHaveLength(1);
+      expect(markAgentsKilled).toHaveBeenCalledTimes(1);
+
+      // The same marker repeats in every tail read; it must not fire again.
+      events.length = 0;
+      callbacks.onTranscriptUpdate([], null, [], 2_000);
+      expect(events.filter((e) => e.type === "task_sync")).toHaveLength(0);
+      expect(markAgentsKilled).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears the runtime's launch expectations even when it lists nothing running", () => {
+      // An armed launch expectation for an agent the kill cancelled must not
+      // fail a spurious row when its 30s window closes.
+      const { session, s, markAgentsKilled, callbacks } = sessionWithRunningAgents([]);
+      s.agentsKilledAt = 1_000;
+      s.agentsKilledBaselinePending = false;
+
+      callbacks.onTranscriptUpdate([], null, [], 2_000);
+
+      expect(s.agentsKilledAt).toBe(2_000);
+      expect(markAgentsKilled).toHaveBeenCalledTimes(1);
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+    });
+  });
+
   describe("context and state getters", () => {
     it("getContextUsage returns null initially", () => {
       const s = manager.createSession("/tmp");

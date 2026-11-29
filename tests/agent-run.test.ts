@@ -143,3 +143,49 @@ describe("a question in a run", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+// Phase 5 of CK-103: an agent waiting on a person is alive, not finished. A
+// turn that ends while it is blocked must not tear down the PTY its question
+// is waiting on; the run continues until the agent reports.
+describe("a blocked background agent", () => {
+  const blockedUpdate = (status: "running" | "blocked" | "completed") => ({
+    type: "task_update",
+    taskInfo: {
+      taskId: "a1",
+      toolUseId: "a1",
+      status,
+      description: "Run the probe",
+      ...(status === "blocked" ? { blockedKind: "question" } : {}),
+    },
+  });
+
+  it("keeps a run open when its agent is blocked, and ends it once the agent does", async () => {
+    const { record, done } = startAgentRun(sm as never, spec());
+
+    sm.get("s1").event?.(blockedUpdate("running"));
+    sm.get("s1").event?.(blockedUpdate("blocked"));
+    sm.endTurn("s1", "Waiting on the agent.");
+    expect(record.status).toBe("running");
+
+    sm.get("s1").event?.(blockedUpdate("completed"));
+    sm.endTurn("s1", "Done.");
+    await done;
+    expect(record.status).toBe("success");
+  });
+
+  it("keeps a run open for a blocked row in a task sync too", async () => {
+    const { record, done } = startAgentRun(sm as never, spec());
+
+    sm.get("s1").event?.({
+      type: "task_sync",
+      tasks: [{ taskId: "a1", toolUseId: "a1", status: "blocked", description: "Run the probe" }],
+    });
+    sm.endTurn("s1", "Waiting on the agent.");
+    expect(record.status).toBe("running");
+
+    sm.get("s1").event?.({ type: "task_sync", tasks: [] });
+    sm.endTurn("s1", "Done.");
+    await done;
+    expect(record.status).toBe("success");
+  });
+});

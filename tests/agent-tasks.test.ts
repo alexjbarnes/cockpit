@@ -6,10 +6,13 @@ import { describe, expect, it } from "vitest";
 import {
   agentIdFromOutput,
   capBackgroundTasks,
+  clearTerminalTasks,
   deriveAgentTasks,
   isAsyncLaunchOutput,
   isTerminalTaskStatus,
+  mergeTaskSync,
   reconcileBackgroundTasks,
+  survivesTaskSync,
   withoutEmptyBackgroundTasks,
 } from "@/lib/agent-tasks";
 import type { BackgroundTask, ChatMessage, ToolUse } from "@/types";
@@ -278,8 +281,11 @@ describe("deriveAgentTasks", () => {
     });
   });
 
-  it("preserves killed and stopped hook statuses instead of collapsing them", () => {
-    for (const status of ["killed", "stopped"] as const) {
+  it("preserves every non-running hook status instead of collapsing it", () => {
+    // Phase 5: failed, killed, stopped and blocked are all first-class, and a
+    // derived row keeps the hook's own state rather than inventing one from
+    // the tool use.
+    for (const status of ["completed", "failed", "killed", "stopped", "blocked"] as const) {
       const hooks: BackgroundTask[] = [{ taskId: "a1", toolUseId: "t1", status, description: "d" }];
       const messages = [msg([tool({ id: "t1", status: "done", output: "report", input: "{}" })])];
       expect(deriveAgentTasks(messages, hooks, false)[0].status).toBe(status);
@@ -430,5 +436,91 @@ describe("withoutEmptyBackgroundTasks", () => {
     const tasks = [{ id: "a1", status: "running" }];
     expect(withoutEmptyBackgroundTasks({ background_tasks: tasks })).toEqual({ background_tasks: tasks });
     expect(withoutEmptyBackgroundTasks({ agent_id: "a1" })).toEqual({ agent_id: "a1" });
+  });
+});
+
+const row = (taskId: string, status: BackgroundTask["status"], extra: Partial<BackgroundTask> = {}): BackgroundTask => ({
+  taskId,
+  toolUseId: taskId,
+  status,
+  title: "Agent",
+  description: "d",
+  ...extra,
+});
+
+// The page's half of "a sync never erases or regresses an outcome", plus the
+// one place a sync may move a row: a blocked agent the CLI killed.
+describe("mergeTaskSync", () => {
+  const merge = (base: BackgroundTask[], tasks: BackgroundTask[], clearFinished = false) =>
+    mergeTaskSync(base, tasks, { clearFinished, clearedIds: new Set() });
+
+  it("keeps a terminal row the sync omits or still lists running", () => {
+    for (const status of ["completed", "failed", "killed", "stopped"] as const) {
+      const held = row("a1", status, { toolUseId: "tool-1", summary: "done" });
+      expect(merge([held], [])).toEqual([held]);
+      expect(merge([held], [row("a1", "running")])[0]).toMatchObject({ status, toolUseId: "tool-1" });
+    }
+  });
+
+  it("keeps a blocked row while the sync still lists it running", () => {
+    const held = row("a1", "blocked", { blockedKind: "question" });
+    expect(merge([held], [row("a1", "running")])[0]).toMatchObject({ status: "blocked", blockedKind: "question" });
+  });
+
+  it("lets a terminal status the sync carries win over a held blocked row", () => {
+    // A blocked agent killed by the CLI comes back as a killed sync; the page
+    // must not keep showing it as still waiting for an answer.
+    const held = row("a1", "blocked", { blockedKind: "permission" });
+    const [out] = merge([held], [row("a1", "killed")]);
+    expect(out.status).toBe("killed");
+    expect(out.blockedKind).toBeUndefined();
+  });
+
+  it("carries activity, summary and usage from the held row, which the sync lacks", () => {
+    const held = row("a1", "running", {
+      activity: "Bash",
+      summary: "so far",
+      startedAt: 10,
+      lastActivityAt: 20,
+      tokens: 5,
+      toolUses: 2,
+      durationMs: 30,
+    });
+    expect(merge([held], [{ taskId: "a1", toolUseId: "a1", status: "running", description: "d" }])[0]).toMatchObject({
+      activity: "Bash",
+      summary: "so far",
+      startedAt: 10,
+      lastActivityAt: 20,
+      tokens: 5,
+      toolUses: 2,
+      durationMs: 30,
+    });
+  });
+
+  it("clearFinished drops terminal rows from both sides and remembers their ids", () => {
+    const cleared = new Set<string>();
+    const held = row("old", "failed");
+    const tasks = [row("old", "failed"), row("new", "running")];
+    const out = mergeTaskSync([held, row("new", "running")], tasks, { clearFinished: true, clearedIds: cleared });
+    expect(out.map((t) => t.taskId)).toEqual(["new"]);
+    expect([...cleared]).toEqual(["old"]);
+  });
+});
+
+describe("survivesTaskSync", () => {
+  it("keeps every settled status and blocked, and drops running", () => {
+    for (const status of ["completed", "failed", "killed", "stopped", "blocked"] as const) {
+      expect(survivesTaskSync({ taskId: "a", toolUseId: "a", status, description: "d" })).toBe(true);
+    }
+    expect(survivesTaskSync({ taskId: "a", toolUseId: "a", status: "running", description: "d" })).toBe(false);
+  });
+});
+
+describe("clearTerminalTasks", () => {
+  it("drops terminal rows and remembers both ids", () => {
+    const cleared = new Set<string>();
+    const kept = clearTerminalTasks([row("a", "failed", { toolUseId: "tool-a" }), row("b", "running")], cleared);
+    expect(kept.map((t) => t.taskId)).toEqual(["b"]);
+    expect([...cleared].sort()).toEqual(["a", "tool-a"]);
   });
 });
