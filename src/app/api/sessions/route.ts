@@ -2,6 +2,7 @@ import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import { isCwdIgnored } from "@/lib/ignored-folders";
 import { CONTEXT_SIZES, type ContextSize } from "@/lib/models";
+import { blockedFromSnapshot } from "@/lib/session-blocked";
 import { isUserSetName, scannedSessionName } from "@/lib/session-name";
 import { validateSession } from "@/server/auth";
 import { debugLog } from "@/server/debug-logger";
@@ -52,6 +53,10 @@ export async function GET(req: NextRequest) {
         // sidebar's poll overwrite the count the websocket had just delivered,
         // so the background-agent dot vanished within seconds of appearing.
         session.agentCount = running.agentCount;
+        // Same for the blocked dot: the scan cannot know about a TUI dialog.
+        const blocked = blockedFromSnapshot(manager.getProgramStatus(session.id));
+        if (blocked) session.blocked = blocked;
+        else delete session.blocked;
       }
       const mem = knownMap.get(session.id);
       if (mem) {

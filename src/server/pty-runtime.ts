@@ -1,5 +1,13 @@
 import { v4 as uuidv4 } from "uuid";
 import { withoutEmptyBackgroundTasks } from "@/lib/agent-tasks";
+import {
+  createProgramStatusScanner,
+  PROGRAM_STATUS_QUERY_REPLY,
+  type ProgramStatusRecord,
+  ProgramStatusRecordSet,
+  type ProgramStatusSnapshot,
+  stripProgramStatusFrames,
+} from "@/lib/program-status";
 import { isSandboxEscape, NETWORK_ACCESS_TOOL } from "@/lib/sandbox-requests";
 import type { SandboxConfig } from "@/types";
 import { sandboxEscapePossible } from "./claude-sandbox-rules";
@@ -84,6 +92,71 @@ const MAX_TOOL_CALLS_TRACKED = 200;
 
 function stringOrEmpty(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/** The `__program_status` payload's size ceiling. It rides a system_message,
+ *  so it must not grow without bound as children come and go. */
+const PROGRAM_STATUS_PAYLOAD_MAX = 8 * 1024;
+const PROGRAM_STATUS_MSG_MAX = 200;
+const PROGRAM_STATUS_TITLE_MAX = 120;
+
+function truncateText(value: string | undefined, max: number): string | undefined {
+  if (value === undefined) return undefined;
+  return value.length > max ? value.slice(0, max) : value;
+}
+
+function compactRecord(record: ProgramStatusRecord, withProgress: boolean): Omit<ProgramStatusRecord, "progress"> & { progress?: number } {
+  return {
+    id: record.id,
+    state: record.state,
+    ...(record.kind !== undefined ? { kind: record.kind } : {}),
+    ...(withProgress && record.progress !== undefined ? { progress: record.progress } : {}),
+    ...(record.app !== undefined ? { app: record.app } : {}),
+    ...(truncateText(record.title, PROGRAM_STATUS_TITLE_MAX) !== undefined
+      ? { title: truncateText(record.title, PROGRAM_STATUS_TITLE_MAX) }
+      : {}),
+    ...(truncateText(record.msg, PROGRAM_STATUS_MSG_MAX) !== undefined ? { msg: truncateText(record.msg, PROGRAM_STATUS_MSG_MAX) } : {}),
+  };
+}
+
+/**
+ * The snapshot as the `__program_status::<json>` control message. Progress is
+ * dropped, then the oldest children, if the payload would pass 8 KB.
+ */
+function programStatusPayload(snapshot: ProgramStatusSnapshot): string {
+  const root = snapshot.root;
+  let children = [...snapshot.children];
+  let withProgress = true;
+  for (;;) {
+    const payload = JSON.stringify({
+      root: root ? compactRecord(root, withProgress) : null,
+      children: children.map((child) => compactRecord(child, withProgress)),
+    });
+    if (payload.length <= PROGRAM_STATUS_PAYLOAD_MAX || (children.length === 0 && !withProgress)) return payload;
+    if (withProgress) {
+      withProgress = false;
+      continue;
+    }
+    // Children are oldest first; dropping from the front keeps the newest ones.
+    children = children.slice(1);
+  }
+}
+
+/** What counts as a visible change: the root's state/kind/msg, and each child's
+ *  identity and state. A progress tick alone is not worth a websocket message. */
+function programStatusSignature(snapshot: ProgramStatusSnapshot): string {
+  const root = snapshot.root;
+  return JSON.stringify({
+    root: root ? [root.state, root.kind ?? "", root.msg ?? "", root.app ?? "", root.title ?? ""] : null,
+    children: snapshot.children.map((child) => [
+      child.id,
+      child.state,
+      child.kind ?? "",
+      child.msg ?? "",
+      child.app ?? "",
+      child.title ?? "",
+    ]),
+  });
 }
 
 export class PtyRuntime {
@@ -191,6 +264,20 @@ export class PtyRuntime {
   private errorDebounce: ReturnType<typeof setTimeout> | null = null;
   /** Fire the 1M-credits error at most once per spawn. */
   private oneMCreditsHandled = false;
+  /** Claude's own state, from the OSC 7501 reports it sends once the query is
+   *  answered. A fresh set per spawn; cleared on exit so a dead process cannot
+   *  leave the session showing blocked. */
+  private readonly programStatus = new ProgramStatusRecordSet();
+  private programScanner = createProgramStatusScanner();
+  /** A 7501 frame split across chunks, held out of the screen buffer until the
+   *  next chunk completes it. Reports must never reach the dialog detector. */
+  private programStatusCarry = "";
+  /** Inside an over-cap 7501 frame whose terminator has not arrived yet. */
+  private programStatusDiscard = false;
+  /** Signature of the last emitted snapshot, so only a visible change goes out. */
+  private programStatusSignature: string | null = null;
+  /** The query arrives once; this keeps the diagnostic to one line per spawn. */
+  private programStatusProbed = false;
 
   constructor(opts: PtyRuntimeOptions) {
     this.opts = opts;
@@ -204,9 +291,86 @@ export class PtyRuntime {
     return !!this.pty && !this.exited;
   }
 
+  /** The CLI's current program status, as reported over OSC 7501. A copy:
+   *  callers cannot mutate the live record set. */
+  getProgramStatus(): ProgramStatusSnapshot {
+    const snapshot = this.programStatus.snapshot();
+    return {
+      root: snapshot.root ? { ...snapshot.root } : null,
+      children: snapshot.children.map((child) => ({ ...child })),
+    };
+  }
+
+  getPid(): number {
+    return this.pid;
+  }
+
+  /** Feed a raw chunk to the OSC 7501 scanner before anything strips it. The
+   *  query is answered with the single 7501 reply; DA1, XTVERSION and DECRQM
+   *  are deliberately left unanswered (see program-status.ts). */
+  private observeProgramStatus(chunk: string): void {
+    for (const event of this.programScanner(chunk)) {
+      if (event.type === "query") {
+        if (!this.programStatusProbed) {
+          this.programStatusProbed = true;
+          logDiag(this.opts.sessionId, "pty:program-status-probe", { replied: ["7501"] });
+        }
+        this.pty?.sendKey(PROGRAM_STATUS_QUERY_REPLY);
+        continue;
+      }
+      if (!this.programStatus.apply(event.report)) continue;
+      const snapshot = this.programStatus.snapshot();
+      const signature = programStatusSignature(snapshot);
+      if (signature === this.programStatusSignature) continue;
+      this.programStatusSignature = signature;
+      if (snapshot.root) {
+        logDiag(this.opts.sessionId, "pty:program-status", {
+          state: snapshot.root.state,
+          kind: snapshot.root.kind ?? null,
+          app: snapshot.root.app ?? null,
+          children: snapshot.children.length,
+        });
+      }
+      this.emit([{ type: "system_message", text: `__program_status::${programStatusPayload(snapshot)}` }]);
+    }
+  }
+
+  /** Strip complete 7501 frames from a chunk, carrying any partial frame so it
+   *  never reaches the screen buffer. */
+  private stripProgramStatusFrames(chunk: string): string {
+    const stripped = stripProgramStatusFrames(this.programStatusCarry + chunk, this.programStatusDiscard);
+    this.programStatusCarry = stripped.carry;
+    this.programStatusDiscard = stripped.discarding;
+    return stripped.text;
+  }
+
+  private resetProgramStatus(): void {
+    this.programStatus.reset();
+    this.programScanner = createProgramStatusScanner();
+    this.programStatusCarry = "";
+    this.programStatusDiscard = false;
+    this.programStatusSignature = null;
+    this.programStatusProbed = false;
+  }
+
+  /** The process is gone: forget its records. `emit` tells every open page,
+   *  including a stale exit that the session manager's own guard would drop —
+   *  so a natural exit leaves the empty snapshot to the manager's guarded
+   *  callback, where a newer process's state cannot be cleared by the old one. */
+  private clearProgramStatus(opts?: { emit?: boolean }): void {
+    const had = this.programStatus.root() !== null || this.programStatus.descendants().length > 0;
+    this.resetProgramStatus();
+    if (had && opts?.emit !== false) {
+      this.emit([{ type: "system_message", text: `__program_status::${programStatusPayload({ root: null, children: [] })}` }]);
+    }
+  }
+
   async start(initialText?: string): Promise<void> {
     const { sessionId, cwd, hookRouter } = this.opts;
     const startAt = Date.now();
+    // A respawn gets a fresh record set: reports from the old process must not
+    // be applied to the new one.
+    this.resetProgramStatus();
     logDiag(sessionId, "pty:start-enter", { hasInitialText: !!initialText });
 
     const token = hookRouter.register(sessionId, this.buildHandler());
@@ -244,11 +408,18 @@ export class PtyRuntime {
       extraArgs: this.opts.extraArgs,
       bin: this.opts.claudeBin,
       onData: (chunk) => {
-        this.scanForErrors(chunk);
-        this.opts.onPtyData?.(chunk);
+        // The scanner reads the raw bytes; the copies the screen reader and
+        // debug callback see are stripped of 7501 frames.
+        this.observeProgramStatus(chunk);
+        const visible = this.stripProgramStatusFrames(chunk);
+        this.scanForErrors(visible);
+        this.opts.onPtyData?.(visible);
       },
       onExit: (info) => {
         this.exited = true;
+        // Silent: the manager's guarded exit callback emits the empty snapshot,
+        // and a late exit from a replaced process must not clear the new one.
+        this.clearProgramStatus({ emit: false });
         this.stopHeldWatch();
         this.opts.onExit(info);
         this.cleanup().catch(() => {});
@@ -773,7 +944,9 @@ export class PtyRuntime {
     this.pendingPermissions.clear();
     for (const dialog of this.pendingTuiDialogs.values()) this.recordAnswer(this.dialogAsked(dialog), "ended", "deny");
     this.pendingTuiDialogs.clear();
-    // The process is going away, so nothing it launched is still running.
+    // The process is going away, so nothing it launched is still running and
+    // its program status no longer means anything.
+    this.clearProgramStatus();
     this.toolCallsInFlight.clear();
     this.runningTasks.clear();
     this.turnInProgress = false;

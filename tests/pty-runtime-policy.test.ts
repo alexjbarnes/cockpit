@@ -6,6 +6,7 @@
 // of TUI-only dialogs (frontier models refuse a PermissionRequest-hook allow
 // for self-modifying writes) with its keystroke answer path.
 import { describe, expect, it, vi } from "vitest";
+import { PROGRAM_STATUS_QUERY_REPLY, type ProgramStatusSnapshot } from "@/lib/program-status";
 import { type ParsedEvent, REQUEST_SETTLED } from "@/server/event-parser";
 import { PtyRuntime } from "@/server/pty-runtime";
 
@@ -16,9 +17,19 @@ vi.mock("@/server/debug-logger", () => ({
   isDebugEnabled: () => false,
 }));
 
+const { ptyState } = vi.hoisted(() => ({
+  ptyState: {
+    last: null as null | { opts: { onData?: (chunk: string) => void; onExit?: (info: { exitCode: number }) => void }; sentKeys: string[] },
+  },
+}));
+
 vi.mock("@/server/pty-session", () => ({
   PtySession: class {
     pid = 4321;
+    sentKeys: string[] = [];
+    constructor(public opts: { onData?: (chunk: string) => void; onExit?: (info: { exitCode: number }) => void }) {
+      ptyState.last = this;
+    }
     start() {
       return Promise.resolve();
     }
@@ -28,7 +39,9 @@ vi.mock("@/server/pty-session", () => ({
     kill() {}
     resize() {}
     sendSlash() {}
-    sendKey() {}
+    sendKey(key: string) {
+      this.sentKeys.push(key);
+    }
   },
 }));
 
@@ -53,7 +66,7 @@ function makeRuntime(expected: "manual" | "plan" | "auto") {
     sessionId: "s-policy-test",
     cwd: "/tmp",
     cliSessionId: "cli-1",
-    hookRouter: { register: vi.fn(), unregister: vi.fn() } as never,
+    hookRouter: { register: vi.fn(), unregister: vi.fn(), getUrl: vi.fn(() => "http://127.0.0.1:1") } as never,
     onEvents: (evs) => events.push(...evs),
     onError: () => {},
     onExit: () => {},
@@ -328,7 +341,7 @@ describe("who answered a prompt", () => {
       sessionId: "s-answers",
       cwd: "/tmp",
       cliSessionId: "cli-1",
-      hookRouter: { register: vi.fn(), unregister: vi.fn() } as never,
+      hookRouter: { register: vi.fn(), unregister: vi.fn(), getUrl: vi.fn(() => "http://127.0.0.1:1") } as never,
       onEvents: () => {},
       onError: () => {},
       onExit: () => {},
@@ -724,7 +737,7 @@ describe("a Bash call asking to leave the sandbox", () => {
       sessionId: "s-escape-test",
       cwd: "/tmp",
       cliSessionId: "cli-1",
-      hookRouter: { register: vi.fn(), unregister: vi.fn() } as never,
+      hookRouter: { register: vi.fn(), unregister: vi.fn(), getUrl: vi.fn(() => "http://127.0.0.1:1") } as never,
       onEvents: () => {},
       onError: () => {},
       onExit: () => {},
@@ -746,5 +759,104 @@ describe("a Bash call asking to leave the sandbox", () => {
     expect(await runtimeWith(false).onPreToolUse(escapeCall)).toBeUndefined();
     expect(await runtimeWith(true).onPreToolUse({ tool_name: "Bash", tool_input: { command: "npm test" } })).toBeUndefined();
     expect(await runtimeWith(true).onPreToolUse({ tool_name: "Read", tool_input: { dangerouslyDisableSandbox: true } })).toBeUndefined();
+  });
+});
+
+describe("OSC 7501 program status", () => {
+  type Internals = {
+    ptyOutputBuffer: string;
+    blockingDialogOnScreen(): string | null;
+    getProgramStatus(): ProgramStatusSnapshot;
+  };
+
+  async function startedRuntime() {
+    const { runtime, events } = makeRuntime("manual");
+    await runtime.start();
+    const pty = ptyState.last;
+    if (!pty?.opts.onData) throw new Error("the mock PTY was not started");
+    const feed = (chunk: string) => pty.opts.onData?.(chunk);
+    return { runtime, events, pty, feed };
+  }
+
+  function programStatusMessages(events: ParsedEvent[]): ProgramStatusSnapshot[] {
+    return events
+      .filter((e) => e.type === "system_message" && (e.text ?? "").startsWith("__program_status::"))
+      .map((e) => JSON.parse((e.text as string).slice("__program_status::".length)) as ProgramStatusSnapshot);
+  }
+
+  it("answers the 7501 query with the only reply a terminal may send", async () => {
+    const { pty, feed } = await startedRuntime();
+    feed("\x1b]7501;?\x07");
+    expect(pty.sentKeys).toEqual([PROGRAM_STATUS_QUERY_REPLY]);
+    // DA1, XTVERSION, DECRQM and the kitty keyboard query get no reply: a DA1
+    // reply closes the CLI's reply batch and suppresses every report.
+    feed("\x1b[>0q\x1b[?u\x1b[c\x1b[?2026$p\x1b[?1016$p");
+    expect(pty.sentKeys).toHaveLength(1);
+  });
+
+  it("reports a blocked root with its kind and decoded message", async () => {
+    const { runtime, events, feed } = await startedRuntime();
+    feed("\x1b]7501;state=idle:app=claude-code\x07");
+    const msg = Buffer.from("approve Bash: touch probe-marker.txt", "utf-8").toString("base64");
+    feed(`\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=${msg}\x07`);
+    const statuses = programStatusMessages(events);
+    expect(statuses[0]).toEqual({ root: { id: null, state: "idle", app: "claude-code" }, children: [] });
+    expect(statuses.at(-1)?.root).toEqual({
+      id: null,
+      state: "blocked",
+      kind: "permission",
+      app: "claude-code",
+      msg: "approve Bash: touch probe-marker.txt",
+    });
+    expect((runtime as never as Internals).getProgramStatus().root?.state).toBe("blocked");
+  });
+
+  it("keeps a frame split across chunks out of the screen buffer and the dialog detector", async () => {
+    const { runtime, feed } = await startedRuntime();
+    const msg = Buffer.from("approve Bash: touch probe-marker.txt", "utf-8").toString("base64");
+    feed(`\x1b]7501;state=blocked:kind=permission:msg=${msg.slice(0, 12)}`);
+    const internals = runtime as never as Internals;
+    expect(internals.ptyOutputBuffer).not.toContain("state=blocked");
+    expect(internals.ptyOutputBuffer).not.toContain("approve Bash");
+    expect(internals.blockingDialogOnScreen()).toBeNull();
+    feed(`${msg.slice(12)}\x07`);
+    expect(internals.ptyOutputBuffer).not.toContain("state=blocked");
+    expect(internals.ptyOutputBuffer).not.toContain("approve Bash");
+    // The report was still parsed from the raw stream.
+    expect(internals.getProgramStatus().root?.msg).toBe("approve Bash: touch probe-marker.txt");
+  });
+
+  it("resets its records on exit, leaving the empty snapshot to the manager's guarded callback", async () => {
+    const { runtime, events, pty, feed } = await startedRuntime();
+    feed("\x1b]7501;state=blocked:kind=question:msg=YWJj\x07");
+    expect(programStatusMessages(events).at(-1)?.root?.state).toBe("blocked");
+    const before = programStatusMessages(events).length;
+
+    pty.opts.onExit?.({ exitCode: 0 });
+    // A late exit from a replaced process must not clear a newer process's
+    // state through the unguarded event path.
+    expect(programStatusMessages(events)).toHaveLength(before);
+    expect((runtime as never as Internals).getProgramStatus()).toEqual({ root: null, children: [] });
+  });
+
+  it("keeps an over-cap frame split across chunks out of the screen buffer", async () => {
+    const { runtime, feed } = await startedRuntime();
+    feed(`\x1b]7501;state=blocked:msg=${"A".repeat(4200)}`);
+    feed(`${"A".repeat(800)}\x07visible`);
+    const internals = runtime as never as Internals;
+    expect(internals.ptyOutputBuffer).not.toContain("AAAA");
+    expect(internals.ptyOutputBuffer).toContain("visible");
+  });
+
+  it("exposes the pid for a terminal attached to the same PTY", async () => {
+    const { runtime } = await startedRuntime();
+    expect(runtime.getPid()).toBe(4321);
+  });
+
+  it("clears a blocked status on kill", async () => {
+    const { runtime, events, feed } = await startedRuntime();
+    feed("\x1b]7501;state=blocked:kind=auth:msg=YWJj\x07");
+    await runtime.kill();
+    expect(programStatusMessages(events).at(-1)).toEqual({ root: null, children: [] });
   });
 });

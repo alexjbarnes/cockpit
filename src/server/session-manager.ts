@@ -18,6 +18,7 @@ import {
   recommendedEffort,
   resolveModel,
 } from "@/lib/models";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import { mergePromptHistory, promptHistorySessionIds } from "@/lib/prompt-history";
 import { widensSandbox } from "@/lib/sandbox-requests";
 import { isUserSetName, promptName, sessionName } from "@/lib/session-name";
@@ -106,6 +107,11 @@ export interface SessionEvents {
   status: [sessionId: string, status: "idle" | "running"];
   error: [sessionId: string, error: string];
   pending: [sessionId: string, count: number];
+  program_status: [sessionId: string, snapshot: ProgramStatusSnapshot];
+}
+
+function emptyProgramStatus(): ProgramStatusSnapshot {
+  return { root: null, children: [] };
 }
 
 export interface PendingRequest {
@@ -195,6 +201,9 @@ interface Session {
   contextWindowSize: number;
   /** Last reported background tasks, replayed to a client on connect. */
   backgroundTasks: BackgroundTask[];
+  /** Claude's own state from the PTY's OSC 7501 reports, replayed on connect.
+   *  Cleared when the process exits so a dead session cannot show blocked. */
+  programStatus?: ProgramStatusSnapshot;
   initData?: InitData;
   pendingRequests: Map<string, PendingRequest>;
   streamingSnapshot: StreamingSnapshot | null;
@@ -1256,6 +1265,18 @@ export class SessionManager {
     return () => session.emitter.off("agents", handler);
   }
 
+  onProgramStatus(id: string, listener: (snapshot: ProgramStatusSnapshot) => void): (() => void) | null {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+
+    const handler = (_sessionId: string, snapshot: ProgramStatusSnapshot) => {
+      listener(snapshot);
+    };
+
+    session.emitter.on("program_status", handler);
+    return () => session.emitter.off("program_status", handler);
+  }
+
   onError(id: string, listener: (error: string) => void): (() => void) | null {
     const session = this.sessions.get(id);
     if (!session) return null;
@@ -1997,6 +2018,14 @@ export class SessionManager {
     return reconcileBackgroundTasks(session.backgroundTasks, session.harnessProcess?.getRunningTaskIds?.() ?? []);
   }
 
+  /** Claude's own state for a live session, for a page that connects later or
+   *  the REST route. Empty when there is no live PTY. */
+  getProgramStatus(sessionId: string): ProgramStatusSnapshot {
+    const session = this.sessions.get(sessionId);
+    if (!session?.harnessProcess?.isAlive) return emptyProgramStatus();
+    return session.programStatus ?? emptyProgramStatus();
+  }
+
   /** How long the running turn has gone since its user message was delivered,
    *  for a page that connects mid-turn. Undefined when the session is idle, or
    *  when no message was delivered by this process (a restart mid-turn): the
@@ -2105,6 +2134,8 @@ export class SessionManager {
       const handle = session.harnessProcess;
       session.harnessProcess = null;
       handle.kill("session_reset");
+      // The exit cleanup skips a process killed here, so clear its status now.
+      this.clearProgramStatus(session, session.info.id);
     }
     // The exit handler skips a process killed here, so the mode it reported is
     // forgotten now. Otherwise the page would show it until the next process
@@ -2165,6 +2196,32 @@ export class SessionManager {
     session.emitter.emit("agents", sessionId, count);
   }
 
+  /** Store a `__program_status::<json>` snapshot from the PTY runtime and tell
+   *  every open page, deduped so a repeated report is not re-sent. */
+  private applyProgramStatus(session: Session, sessionId: string, json: string): void {
+    let parsed: { root?: ProgramStatusSnapshot["root"]; children?: ProgramStatusSnapshot["children"] };
+    try {
+      parsed = JSON.parse(json);
+    } catch {
+      logDiag(sessionId, "sm:program-status-bad-json", { length: json.length });
+      return;
+    }
+    const snapshot: ProgramStatusSnapshot = {
+      root: parsed?.root ?? null,
+      children: Array.isArray(parsed?.children) ? parsed.children : [],
+    };
+    if (JSON.stringify(session.programStatus ?? null) === JSON.stringify(snapshot)) return;
+    session.programStatus = snapshot;
+    session.emitter.emit("program_status", sessionId, snapshot);
+  }
+
+  /** The PTY is gone, so its status is too. Emits the empty snapshot a client
+   *  needs to clear a blocked dot. */
+  private clearProgramStatus(session: Session, sessionId: string): void {
+    session.programStatus = undefined;
+    session.emitter.emit("program_status", sessionId, emptyProgramStatus());
+  }
+
   private notifyPendingChanged(session: Session, sessionId: string): void {
     const count = session.pendingRequests.size;
     if (session.info.pendingRequestCount === count) return;
@@ -2200,6 +2257,10 @@ export class SessionManager {
       }
       if (sysMsg.startsWith("__agents::")) {
         this.notifyAgentsChanged(session, sessionId, Number(sysMsg.slice("__agents::".length)) || 0);
+        continue;
+      }
+      if (sysMsg.startsWith("__program_status::")) {
+        this.applyProgramStatus(session, sessionId, sysMsg.slice("__program_status::".length));
         continue;
       }
       if (sysMsg.startsWith(REQUEST_SETTLED)) {
@@ -3201,6 +3262,9 @@ Additional Cockpit rules beyond the CLI's defaults:
         session.harnessProcess = null;
         session.spawning = false;
         session.streamingSnapshot = null;
+        // The process's status died with it; say so, or a dead session keeps
+        // showing the blocked dot it had a moment before the exit.
+        this.clearProgramStatus(session, sessionId);
         // Whatever mode that process ran in, it is gone: until the next one
         // reports, the page shows the requested mode rather than a stale one.
         if (session.cliPermissionMode !== undefined) {

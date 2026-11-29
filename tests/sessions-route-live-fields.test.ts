@@ -14,11 +14,14 @@ const h = vi.hoisted(() => ({
   scanSessionsByIds: vi.fn(),
   listActiveSessions: vi.fn((): unknown[] => []),
   listKnownSessions: vi.fn((): unknown[] => []),
+  getProgramStatus: vi.fn((): unknown => ({ root: null, children: [] })),
+  prefs: {} as Record<string, { cliSessionId?: string } | undefined>,
 }));
 
 vi.mock("@/server/auth", () => ({ validateSession: (t: string) => t === "valid" }));
 vi.mock("@/server/debug-logger", () => ({ debugLog: vi.fn() }));
 vi.mock("@/server/paths", () => ({ getCockpitDir: () => "/tmp/cockpit-config" }));
+vi.mock("@/server/session-prefs", () => ({ getSessionPrefs: (id: string) => h.prefs[id] }));
 vi.mock("@/server/transcript", () => ({
   invalidateGlobalPromptHistory: vi.fn(),
   loadGlobalPromptHistory: vi.fn().mockResolvedValue([]),
@@ -30,6 +33,7 @@ vi.mock("@/server/singleton", () => ({
   getSessionManager: () => ({
     listActiveSessions: h.listActiveSessions,
     listKnownSessions: h.listKnownSessions,
+    getProgramStatus: h.getProgramStatus,
   }),
 }));
 
@@ -63,6 +67,8 @@ describe("live-only session fields survive the poll", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     h.listKnownSessions.mockReturnValue([]);
+    h.getProgramStatus.mockReturnValue({ root: null, children: [] });
+    for (const key of Object.keys(h.prefs)) delete h.prefs[key];
   });
 
   it("GET /api/sessions/by-ids overlays agentCount from the running session", async () => {
@@ -94,5 +100,54 @@ describe("live-only session fields survive the poll", () => {
     const body = (await res.json()) as { sessions: SessionInfo[] };
 
     expect(body.sessions[0].agentCount).toBeUndefined();
+  });
+
+  it("overlays the blocked dot from the PTY's program status, in both list routes", async () => {
+    h.scanSessionsByIds.mockResolvedValue([onDisk("s1")]);
+    h.scanAllSessions.mockResolvedValue([{ cwd: "/w", dirName: "w", sessions: [onDisk("s1")], totalSessionCount: 1 }]);
+    h.listActiveSessions.mockReturnValue([live("s1")]);
+    h.getProgramStatus.mockReturnValue({
+      root: { id: null, state: "blocked", kind: "permission", msg: "approve Bash" },
+      children: [],
+    });
+
+    const byIds = (await (await GET_BY_IDS(authedReq("http://localhost/api/sessions/by-ids?ids=s1"))).json()) as {
+      sessions: SessionInfo[];
+    };
+    expect(byIds.sessions[0].blocked).toEqual({ kind: "permission", msg: "approve Bash" });
+
+    const list = (await (await GET_LIST(authedReq("http://localhost/api/sessions"))).json()) as {
+      groups: { sessions: SessionInfo[] }[];
+    };
+    expect(list.groups[0].sessions[0].blocked).toEqual({ kind: "permission", msg: "approve Bash" });
+  });
+
+  it("drops a blocked state once the report is no longer blocked", async () => {
+    h.scanSessionsByIds.mockResolvedValue([onDisk("s1")]);
+    h.listActiveSessions.mockReturnValue([live("s1")]);
+    h.getProgramStatus.mockReturnValue({ root: { id: null, state: "done" }, children: [] });
+
+    const res = await GET_BY_IDS(authedReq("http://localhost/api/sessions/by-ids?ids=s1"));
+    const body = (await res.json()) as { sessions: SessionInfo[] };
+
+    expect(body.sessions[0].blocked).toBeUndefined();
+  });
+
+  it("keys the blocked overlay by the live session, not the CLI id the scan resolved", async () => {
+    // After /clear the pin keeps its cockpit id while the transcript moved to a
+    // new CLI id; the manager session stays keyed by the cockpit id.
+    h.prefs["pin-p"] = { cliSessionId: "cli-c" };
+    h.scanSessionsByIds.mockResolvedValue([onDisk("cli-c")]);
+    h.listActiveSessions.mockReturnValue([live("pin-p")]);
+    h.getProgramStatus.mockReturnValue({
+      root: { id: null, state: "blocked", kind: "question", msg: "Which colour?" },
+      children: [],
+    });
+
+    const res = await GET_BY_IDS(authedReq("http://localhost/api/sessions/by-ids?ids=pin-p"));
+    const body = (await res.json()) as { sessions: SessionInfo[] };
+
+    expect(h.getProgramStatus).toHaveBeenCalledWith("pin-p");
+    expect(body.sessions[0].blocked).toEqual({ kind: "question", msg: "Which colour?" });
   });
 });

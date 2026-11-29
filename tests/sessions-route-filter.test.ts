@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   globalSearch: vi.fn(),
   listActiveSessions: vi.fn((): unknown[] => []),
   listKnownSessions: vi.fn((): unknown[] => []),
+  getProgramStatus: vi.fn((): unknown => ({ root: null, children: [] })),
   ignoredFolders: [] as string[],
   prefsNames: {} as Record<string, string>,
 }));
@@ -37,6 +38,7 @@ vi.mock("@/server/singleton", () => ({
   getSessionManager: () => ({
     listActiveSessions: h.listActiveSessions,
     listKnownSessions: h.listKnownSessions,
+    getProgramStatus: h.getProgramStatus,
   }),
 }));
 

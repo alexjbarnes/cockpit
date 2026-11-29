@@ -66,6 +66,14 @@ class ClaudePtyProcess implements HarnessProcess {
     return this.runtime.isAlive;
   }
 
+  getProgramStatus() {
+    return this.runtime.getProgramStatus();
+  }
+
+  getPid(): number {
+    return this.runtime.getPid();
+  }
+
   stopWatcher(): void {
     this.watcher.stop();
   }
