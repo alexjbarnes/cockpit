@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import type { RequestAgent } from "@/types";
 
 /**
  * A session needs the user: a turn ended, a question is waiting, or a tool
@@ -27,6 +28,8 @@ export interface SessionAttentionEvent {
    *  without opening the session. The whole message, not the clipped line a
    *  push body gets. */
   summary?: string;
+  /** Set when a subagent raised the request, so the banner names it. */
+  agent?: RequestAgent;
 }
 
 const emitter = new EventEmitter();

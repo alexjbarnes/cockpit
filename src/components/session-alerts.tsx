@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseQuestionsFromInput, QuestionPrompt } from "@/components/question-card";
 import { useWebSocket } from "@/hooks/use-websocket";
 import { formatToolSummary } from "@/lib/tool-summary";
+import type { RequestAgent } from "@/types";
 
 /** A session needing attention while you are looking at another one. */
 interface Alert {
@@ -20,6 +21,8 @@ interface Alert {
   /** A finished turn's last message: the banner shows it so the user can read
    *  the result without opening the session. */
   summary?: string;
+  /** The subagent that raised the request, when a child did. */
+  agent?: RequestAgent;
 }
 
 /** How long a "turn finished" banner lives: nothing is waiting on the user, so
@@ -118,6 +121,7 @@ export function SessionAlerts() {
           toolName: msg.toolName,
           input: msg.input,
           summary: msg.summary,
+          agent: msg.agent,
         };
         return [...prev, next];
       });
@@ -295,6 +299,14 @@ export function SessionAlerts() {
                 </button>
               </div>
 
+              {/* A child's request names the child, the same line the card
+                  shows, so the banner says which agent is waiting. */}
+              {alert.kind !== "finished" && alert.agent?.description && (
+                <div className="mt-1 text-xs text-muted-foreground" data-testid="session-alert-subagent">
+                  Subagent: {alert.agent.description}
+                </div>
+              )}
+
               {body && !(isOpen && alert.kind === "question") && (
                 // Wrapped, not truncated: several lines of the command (or the
                 // question) are what make the banner worth looking at. The open
@@ -314,6 +326,8 @@ export function SessionAlerts() {
 
               {isOpen && alert.kind === "question" && alert.requestId && (
                 <div className="mt-3">
+                  {/* The banner card above already names the child, so the
+                      nested prompt does not repeat the line. */}
                   <QuestionPrompt
                     questions={questions}
                     requestId={alert.requestId}

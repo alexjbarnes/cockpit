@@ -5,7 +5,7 @@ import { getNotificationSettings } from "@/server/notification-settings";
 import { dispatchNotification } from "@/server/notifications";
 import { emitSessionAttention } from "@/server/session-attention";
 import { isSessionViewed } from "@/server/session-viewers";
-import type { SessionNotifications } from "@/types";
+import type { RequestAgent, SessionNotifications } from "@/types";
 import { debugLog } from "./debug-logger";
 
 /**
@@ -128,7 +128,7 @@ function permissionSummary(detail?: { toolName?: string; input?: string; summary
 export function notifySessionEvent(
   ctx: SessionNotifyContext,
   kind: SessionEventKind,
-  detail?: { requestId?: string; toolName?: string; input?: string; summary?: string },
+  detail?: { requestId?: string; toolName?: string; input?: string; summary?: string; agent?: RequestAgent },
 ): void {
   if (ctx.isJobRun) return;
   // Someone is already looking at this session: they can see it end, and the
@@ -147,6 +147,7 @@ export function notifySessionEvent(
         toolName: detail?.toolName,
         input: detail?.input,
         summary: detail?.summary,
+        agent: detail?.agent,
       });
     }
 
@@ -176,12 +177,15 @@ export function notifySessionEvent(
     if (!entry?.enabled) return;
 
     const summary = kind === "permission" ? permissionSummary(detail) : "";
+    // A child's request is the child's: the body says which agent is waiting
+    // before it says what for.
+    const agentLine = kind !== "finished" && detail?.agent?.description ? `Subagent "${clip(detail.agent.description)}": ` : "";
 
     dispatchNotification({
       title: name,
       // `summary` is only rebuilt for a permission; for a finished turn the
       // caller's own line (what Claude said) is the one to keep.
-      body: buildBody(kind, kind === "permission" ? { ...detail, summary } : detail, basename(ctx.cwd)),
+      body: `${agentLine}${buildBody(kind, kind === "permission" ? { ...detail, summary } : detail, basename(ctx.cwd))}`,
       // A question or a permission is waiting on the user, so the notification
       // stays on screen until it is dealt with rather than fading like news.
       ...(kind === "finished" ? {} : { requireInteraction: true }),

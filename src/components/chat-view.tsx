@@ -177,6 +177,10 @@ export function ChatView({
   // One card per pending question: each unanswered question block gets the
   // request at its own position, rather than every block getting the first.
   const unansweredQuestions = useMemo(() => pendingQuestions.filter((q) => !q.answered), [pendingQuestions]);
+  // Only a question the parent itself asked has a block in this transcript. A
+  // child's question is never inline, so pairing skips agent-tagged requests;
+  // otherwise the parent's block would render the child's question and agent.
+  const inlineQuestions = useMemo(() => unansweredQuestions.filter((q) => !q.agent), [unansweredQuestions]);
   const questionPairing = useMemo(() => pairQuestionBlocks(visibleMessages), [visibleMessages]);
 
   // "Worked for" duration, keyed by the assistant message that ENDS a turn:
@@ -567,7 +571,7 @@ export function ChatView({
                 // pairQuestionBlocks). Taking the first unanswered one for every
                 // block rendered a single request as several identical cards.
                 const slot = questionPairing.get(msg.id);
-                const pending = slot === undefined ? undefined : unansweredQuestions[slot];
+                const pending = slot === undefined ? undefined : inlineQuestions[slot];
                 const hasOutput = !!questionBlock.toolUse.output;
 
                 return (
@@ -592,6 +596,7 @@ export function ChatView({
                             questions={parseQuestionsFromInput(pending.questions)}
                             onSubmit={respondToQuestion}
                             requestId={pending.requestId}
+                            agent={pending.agent}
                           />
                         ) : null}
                       </div>
@@ -726,23 +731,26 @@ export function ChatView({
               // Only an UNANSWERED inline block (no output) means Place1 is
               // already showing the prompt. An answered block (output set)
               // renders as a QuestionCard and must NOT suppress a new question's
-              // standalone prompt — that stranded follow-up questions.
+              // standalone prompt — that stranded follow-up questions. A child's
+              // question has no block here, so it is never covered by one.
               const hasUnansweredInline = visibleMessages.some(
                 (m) =>
                   m.role === "assistant" &&
                   (m.blocks || []).some((b) => b.type === "tool_use" && b.toolUse.name === "AskUserQuestion" && !b.toolUse.output),
               );
-              return !hasUnansweredInline;
-            })() &&
-            pendingQuestions
-              .filter((q) => !q.answered)
-              .map((q) => (
-                <div key={q.requestId} className="flex w-full justify-start">
-                  <div className="max-w-[85%]">
-                    <QuestionPrompt questions={parseQuestionsFromInput(q.questions)} onSubmit={respondToQuestion} requestId={q.requestId} />
-                  </div>
+              return pendingQuestions.filter((q) => !q.answered && (q.agent || !hasUnansweredInline));
+            })().map((q) => (
+              <div key={q.requestId} className="flex w-full justify-start">
+                <div className="max-w-[85%]">
+                  <QuestionPrompt
+                    questions={parseQuestionsFromInput(q.questions)}
+                    onSubmit={respondToQuestion}
+                    requestId={q.requestId}
+                    agent={q.agent}
+                  />
                 </div>
-              ))}
+              </div>
+            ))}
           {modelPicker !== null && (
             <ModelPicker
               currentModel={modelPicker}

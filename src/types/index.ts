@@ -123,10 +123,22 @@ export interface BackgroundTask {
   summary?: string;
   startedAt?: number;
   lastActivityAt?: number;
+  /** What a blocked row is waiting on. Set while the child's own permission
+   *  or question request is up, cleared when it resolves. */
+  blockedKind?: "permission" | "question";
   /** Usage the CLI reported for a finished task. */
   tokens?: number;
   toolUses?: number;
   durationMs?: number;
+}
+
+/** The subagent a pending request belongs to, when a child raised it. The
+ *  description is always present on such a request (the runtime falls back to
+ *  the agent type, then "Subagent"), so a card never shows a blank name. */
+export interface RequestAgent {
+  id: string;
+  type?: string;
+  description?: string;
 }
 
 export interface ModelInfo {
@@ -891,8 +903,10 @@ export type ServerMessage =
       /** Which stored version of the session's plan this request is about. */
       planVersion?: number;
       configProposal?: { toolName: string; domain: string; action: string; displayName?: string; idNames?: Record<string, string> };
+      /** Set when a subagent raised the request, so the card names it. */
+      agent?: RequestAgent;
     }
-  | { type: "question:request"; sessionId: string; requestId: string; questions: string }
+  | { type: "question:request"; sessionId: string; requestId: string; questions: string; agent?: RequestAgent }
   /** A pending request is gone — answered here, answered from a push, or
    *  dropped when the turn ended. Anything still showing its card or banner
    *  clears it. */
@@ -912,6 +926,8 @@ export type ServerMessage =
       /** A finished turn's last message, so the banner can be read without
        *  opening the session. */
       summary?: string;
+      /** Set when a subagent raised the request, so the banner names it. */
+      agent?: RequestAgent;
     }
   | { type: "session:clear"; sessionId: string }
   | { type: "session:system"; sessionId: string; text: string }
@@ -920,7 +936,9 @@ export type ServerMessage =
   | { type: "assistant:tool_progress"; sessionId: string; toolId: string; content: string }
   | { type: "session:rate_limit"; sessionId: string; status: string; retryAfterMs?: number }
   | { type: "session:suggestions"; sessionId: string; suggestions: string[] }
-  | { type: "session:task_update"; sessionId: string; task: BackgroundTask }
+  /** `clearBlocked` is set only by the request's resolution, so an ordinary
+   *  activity update cannot take a blocked row off blocked. */
+  | { type: "session:task_update"; sessionId: string; task: BackgroundTask; clearBlocked?: boolean }
   | { type: "session:task_sync"; sessionId: string; tasks: BackgroundTask[]; clearFinished?: boolean }
   | { type: "session:init"; sessionId: string; data: InitData }
   | {

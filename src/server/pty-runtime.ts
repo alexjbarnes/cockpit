@@ -188,10 +188,12 @@ export class PtyRuntime {
   private telemetryApplied = false;
   /** Hook requests awaiting a decision, by request id. The tool call's id
    *  rides along when it is known, so a request the CLI settled without
-   *  cockpit can be released when that call finishes (settleToolCall). */
+   *  cockpit can be released when that call finishes (settleToolCall). A
+   *  child's agent id rides along too: an untied request (two calls alike in
+   *  tool and input) still ends when that agent's call ends. */
   private readonly pendingPermissions = new Map<
     string,
-    { resolve: (decision: PermissionDecision) => void; toolName: string; toolUseId?: string; raisedAt: number }
+    { resolve: (decision: PermissionDecision) => void; toolName: string; toolUseId?: string; agentId?: string; raisedAt: number }
   >();
   /** Tool calls between their PreToolUse and their PostToolUse, by
    *  tool_use_id. A PermissionRequest names no id of its own, so this is how
@@ -1910,6 +1912,45 @@ export class PtyRuntime {
   }
 
   /**
+   * What to call the child that raised a permission request. A subagent's
+   * launch description lives on its runtime entry once the Agent tool's
+   * PostToolUse lands; a synchronous agent's early request arrives before
+   * that, while the Agent call that launched it is still in flight, so the
+   * call's input is the only source then. Never blank: the agent's type, then
+   * "Subagent".
+   */
+  private permissionAgentDescription(agentId: string, agentType: string | undefined): string {
+    const entry = this.agentRuntime.get(agentId);
+    return entry?.description || this.inFlightAgentDescription(agentType ?? entry?.agentType) || agentType || "Subagent";
+  }
+
+  /**
+   * The description carried by an in-flight Agent launch. A synchronous agent
+   * blocks its parent's Agent call, so the call that launched it is still here
+   * when that agent first asks for permission. Nested launches can leave more
+   * than one in flight; only a single `subagent_type` match identifies the
+   * launcher, because two same-type launches in one message are siblings. With
+   * no such match, only an only launch is unambiguous; naming a sibling would
+   * be worse than using the type.
+   */
+  private inFlightAgentDescription(agentType: string | undefined): string | undefined {
+    const launches: Array<{ description: string; type?: string }> = [];
+    for (const call of [...this.toolCallsInFlight.values()].reverse()) {
+      if (call.tool !== "Agent") continue;
+      try {
+        const input = JSON.parse(call.input) as { description?: unknown; subagent_type?: unknown };
+        if (typeof input.description !== "string" || !input.description) continue;
+        launches.push({ description: input.description, type: typeof input.subagent_type === "string" ? input.subagent_type : undefined });
+      } catch {
+        // A malformed tool input says nothing about the agent.
+      }
+    }
+    const matching = agentType ? launches.filter((launch) => launch.type === agentType) : [];
+    if (matching.length === 1) return matching[0].description;
+    return launches.length === 1 ? launches[0].description : undefined;
+  }
+
+  /**
    * A tool call has finished, so whatever permission it asked for has been
    * decided. A request of cockpit's still waiting on it was decided without
    * cockpit, in the terminal, and the CLI has stopped listening for its
@@ -1920,8 +1961,18 @@ export class PtyRuntime {
     const id = stringOrEmpty(payload.tool_use_id);
     if (!id) return;
     this.toolCallsInFlight.delete(id);
+    // A request tied to this call settles with it. An untied one (two calls
+    // alike in tool and input) still settles when the same child's call ends:
+    // a child waits on one call at a time, so that call is the request's. If
+    // the child has another call in flight (parallel tool uses), this one is
+    // not necessarily the request's and the untied request keeps waiting.
+    const settledAgent = this.childAgentId(payload);
+    const agentStillHasCalls =
+      settledAgent !== undefined && [...this.toolCallsInFlight.values()].some((call) => call.agentId === settledAgent);
     for (const [requestId, pending] of this.pendingPermissions) {
-      if (pending.toolUseId !== id) continue;
+      const tied = pending.toolUseId !== undefined && pending.toolUseId === id;
+      const sameAgent = pending.toolUseId === undefined && !!pending.agentId && pending.agentId === settledAgent && !agentStillHasCalls;
+      if (!tied && !sameAgent) continue;
       this.pendingPermissions.delete(requestId);
       logDiag(this.opts.sessionId, "pty:permission-settled-in-terminal", { requestId, toolName: pending.toolName });
       pending.resolve({ behavior: "deny", message: "already answered in the terminal" });
@@ -1940,6 +1991,20 @@ export class PtyRuntime {
     // CLI genuinely in bypass mode never consults this hook.
     this.notePayloadMode(payload, "PermissionRequest");
 
+    // The payload carries the child's own identity: the CLI spreads the base
+    // hook input (agent_id, agent_type) into PermissionRequest, so it wins.
+    // The tool-call tie is only for the tool-use id, and for the agent when
+    // the payload names none (an older CLI, or a hook shape without it).
+    const toolUseId = this.callAwaitingPermission(toolName, toolInput);
+    const payloadAgentId = this.childAgentId(payload);
+    const tiedAgentId = toolUseId ? this.toolCallsInFlight.get(toolUseId)?.agentId : undefined;
+    const agentId = payloadAgentId ?? tiedAgentId;
+    const payloadAgentType = stringOrEmpty(payload.agent_type) || undefined;
+    const agentType = agentId ? (payloadAgentType ?? this.agentRuntime.get(agentId)?.agentType) : undefined;
+    // Only a named agent gets a description. "Subagent" is the floor, so a
+    // card never shows a blank "Subagent:" line.
+    const agentDescription = agentId ? this.permissionAgentDescription(agentId, agentType) : undefined;
+
     const event: ParsedEvent = {
       type: "permission_request",
       requestId,
@@ -1951,12 +2016,22 @@ export class PtyRuntime {
       // same list is what the hook's own dialog would show, and one chosen from
       // the card goes back as the decision's updatedPermissions.
       permissionSuggestions: permissionSuggestionsFrom(payload),
+      ...(agentId ? { agentId, agentDescription } : {}),
+      ...(agentType ? { agentType } : {}),
     };
 
-    const toolUseId = this.callAwaitingPermission(toolName, toolInput);
-    logDiag(this.opts.sessionId, "pty:permission-request", { requestId, toolName, tied: !!toolUseId });
+    logDiag(this.opts.sessionId, "pty:permission-request", {
+      requestId,
+      toolName,
+      tied: !!toolUseId,
+      agentId: agentId ?? null,
+      // The resolvable agent above can also come from the tool-call tie; this
+      // is what the CLI's own payload carried, so a regression to the tie is
+      // distinguishable.
+      payloadAgentId: payloadAgentId ?? null,
+    });
     return new Promise<PermissionDecision>((resolve) => {
-      this.pendingPermissions.set(requestId, { resolve, toolName, toolUseId, raisedAt: Date.now() });
+      this.pendingPermissions.set(requestId, { resolve, toolName, toolUseId, agentId, raisedAt: Date.now() });
       try {
         this.opts.onEvents([event]);
       } catch (err) {

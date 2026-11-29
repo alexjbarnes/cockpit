@@ -2003,6 +2003,172 @@ describe("SessionManager", () => {
     it("getPendingRequests returns empty for unknown session", () => {
       expect(manager.getPendingRequests("nope")).toEqual([]);
     });
+
+    // Phase 4 of CK-103: the child that raised a request is blocked on it, so
+    // the Background Tasks row and the card agree about who is waiting.
+    it("blocks the child's row while its request waits and returns it to running when answered", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const events: ParsedEvent[] = [];
+      s.emitter.on("event", (_id: string, event: ParsedEvent) => events.push(event));
+
+      const request = {
+        requestId: "req-child",
+        toolName: "Bash",
+        toolInput: JSON.stringify({ command: "rm -rf build" }),
+        rawToolInput: { command: "rm -rf build" },
+        agentId: "agent-1",
+        agentType: "Explore",
+        agentDescription: "Review the README",
+      };
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [{ type: "permission_request", ...request } as ParsedEvent],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [{ type: "store", ...request }],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+
+      expect(manager.getPendingRequests(session.id)).toMatchObject([
+        {
+          requestId: "req-child",
+          type: "permission",
+          agent: { id: "agent-1", type: "Explore", description: "Review the README" },
+          blockedKind: "permission",
+        },
+      ]);
+      // The row is created from the request when no start or tool hook made one.
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([
+        { taskId: "agent-1", status: "blocked", blockedKind: "permission", description: "Review the README" },
+      ]);
+      expect(events.filter((e) => e.type === "task_update").map((e) => e.taskInfo?.status)).toEqual(["blocked"]);
+
+      // The child can keep working while its request waits; an ordinary
+      // running update must not take the row off blocked.
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [
+          {
+            type: "task_update",
+            taskInfo: {
+              taskId: "agent-1",
+              toolUseId: "agent-1",
+              status: "running",
+              title: "Explore",
+              description: "Review the README",
+              activity: "Bash",
+            },
+          } as ParsedEvent,
+        ],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([
+        { taskId: "agent-1", status: "blocked", blockedKind: "permission", activity: "Bash" },
+      ]);
+
+      manager.removePendingRequest(session.id, "req-child");
+
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "running" }]);
+      expect(events.filter((e) => e.type === "task_update").map((e) => e.taskInfo?.status)).toEqual(["blocked", "running", "running"]);
+    });
+
+    it("leaves every task alone for a main-thread request", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [{ type: "store", requestId: "req-main", toolName: "Bash", toolInput: "{}", rawToolInput: { command: "ls" } }],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+
+      expect(manager.getPendingRequests(session.id)).toMatchObject([{ requestId: "req-main", type: "permission" }]);
+      expect(manager.getPendingRequests(session.id)[0].agent).toBeUndefined();
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+
+      manager.removePendingRequest(session.id, "req-main");
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+    });
+
+    it("keeps the row blocked while another request for the same agent waits", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.pendingRequests.set("req-1", {
+        type: "permission",
+        requestId: "req-1",
+        toolName: "Bash",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Review the README" },
+        blockedKind: "permission",
+      });
+      s.pendingRequests.set("req-2", {
+        type: "question",
+        requestId: "req-2",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Review the README" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Review the README", blockedKind: "permission" },
+      ];
+
+      manager.removePendingRequest(session.id, "req-1");
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "blocked" }]);
+
+      manager.removePendingRequest(session.id, "req-2");
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "running" }]);
+    });
+
+    // A child's question is not the parent's turn: the child keeps waiting
+    // after the parent's message_done, so its card and blocked row stay.
+    it("keeps a child's request when the parent's turn ends and drops the parent's own", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.pendingRequests.set("req-parent", { type: "permission", requestId: "req-parent", toolName: "Bash", toolInput: "" });
+      s.pendingRequests.set("req-child", {
+        type: "question",
+        requestId: "req-child",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Run the probe" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Run the probe", blockedKind: "question" },
+      ];
+
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [
+          {
+            type: "message_done",
+            message: { id: "m1", role: "assistant", content: "done", toolUses: [], blocks: [], timestamp: Date.now() },
+          } as ParsedEvent,
+        ],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [],
+        statusChange: "idle",
+        compactDone: false,
+        snapshot: null,
+      });
+
+      expect(manager.getPendingRequests(session.id).map((r) => r.requestId)).toEqual(["req-child"]);
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "blocked" }]);
+    });
   });
 
   describe("context and state getters", () => {
@@ -5968,6 +6134,63 @@ describe("SessionManager", () => {
       expect(emitted).toContain("__compact::done");
       expect(s.info.agentCount).toBe(0);
       expect(agentCounts).toEqual([0]);
+    });
+
+    it("drops a pending child request and its blocked row when the process exits", async () => {
+      const session = manager.createSession("/tmp/pty-test", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+
+      capturedPtyOpts = null;
+      manager.sendMessage(session.id, "hello");
+      await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
+
+      s.pendingRequests.set("req-child", {
+        type: "question",
+        requestId: "req-child",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Run the probe" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Run the probe", blockedKind: "question" },
+      ];
+
+      const onExit = capturedPtyOpts!.onExit as (info: { exitCode: number }) => void;
+      onExit({ exitCode: 0 });
+
+      // Nothing can answer a request once the hook bridge is gone, and a row
+      // for work that died is not left spinning.
+      expect(manager.getPendingRequests(session.id)).toEqual([]);
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+    });
+
+    it("drops pending requests when the process is deliberately killed", async () => {
+      const session = manager.createSession("/tmp/pty-test", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+
+      capturedPtyOpts = null;
+      manager.sendMessage(session.id, "hello");
+      await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
+
+      s.pendingRequests.set("req-child", {
+        type: "question",
+        requestId: "req-child",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Run the probe" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Run the probe", blockedKind: "question" },
+      ];
+
+      // A model/clear/sandbox change kills without the exit callback's cleanup.
+      (manager as any).killProcess(s);
+
+      expect(manager.getPendingRequests(session.id)).toEqual([]);
+      // The row is no longer blocked on a request nobody can answer.
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "running" }]);
     });
   });
 

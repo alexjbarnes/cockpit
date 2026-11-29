@@ -46,12 +46,16 @@ export interface PendingPermission {
   /** The stored version of the session's plan this request is about. */
   planVersion?: number;
   configProposal?: { toolName: string; domain: string; action: string; displayName?: string; idNames?: Record<string, string> };
+  /** The subagent that raised the request, when a child did. */
+  agent?: import("@/types").RequestAgent;
 }
 
 export interface PendingQuestion {
   requestId: string;
   questions: string;
   answered?: boolean;
+  /** The subagent that raised the question, when a child did. */
+  agent?: import("@/types").RequestAgent;
 }
 
 export interface BtwState {
@@ -412,7 +416,12 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
               streamingRef.current = null;
               agentStackRef.current = [];
               setMessages((prev) => prev.filter((m) => m.id !== "streaming"));
-              setPendingQuestions([]);
+              // A parent's own question dies with its turn; a child's does not.
+              // The child keeps waiting while the parent's turn is over, and
+              // this history (with its idle status) is also what a reconnect
+              // replays just after the pending request, so clearing the child's
+              // would hide a question that is still open.
+              setPendingQuestions((prev) => prev.filter((q) => q.agent));
               setRateLimitStatus(null);
               // Running tasks are not cleared here: the server replays its own
               // authoritative list (session:task_sync) just before history, and
@@ -822,7 +831,13 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
                         // hook update names only the agent id and must not undo
                         // that join.
                         toolUseId: t.toolUseId === t.taskId && msg.task.toolUseId ? msg.task.toolUseId : t.toolUseId,
-                        status: msg.task.status,
+                        // A child keeps working while its own request waits, so
+                        // an ordinary running update cannot take the row off
+                        // blocked; only the request's resolution can.
+                        status:
+                          t.status === "blocked" && msg.task.status === "running" && msg.clearBlocked !== true
+                            ? "blocked"
+                            : msg.task.status,
                         title: t.title || msg.task.title,
                         description: msg.task.description || t.description,
                         // Presence, not truthiness: "" is the current tool
@@ -831,6 +846,10 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
                         summary: msg.task.summary !== undefined ? msg.task.summary : t.summary,
                         startedAt: msg.task.startedAt ?? t.startedAt,
                         lastActivityAt: msg.task.lastActivityAt ?? t.lastActivityAt,
+                        blockedKind:
+                          t.status === "blocked" && msg.task.status === "running" && msg.clearBlocked !== true
+                            ? t.blockedKind
+                            : msg.task.blockedKind,
                         tokens: msg.task.tokens !== undefined ? msg.task.tokens : t.tokens,
                         toolUses: msg.task.toolUses !== undefined ? msg.task.toolUses : t.toolUses,
                         durationMs: msg.task.durationMs !== undefined ? msg.task.durationMs : t.durationMs,
@@ -879,6 +898,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
                 summary: task.summary ?? held.summary,
                 startedAt: task.startedAt ?? held.startedAt,
                 lastActivityAt: task.lastActivityAt ?? held.lastActivityAt,
+                blockedKind: heldSettled ? held.blockedKind : task.blockedKind,
                 tokens: task.tokens ?? held.tokens,
                 toolUses: task.toolUses ?? held.toolUses,
                 durationMs: task.durationMs ?? held.durationMs,
@@ -925,7 +945,10 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
             agentStackRef.current = [];
             // Remove stale streaming message that may have survived a WS drop
             setMessages((prev) => prev.filter((m) => m.id !== "streaming"));
-            setPendingQuestions([]);
+            // A child's question outlives the parent's turn: the child is
+            // still waiting, so its card stays. A parent's own question cannot
+            // reach idle unanswered, so only the agentless ones are cleared.
+            setPendingQuestions((prev) => prev.filter((q) => q.agent));
             setRateLimitStatus(null);
             // Running tasks are NOT cleared here. A launched agent does its
             // work after the turn that launched it ends, so the turn ending
@@ -1163,6 +1186,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
               planContent: msg.planContent,
               planVersion: msg.planVersion,
               configProposal: msg.configProposal,
+              agent: msg.agent,
             }),
           );
           break;
@@ -1173,7 +1197,9 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           // live emission plus the transcript re-parse of the same tool block),
           // so never stack a second entry for a request id already held. Two
           // entries read as two unanswered questions: a duplicated card.
-          setPendingQuestions((prev) => pushPendingQuestion(prev, { requestId: msg.requestId, questions: msg.questions }));
+          setPendingQuestions((prev) =>
+            pushPendingQuestion(prev, { requestId: msg.requestId, questions: msg.questions, agent: msg.agent }),
+          );
           break;
         }
 

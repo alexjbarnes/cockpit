@@ -68,6 +68,23 @@ describe("the banner the app raises", () => {
     notifySessionEvent(ctx, "question", { requestId: "req-1" });
     expect(attention).toEqual([]);
   });
+
+  it("names the subagent that raised the request", () => {
+    h.defaults = { sessionAlerts: true };
+
+    notifySessionEvent(ctx, "permission", {
+      requestId: "req-1",
+      toolName: "Bash",
+      input: "{}",
+      agent: { id: "agent-1", type: "Explore", description: "Review the README" },
+    });
+
+    expect(attention).toHaveLength(1);
+    expect(attention[0]).toMatchObject({
+      kind: "permission",
+      agent: { id: "agent-1", type: "Explore", description: "Review the README" },
+    });
+  });
 });
 
 describe("a scheduled job's own session", () => {
@@ -166,6 +183,17 @@ describe("the message a session sends", () => {
 
     expect(h.dispatch.mock.calls[0][0].body).toBe("Asked a question\nWhich database?");
     expect(h.dispatch.mock.calls[0][0].requireInteraction).toBe(true);
+  });
+
+  it("starts a child's request with the subagent's name", () => {
+    notifySessionEvent(ctx, "question", {
+      requestId: "req-child",
+      toolName: "AskUserQuestion",
+      input: JSON.stringify({ questions: [{ question: "Which database?" }] }),
+      agent: { id: "agent-1", type: "general-purpose", description: "Review the schema" },
+    });
+
+    expect(h.dispatch.mock.calls[0][0].body).toBe('Subagent "Review the schema": Asked a question\nWhich database?');
   });
 
   it("sends nothing for a kind that is switched off", () => {

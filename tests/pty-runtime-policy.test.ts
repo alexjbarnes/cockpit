@@ -1189,3 +1189,237 @@ describe("OSC 7501 program status", () => {
     expect(programStatusMessages(events).at(-1)).toEqual({ root: null, children: [] });
   });
 });
+
+// Phase 4 of CK-103: a permission request raised by a child names that child.
+// CLI 2.1.326 spreads the base hook input (agent_id, agent_type) into the
+// PermissionRequest, so the payload is the first source; the tool-call tie is
+// only for the request's tool-use id and for the agent when the payload names
+// none. A request from the main thread names nobody.
+describe("naming the waiting subagent", () => {
+  type Handler = Record<string, (p: Record<string, unknown>) => unknown>;
+
+  function handlerFor(runtime: PtyRuntime): Handler {
+    return (runtime as never as { buildHandler(): Handler }).buildHandler();
+  }
+
+  function requestOf(events: ParsedEvent[]): ParsedEvent | undefined {
+    return events.filter((e) => e.type === "permission_request").at(-1);
+  }
+
+  it("names the child from the payload even when two calls tie", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    // Two children running the same tool with the same input: the tie cannot
+    // tell them apart, but the payload says which one is asking.
+    handler.onPreToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "ls" },
+      tool_use_id: "toolu_a",
+      agent_id: "agent-a",
+      agent_type: "Explore",
+    });
+    handler.onPreToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "ls" },
+      tool_use_id: "toolu_b",
+      agent_id: "agent-b",
+      agent_type: "Explore",
+    });
+
+    handler.onPermissionRequest({ tool_name: "Bash", tool_input: { command: "ls" }, agent_id: "agent-b", agent_type: "Explore" });
+
+    expect(requestOf(events)).toMatchObject({ agentId: "agent-b", agentType: "Explore", agentDescription: "Explore" });
+  });
+
+  it("falls back to the tied call's agent when the payload names none", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    handler.onSubagentStart({ agent_id: "agent-1", agent_type: "Explore" });
+    handler.onPreToolUse({ tool_name: "Read", tool_input: { file_path: "/x" }, tool_use_id: "toolu_1", agent_id: "agent-1" });
+
+    handler.onPermissionRequest({ tool_name: "Read", tool_input: { file_path: "/x" } });
+
+    expect(requestOf(events)).toMatchObject({ agentId: "agent-1", agentType: "Explore", agentDescription: "Explore" });
+  });
+
+  it("names nobody when two calls share tool and input and the payload names no agent", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_a", agent_id: "agent-a" });
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_b", agent_id: "agent-b" });
+
+    handler.onPermissionRequest({ tool_name: "Bash", tool_input: { command: "ls" } });
+
+    const request = requestOf(events);
+    expect(request?.agentId).toBeUndefined();
+    expect(request?.agentType).toBeUndefined();
+    expect(request?.agentDescription).toBeUndefined();
+  });
+
+  it("leaves a main-thread request anonymous", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "touch /tmp/x" }, tool_use_id: "toolu_1" });
+
+    handler.onPermissionRequest({ tool_name: "Bash", tool_input: { command: "touch /tmp/x" } });
+
+    const request = requestOf(events);
+    expect(request?.agentId).toBeUndefined();
+    expect(request?.agentDescription).toBeUndefined();
+  });
+
+  it("uses the launch description the Agent PostToolUse stored", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    handler.onSubagentStart({ agent_id: "agent-1", agent_type: "general-purpose" });
+    handler.onPostToolUse({
+      tool_name: "Agent",
+      tool_input: { description: "Review the README", prompt: "review", subagent_type: "general-purpose" },
+      tool_use_id: "toolu_launch",
+      tool_response: { status: "async_launched", agentId: "agent-1", description: "Review the README" },
+    });
+    handler.onPreToolUse({ tool_name: "Read", tool_input: { file_path: "/x" }, tool_use_id: "toolu_1", agent_id: "agent-1" });
+
+    handler.onPermissionRequest({ tool_name: "Read", tool_input: { file_path: "/x" }, agent_id: "agent-1", agent_type: "general-purpose" });
+
+    expect(requestOf(events)).toMatchObject({ agentId: "agent-1", agentDescription: "Review the README" });
+  });
+
+  // A synchronous agent blocks its parent's Agent call, so its launch's
+  // PostToolUse has not arrived when its first request does; the in-flight
+  // tool input is the only description source.
+  it("uses the in-flight Agent launch's description for a synchronous child", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    handler.onPreToolUse({
+      tool_name: "Agent",
+      tool_input: { description: "Run the probe", prompt: "run", subagent_type: "general-purpose" },
+      tool_use_id: "toolu_launch",
+    });
+    handler.onSubagentStart({ agent_id: "agent-sync", agent_type: "general-purpose" });
+    handler.onPreToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "touch /tmp/x" },
+      tool_use_id: "toolu_child",
+      agent_id: "agent-sync",
+    });
+
+    handler.onPermissionRequest({
+      tool_name: "Bash",
+      tool_input: { command: "touch /tmp/x" },
+      agent_id: "agent-sync",
+      agent_type: "general-purpose",
+    });
+
+    expect(requestOf(events)).toMatchObject({ agentId: "agent-sync", agentDescription: "Run the probe" });
+  });
+
+  // Two nested synchronous launches are in flight and neither type matches the
+  // asking agent: borrowing a sibling's launch description would name the
+  // wrong agent, so the agent's own type is used instead.
+  it("does not borrow a sibling launch's description", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    handler.onPreToolUse({
+      tool_name: "Agent",
+      tool_input: { description: "Outer review", prompt: "x", subagent_type: "Explore" },
+      tool_use_id: "toolu_outer",
+    });
+    handler.onPreToolUse({
+      tool_name: "Agent",
+      tool_input: { description: "Inner review", prompt: "y", subagent_type: "Plan" },
+      tool_use_id: "toolu_inner",
+    });
+    handler.onSubagentStart({ agent_id: "agent-typed", agent_type: "general-purpose" });
+
+    handler.onPermissionRequest({
+      tool_name: "Read",
+      tool_input: { file_path: "/x" },
+      agent_id: "agent-typed",
+      agent_type: "general-purpose",
+    });
+
+    expect(requestOf(events)).toMatchObject({ agentId: "agent-typed", agentDescription: "general-purpose" });
+  });
+
+  // Two same-type launches in one message are siblings: neither is uniquely
+  // the asking agent's launch, so the agent's own type names it.
+  it("does not borrow a same-type sibling's launch description", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    for (const [id, description] of [
+      ["toolu_a", "Review A"],
+      ["toolu_b", "Review B"],
+    ]) {
+      handler.onPreToolUse({
+        tool_name: "Agent",
+        tool_input: { description, prompt: "x", subagent_type: "general-purpose" },
+        tool_use_id: id,
+      });
+    }
+    handler.onSubagentStart({ agent_id: "agent-typed", agent_type: "general-purpose" });
+
+    handler.onPermissionRequest({
+      tool_name: "Read",
+      tool_input: { file_path: "/x" },
+      agent_id: "agent-typed",
+      agent_type: "general-purpose",
+    });
+
+    expect(requestOf(events)).toMatchObject({ agentId: "agent-typed", agentDescription: "general-purpose" });
+  });
+
+  it("releases an untied agent request when that agent's call finishes", async () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    // Two children run the same tool with the same input, so nothing is tied.
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_a", agent_id: "agent-a" });
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_b", agent_id: "agent-b" });
+    const answer = handler.onPermissionRequest({
+      tool_name: "Bash",
+      tool_input: { command: "ls" },
+      agent_id: "agent-a",
+    }) as Promise<unknown>;
+    const request = requestOf(events);
+
+    // The CLI answered it in the terminal: that child's call finishes.
+    handler.onPostToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_a", agent_id: "agent-a" });
+
+    await expect(answer).resolves.toMatchObject({ behavior: "deny" });
+    const settled = events.filter((e) => e.type === "system_message" && (e.text ?? "").startsWith(REQUEST_SETTLED));
+    expect(settled.map((e) => e.text)).toEqual([`${REQUEST_SETTLED}${request?.requestId}`]);
+  });
+
+  // Two tool uses in one message leave two calls of the same agent in flight;
+  // one finishing is not necessarily the one the request waits on, so the
+  // untied request must keep waiting for the other.
+  it("keeps an untied request while another call of that agent is still in flight", async () => {
+    const { runtime } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1", agent_id: "agent-a" });
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_2", agent_id: "agent-a" });
+    const answer = handler.onPermissionRequest({
+      tool_name: "Bash",
+      tool_input: { command: "ls" },
+      agent_id: "agent-a",
+    }) as Promise<unknown>;
+
+    handler.onPostToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1", agent_id: "agent-a" });
+    const pending = (runtime as never as { pendingPermissions: Map<string, unknown> }).pendingPermissions;
+    expect(pending.size, "the other call is still in flight").toBe(1);
+
+    handler.onPostToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_2", agent_id: "agent-a" });
+    await expect(answer).resolves.toMatchObject({ behavior: "deny" });
+  });
+
+  it("always names an agent that is known, never leaving a blank description", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onPermissionRequest({ tool_name: "Bash", tool_input: { command: "ls" }, agent_id: "agent-unknown" });
+
+    const request = requestOf(events);
+    expect(request?.agentId).toBe("agent-unknown");
+    expect(request?.agentDescription).toBe("Subagent");
+  });
+});
