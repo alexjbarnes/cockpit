@@ -5,7 +5,7 @@
 // `__cli_perm_mode::` and never as chat text, and the Notification-hook rescue
 // of TUI-only dialogs (frontier models refuse a PermissionRequest-hook allow
 // for self-modifying writes) with its keystroke answer path.
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PROGRAM_STATUS_QUERY_REPLY, type ProgramStatusSnapshot } from "@/lib/program-status";
 import { type ParsedEvent, REQUEST_SETTLED } from "@/server/event-parser";
 import { PtyRuntime } from "@/server/pty-runtime";
@@ -584,6 +584,155 @@ describe("background work: status gate and reported count", () => {
     events.length = 0;
     handler.onPreToolUse(preToolUse);
     expect(statusSignals(events), "this turn's tool calls are the user's").toHaveLength(1);
+  });
+});
+
+// Phase 5 of CK-103: a failed child, a killed set and the screen text they
+// leave behind. A subagent's StopFailure names the child; the parent's turn,
+// screen buffer and error path belong to the parent and must not be touched.
+describe("a child's failure is the child's alone", () => {
+  type Internals = {
+    buildHandler(): Record<string, (p: Record<string, unknown>) => unknown>;
+    scanForErrors(chunk: string): void;
+    ptyOutputBuffer: string;
+    turnInProgress: boolean;
+    heldMidTurn: unknown[];
+  };
+
+  function failingRuntime() {
+    const events: ParsedEvent[] = [];
+    const onError = vi.fn();
+    const runtime = new PtyRuntime({
+      sessionId: "s-child-failure",
+      cwd: "/tmp",
+      cliSessionId: "cli-1",
+      hookRouter: { register: vi.fn(), unregister: vi.fn(), getUrl: vi.fn(() => "http://127.0.0.1:1") } as never,
+      onEvents: (evs) => events.push(...evs),
+      onError,
+      onExit: () => {},
+      expectedPermissionMode: "manual",
+    });
+    return { runtime, events, onError, internals: runtime as never as Internals };
+  }
+
+  const counts = (events: ParsedEvent[]) =>
+    events.filter((e) => e.type === "system_message" && e.text?.startsWith("__agents::")).map((e) => e.text);
+  const failures = (events: ParsedEvent[]) => events.filter((e) => e.type === "system_message" && e.text?.startsWith("__stop_failure"));
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("fails only that agent's row and reports its count, with the provider's own message", () => {
+    const { events, onError, internals } = failingRuntime();
+    const handler = internals.buildHandler();
+    handler.onSubagentStart({ agent_id: "agent-1", agent_type: "Explore", description: "Review the README" });
+    // The parent is plainly mid-turn, with a held message and a screen full of
+    // its own text. None of it may be disturbed by the child's failure.
+    internals.turnInProgress = true;
+    internals.heldMidTurn = [{ key: "held", at: Date.now() }];
+    internals.ptyOutputBuffer = "the parent is still working";
+    events.length = 0;
+
+    handler.onStopFailure({
+      agent_id: "agent-1",
+      agent_type: "Explore",
+      error: "server_error",
+      error_details: "API Error: 500 upstream boom",
+    });
+
+    const updates = events.filter((e) => e.type === "task_update");
+    expect(updates.map((e) => e.taskInfo?.status)).toEqual(["failed"]);
+    expect(updates[0].taskInfo).toMatchObject({
+      taskId: "agent-1",
+      title: "Explore",
+      description: "Review the README",
+    });
+    expect(updates[0].taskInfo?.summary).toContain("upstream boom");
+    expect(counts(events), "the child no longer counts as running").toEqual(["__agents::0"]);
+
+    // None of the session-level failure path ran.
+    expect(onError).not.toHaveBeenCalled();
+    expect(failures(events)).toHaveLength(0);
+    expect(events.some((e) => e.type === "message_done")).toBe(false);
+    expect(internals.turnInProgress, "the parent's turn is untouched").toBe(true);
+    expect(internals.heldMidTurn).toHaveLength(1);
+    expect(internals.ptyOutputBuffer).toBe("the parent is still working");
+  });
+
+  // Live order (tests/pty-runtime-initial-prompt.test.ts records it): the CLI
+  // paints the API error, then fires StopFailure ~40ms later. The paint has
+  // already armed the 10s debounce, and the hook must take that timer down.
+  it("cancels the debounce the child's own screen text armed, and keeps muting that line", async () => {
+    vi.useFakeTimers();
+    const { onError, internals } = failingRuntime();
+    const handler = internals.buildHandler();
+    handler.onSubagentStart({ agent_id: "agent-1" });
+
+    internals.scanForErrors("API Error: 500 upstream boom");
+    handler.onStopFailure({ agent_id: "agent-1", error_details: "API Error: 500 upstream boom" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onError, "the armed debounce belonged to the child").not.toHaveBeenCalled();
+
+    // The line outlives the 1s window; a later chunk must not arm it again.
+    internals.scanForErrors("more parent output");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onError).not.toHaveBeenCalled();
+
+    // Once the screen moves on, a genuine session error still surfaces.
+    internals.ptyOutputBuffer = "";
+    internals.scanForErrors("API Error: 529 overloaded");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0]).toContain("529");
+  });
+
+  it("mutes the child's error when it is painted after the hook", async () => {
+    vi.useFakeTimers();
+    const { onError, internals } = failingRuntime();
+    const handler = internals.buildHandler();
+    handler.onSubagentStart({ agent_id: "agent-1" });
+
+    handler.onStopFailure({ agent_id: "agent-1", error_details: "API Error: 500 upstream boom" });
+    // The paint lands during the 1s window, which suppresses its first scan.
+    internals.scanForErrors("API Error: 500 upstream boom");
+    await vi.advanceTimersByTimeAsync(1_500);
+    internals.scanForErrors("more output");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onError, "the first line after the failure is still the child's").not.toHaveBeenCalled();
+  });
+
+  it("keeps today's session error path for a StopFailure with no agent id", () => {
+    const { events, onError, internals } = failingRuntime();
+    const handler = internals.buildHandler();
+    internals.turnInProgress = true;
+    internals.ptyOutputBuffer = "API Error: 400 the provider said no";
+
+    handler.onStopFailure({ error_type: "unknown", error_message: "Unknown error" });
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0]).toContain("the provider said no");
+    expect(internals.turnInProgress).toBe(false);
+    expect(internals.ptyOutputBuffer, "the session path clears the screen buffer").toBe("");
+    expect(failures(events)).toHaveLength(1);
+  });
+
+  it("an agents_killed clear zeroes the count, and a later hook re-adds a resumed agent", () => {
+    const { runtime, events, internals } = failingRuntime();
+    const handler = internals.buildHandler();
+    handler.onSubagentStart({ agent_id: "agent-1" });
+    handler.onSubagentStart({ agent_id: "agent-2" });
+    events.length = 0;
+
+    runtime.markAgentsKilled();
+    expect(counts(events)).toEqual(["__agents::0"]);
+
+    events.length = 0;
+    handler.onPreToolUse({ permission_mode: "default", tool_name: "Bash", tool_input: {}, agent_id: "agent-1" });
+    const updates = events.filter((e) => e.type === "task_update");
+    expect(updates.map((e) => e.taskInfo?.status)).toEqual(["running"]);
+    expect(updates[0].taskInfo?.taskId).toBe("agent-1");
+    expect(counts(events)).toEqual(["__agents::1"]);
   });
 });
 

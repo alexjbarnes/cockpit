@@ -51,6 +51,29 @@ function TaskStatusIcon({ status }: { status: BackgroundTask["status"] }) {
   }
 }
 
+/** What a settled row is, in words the icon alone does not carry. A blocked
+ *  row names what it waits on. */
+function taskStatusLabel(task: BackgroundTask): string | undefined {
+  switch (task.status) {
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "killed":
+      return "Killed";
+    case "stopped":
+      return "Stopped";
+    case "blocked":
+      return task.blockedKind === "permission"
+        ? "Waiting on permission"
+        : task.blockedKind === "question"
+          ? "Waiting on a question"
+          : "Waiting on you";
+    default:
+      return undefined;
+  }
+}
+
 export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
   const [open, setOpen] = useState(false);
   const agentTranscripts = useAgentTranscripts();
@@ -64,7 +87,9 @@ export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
     return () => window.removeEventListener("keydown", h);
   }, [open]);
 
-  const running = tasks.filter((t) => t.status === "running");
+  // A blocked agent is alive and waiting on the user, not finished: it counts
+  // as open work for the badge, and the row says what it is waiting on.
+  const running = tasks.filter((t) => t.status === "running" || t.status === "blocked");
 
   return (
     <>
@@ -102,6 +127,7 @@ export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
               <div className="space-y-2 max-h-64 overflow-y-auto">
                 {tasks.map((task) => {
                   const usage = taskUsage(task);
+                  const label = taskStatusLabel(task);
                   return (
                     <button
                       type="button"
@@ -119,7 +145,16 @@ export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
                     >
                       <TaskStatusIcon status={task.status} />
                       <div className="min-w-0 flex-1">
-                        <div className="text-sm truncate">{task.title || task.description}</div>
+                        <div className="flex items-baseline gap-2">
+                          <div className="text-sm truncate">{task.title || task.description}</div>
+                          {label && (
+                            <span
+                              className={`shrink-0 text-[10px] ${task.status === "blocked" ? "text-amber-600 dark:text-amber-500" : "text-muted-foreground"}`}
+                            >
+                              {label}
+                            </span>
+                          )}
+                        </div>
                         {task.title && task.description && task.description !== task.title && (
                           <div className="text-xs text-muted-foreground truncate mt-0.5">{task.description}</div>
                         )}

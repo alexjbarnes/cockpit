@@ -55,6 +55,9 @@ vi.mock("@/server/pty-runtime", () => {
     sendUserText = vi.fn().mockResolvedValue(undefined);
     interrupt = vi.fn();
     notifyPermissionDecision = vi.fn(() => true);
+    getRunningTaskIds = vi.fn((): string[] => ["agent-1"]);
+    noteAgentEvidence = vi.fn();
+    markAgentsKilled = vi.fn();
     opts: Record<string, unknown>;
     constructor(opts: Record<string, unknown>) {
       this.opts = opts;
@@ -600,6 +603,17 @@ describe("ClaudePtyAdapter", () => {
       handle.kill();
       expect(runtime.kill).toHaveBeenCalled();
       expect(mockWatcherInstances[0].stop).toHaveBeenCalled();
+    });
+
+    it("exposes the running-task set and the killed clear, so the agents_killed path reaches the runtime", () => {
+      // The session manager only knows what is running through this delegate;
+      // without it the marker finds an empty set and marks no row killed.
+      const handle = adapter.spawn(baseConfig());
+      const runtime = mockPtyInstances[0];
+      expect(handle.getRunningTaskIds?.()).toEqual(["agent-1"]);
+      expect(runtime.getRunningTaskIds).toHaveBeenCalled();
+      handle.markAgentsKilled?.();
+      expect(runtime.markAgentsKilled).toHaveBeenCalled();
     });
 
     it("respondToPermission maps allow/deny onto notifyPermissionDecision", () => {

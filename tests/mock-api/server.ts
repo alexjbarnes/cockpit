@@ -217,8 +217,12 @@ export function createMockApiServer(): Promise<MockApiServer> {
           const isError = turn.events.length > 0 && turn.events[0].event === "__error__";
 
           if (isError) {
-            const err = turn.events[0].data as { status: number; body: Record<string, unknown> };
-            res.writeHead(err.status, { "Content-Type": "application/json" });
+            const err = turn.events[0].data as {
+              status: number;
+              body: Record<string, unknown>;
+              headers?: Record<string, string>;
+            };
+            res.writeHead(err.status, { "Content-Type": "application/json", ...(err.headers ?? {}) });
             res.end(JSON.stringify(err.body));
             return;
           }

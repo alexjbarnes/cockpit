@@ -96,6 +96,10 @@ const LAUNCH_START_TIMEOUT_MS = 30_000;
 /** The failure a launch gets when the CLI reported success but nothing ever
  *  started under that id. */
 const LAUNCH_NEVER_STARTED_SUMMARY = "The CLI reported this agent's launch but it never started.";
+/** After a child's StopFailure, the child's error text is still painted on the
+ *  parent's screen. It belongs to the row that already says failed, so screen
+ *  scraping must not raise a session-level API error for it. */
+const SCREEN_ERROR_SUPPRESSION_MS = 1000;
 
 /** What the runtime knows about a child agent, from the moment its start hook
  *  arrives (or its first tool hook, if the start was missed). */
@@ -109,6 +113,13 @@ interface AgentRuntimeEntry {
 
 function stringOrEmpty(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/** The HTTP status an apiErrorOnScreen() string carries. The sentence after it
+ *  keeps growing as the CLI paints, so the status is what identifies the same
+ *  error line across chunks. */
+function screenErrorCode(errMsg: string): string {
+  return errMsg.match(/\(HTTP (\d+)\)$/)?.[1] ?? errMsg;
 }
 
 /** The `__program_status` payload's size ceiling. It rides a system_message,
@@ -290,6 +301,18 @@ export class PtyRuntime {
   private dialogEpoch = 0;
   private ptyOutputBuffer = "";
   private errorDebounce: ReturnType<typeof setTimeout> | null = null;
+  /** Screen errors are not surfaced until this timestamp passes: a child's
+   *  StopFailure was reported on its own row, and the same text printed on the
+   *  parent screen is not the session's error. */
+  private suppressScreenErrorsUntil = 0;
+  /** The HTTP status of the API-error line already reported as a child's
+   *  failure. The line can stay on the parent's screen after the 1s window,
+   *  and more output appends to it, so the status (not the whole sentence) is
+   *  what is matched until the screen shows no error at all. */
+  private mutedScreenErrorCode: string | null = null;
+  /** When the child's error had not been painted at hook time, the first
+   *  API-error line to appear shortly after is still the child's. */
+  private muteNextScreenErrorUntil = 0;
   /** Fire the 1M-credits error at most once per spawn. */
   private oneMCreditsHandled = false;
   /** Claude's own state, from the OSC 7501 reports it sends once the query is
@@ -403,6 +426,9 @@ export class PtyRuntime {
     // A respawn gets a fresh record set: reports from the old process must not
     // be applied to the new one.
     this.resetProgramStatus();
+    this.suppressScreenErrorsUntil = 0;
+    this.mutedScreenErrorCode = null;
+    this.muteNextScreenErrorUntil = 0;
     logDiag(sessionId, "pty:start-enter", { hasInitialText: !!initialText });
 
     const token = hookRouter.register(sessionId, this.buildHandler());
@@ -1237,6 +1263,64 @@ export class PtyRuntime {
   }
 
   /**
+   * A subagent's request failed. Only that agent ends: the parent's turn may
+   * still be running, and the same error text on the parent's screen is not a
+   * session-level error, so screen matching is muted for a moment and the
+   * matched line is held out until the screen moves on. The row carries the
+   * provider's own sentence when the hook has one (CLI 2.1.326 sends
+   * `error_details`; older shapes used `error_message`, and a generic API
+   * failure puts its message in `last_assistant_message`).
+   */
+  private failChildAgent(agentId: string, payload: Record<string, unknown>): void {
+    // "Unknown error" is the hook's placeholder, and it must not stop the
+    // chain: a real generic failure carries its sentence in the last message.
+    const reported = [payload.error_details, payload.error_message, payload.last_assistant_message]
+      .map(stringOrEmpty)
+      .find((text) => text && text !== "Unknown error");
+    const errorType = stringOrEmpty(payload.error) || stringOrEmpty(payload.error_type) || "unknown";
+    const summary = reported ?? (errorType === "unknown" ? "The agent failed." : `The agent failed (${errorType}).`);
+    // If the child's error text reached the screen first (the CLI paints it
+    // and fires the hook moments later), it has already armed the 10s API
+    // error debounce. That timer belongs to this child, not the session: drop
+    // it, and keep matching the same line out until the screen moves on. If
+    // the paint has not arrived yet, the next error line to appear is still
+    // this child's. A genuine parent failure arrives through its own
+    // StopFailure either way.
+    const screenError = this.apiErrorOnScreen();
+    if (screenError) {
+      this.cancelErrorDebounce();
+      this.mutedScreenErrorCode = screenErrorCode(screenError);
+      this.muteNextScreenErrorUntil = 0;
+    } else {
+      this.muteNextScreenErrorUntil = Date.now() + 2 * SCREEN_ERROR_SUPPRESSION_MS;
+    }
+    // The hook is evidence the agent existed, so a launch expectation armed
+    // for it must not fail the row a second time when its window closes.
+    this.takeLaunchExpectation(agentId);
+    const entry = this.agentRuntime.get(agentId);
+    const agentType = entry?.agentType || stringOrEmpty(payload.agent_type) || undefined;
+    const before = this.runningTasks.size;
+    this.runningTasks.delete(agentId);
+    this.agentRuntime.delete(agentId);
+    this.reportRunningTasks(before);
+    this.suppressScreenErrorsUntil = Date.now() + SCREEN_ERROR_SUPPRESSION_MS;
+    logDiag(this.opts.sessionId, "pty:subagent-failed", { agentId, errorType });
+    // An entry the runtime no longer holds (a pruned start) must not overwrite
+    // the row's own title and description with placeholders: an empty
+    // description leaves the stored one in place, and no title does too.
+    const taskInfo: NonNullable<ParsedEvent["taskInfo"]> = {
+      taskId: agentId,
+      toolUseId: agentId,
+      status: "failed",
+      description: entry?.description || agentType || "",
+      summary: summary.slice(0, 500),
+      lastActivityAt: Date.now(),
+    };
+    if (agentType) taskInfo.title = agentType;
+    this.emit([{ type: "task_update", taskInfo }]);
+  }
+
+  /**
    * Record the permission mode a hook payload reports, which is the truth
    * about what governs the CLI's tool calls: it can differ from the mode the
    * spawn asked for, and the CLI changes it itself (plan mode, the auto
@@ -1541,6 +1625,15 @@ export class PtyRuntime {
         this.emit(events);
       },
       onStopFailure: (payload) => {
+        // A subagent's own failed request carries its agent id. Only that
+        // agent has failed: the parent's turn, screen and error state are not
+        // this failure's. A session-level failure has no agent id and keeps
+        // the path below exactly.
+        const childAgent = this.childAgentId(payload);
+        if (childAgent) {
+          this.failChildAgent(childAgent, payload);
+          return;
+        }
         const errorType = typeof payload.error_type === "string" ? payload.error_type : "unknown";
         const hookMessage = typeof payload.error_message === "string" ? payload.error_message : "";
         // The hook reports plenty of failures it has no words for: an upstream
@@ -2084,6 +2177,12 @@ export class PtyRuntime {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: strip terminal control chars
     const clean = this.ptyOutputBuffer.replace(ANSI_RE, "").replace(/[\x00-\x1f]/g, "");
 
+    // A child's StopFailure just reported that child on its own row. The same
+    // text is still on the parent's screen for a moment, and it is not the
+    // session's error. The buffer keeps accumulating, so a genuine parent
+    // StopFailure can still scrape it.
+    if (Date.now() < this.suppressScreenErrorsUntil) return;
+
     // A 1M-context request on an account without usage credits (Sonnet 4.6):
     // the CLI prints this and the turn fails. It carries no HTTP code, so the
     // coded match below misses it, and it is genuinely fatal, so fire it
@@ -2095,9 +2194,25 @@ export class PtyRuntime {
       return;
     }
 
-    if (this.errorDebounce) return;
     const errMsg = this.apiErrorOnScreen();
-    if (!errMsg) return;
+    if (!errMsg) {
+      // The muted child line has left the screen (or a dialog cleared the
+      // buffer), so the next real error may arm again.
+      this.mutedScreenErrorCode = null;
+      return;
+    }
+    // The child's line can outlive the 1s window above; it is still not the
+    // session's error while it is what the screen shows.
+    if (screenErrorCode(errMsg) === this.mutedScreenErrorCode) return;
+    // The child's line had not been painted when its StopFailure arrived: the
+    // first one to appear is still the child's.
+    if (Date.now() < this.muteNextScreenErrorUntil) {
+      this.muteNextScreenErrorUntil = 0;
+      this.mutedScreenErrorCode = screenErrorCode(errMsg);
+      return;
+    }
+    this.mutedScreenErrorCode = null;
+    if (this.errorDebounce) return;
     this.errorDebounce = setTimeout(() => this.emitApiError(errMsg), 10_000);
   }
 

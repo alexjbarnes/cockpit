@@ -231,9 +231,13 @@ interface Session {
    *  re-reads the same tail on every write, and a resumed agent notifies more
    *  than once: an older notice must not replay an outcome. */
   taskNotificationAt: Map<string, number>;
-  /** The newest `system/agents_killed` marker the transcript reported. Phase 5
-   *  applies it; this phase only collects it. */
+  /** The newest `system/agents_killed` marker already accounted for. A marker
+   *  newer than this marks every running agent killed. */
   agentsKilledAt?: number;
+  /** True from a spawn until the first transcript read. That read is the
+   *  baseline: a marker already in the tail belongs to an earlier process and
+   *  must not kill an agent this one started. */
+  agentsKilledBaselinePending?: boolean;
   /** Claude's own state from the PTY's OSC 7501 reports, replayed on connect.
    *  Cleared when the process exits so a dead session cannot show blocked. */
   programStatus?: ProgramStatusSnapshot;
@@ -1437,6 +1441,16 @@ export class SessionManager {
     }
   }
 
+  /** A child that failed or was killed cannot still be waiting on an answer:
+   *  drop every request it raised, so no card outlives it. The row is already
+   *  terminal by the time this runs, so dropping the request cannot put it
+   *  back to running. */
+  private dropPendingRequestsForAgent(session: Session, agentId: string): void {
+    for (const request of Array.from(session.pendingRequests.values())) {
+      if (request.agent?.id === agentId) this.dropPendingRequest(session, session.info.id, request.requestId);
+    }
+  }
+
   /** The same, for the paths that clear the lot: interrupt, exit, plan-mode
    *  changes. */
   private dropAllPendingRequests(session: Session, sessionId: string): void {
@@ -2237,6 +2251,11 @@ export class SessionManager {
     };
     const rest = session.backgroundTasks.filter((t) => t.taskId !== task.taskId);
     session.backgroundTasks = capBackgroundTasks([...rest, task]);
+    // A child that died cannot still be waiting on an answer. Its row is
+    // stored first, so dropping the request cannot unblock it back to running.
+    if (task.status === "failed" || task.status === "killed") {
+      this.dropPendingRequestsForAgent(session, task.taskId);
+    }
   }
 
   /** Fold the transcript's task notifications into the remembered list.
@@ -2299,8 +2318,12 @@ export class SessionManager {
         existing.tokens !== task.tokens ||
         existing.toolUses !== task.toolUses ||
         existing.durationMs !== task.durationMs;
+      const dead = note.status === "failed" || note.status === "killed";
       if (existing) {
-        if (!changed) continue;
+        if (!changed) {
+          if (dead) this.dropPendingRequestsForAgent(session, task.taskId);
+          continue;
+        }
         session.backgroundTasks = session.backgroundTasks.map((t) => (t === existing ? task : t));
       } else {
         session.backgroundTasks.push(task);
@@ -2322,6 +2345,8 @@ export class SessionManager {
           ...(task.durationMs !== undefined ? { durationMs: task.durationMs } : {}),
         },
       });
+      // A dead child's request can no longer be answered.
+      if (dead) this.dropPendingRequestsForAgent(session, task.taskId);
     }
     session.backgroundTasks = capBackgroundTasks(session.backgroundTasks);
     // LRU by `at`, like the other task collections, so a long-lived session
@@ -2332,6 +2357,55 @@ export class SessionManager {
         session.taskNotificationAt.delete(id);
       }
     }
+  }
+
+  /**
+   * Apply the transcript's newest `system/agents_killed` marker.
+   *
+   * The first read after a spawn is the baseline: a marker already in the tail
+   * belongs to an earlier process, and the agents this one has started must
+   * not be killed by it. A genuinely newer marker means every agent running at
+   * that moment is gone.
+   */
+  private applyAgentsKilled(session: Session, sessionId: string, agentsKilledAt: number | undefined): void {
+    if (session.agentsKilledBaselinePending) {
+      session.agentsKilledBaselinePending = false;
+      session.agentsKilledAt = agentsKilledAt;
+      return;
+    }
+    if (agentsKilledAt === undefined) return;
+    if (session.agentsKilledAt !== undefined && agentsKilledAt <= session.agentsKilledAt) return;
+    this.markAgentsKilled(session, sessionId, agentsKilledAt);
+  }
+
+  /**
+   * Every background agent was killed. CLI 2.1.326's marker names no ids, so
+   * the runtime's running set is the only list: mark those rows killed, drop
+   * their requests, clear the runtime's set and tell every page. The runtime's
+   * own `__agents::0` report takes the sidebar count to zero.
+   */
+  private markAgentsKilled(session: Session, sessionId: string, at: number): void {
+    session.agentsKilledAt = at;
+    const running = session.harnessProcess?.getRunningTaskIds?.() ?? [];
+    logDiag(sessionId, "task:agents-killed", { at, running: running.length });
+    // The runtime's set and any launch expectation go even when it lists
+    // nothing: an expectation armed for an agent this kill cancelled must not
+    // fail a spurious row when its window closes. Clearing an already-empty
+    // set is a no-op.
+    session.harnessProcess?.markAgentsKilled?.();
+    if (running.length === 0) return;
+    const ids = new Set(running);
+    let changed = false;
+    session.backgroundTasks = session.backgroundTasks.map((task) => {
+      if (!ids.has(task.taskId) && !ids.has(task.toolUseId)) return task;
+      // A row that already finished has an outcome; the marker cannot improve
+      // it and must not overwrite it.
+      if (isTerminalTaskStatus(task.status)) return task;
+      changed = true;
+      return { ...task, status: "killed", activity: undefined };
+    });
+    if (changed) session.emitter.emit("event", sessionId, { type: "task_sync", tasks: [...session.backgroundTasks] });
+    for (const agentId of ids) this.dropPendingRequestsForAgent(session, agentId);
   }
 
   /** A real user turn closes the previous one: finished rows clear. Engine
@@ -3482,6 +3556,10 @@ Additional Cockpit rules beyond the CLI's defaults:
 
     let handle: HarnessProcess;
     session.spawning = true;
+    // The transcript's newest agents_killed marker predates this process. The
+    // watcher's first read establishes it as the baseline rather than killing
+    // an agent this spawn starts.
+    session.agentsKilledBaselinePending = true;
     try {
       handle = adapter.spawn(config);
     } catch (err) {
@@ -3647,9 +3725,9 @@ Additional Cockpit rules beyond the CLI's defaults:
           }
         }
         this.applyTaskNotifications(session, sessionId, taskNotifications ?? [], lastUserTurnAt);
-        // Collected for Phase 5, which marks the running agents killed. Not
-        // applied here.
-        if (agentsKilledAt !== undefined) session.agentsKilledAt = agentsKilledAt;
+        // The CLI's "all agents stopped" marker: the first read is the
+        // baseline, a newer one kills what is running.
+        this.applyAgentsKilled(session, sessionId, agentsKilledAt);
         // The watcher reports every write to the file, and most of the CLI's
         // writes are records the chat never shows (each API request and its
         // blobs). Each update is the whole tail, tens to hundreds of KB, so a

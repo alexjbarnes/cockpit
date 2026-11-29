@@ -216,3 +216,79 @@ export function deriveAgentTasks(
 
   return derived;
 }
+
+/** Cleared agent ids remembered per page: 256 rows, two ids each. */
+const CLEARED_TASK_ID_CAP = 512;
+
+/** Rows that survive a task_sync: a settled outcome, or a row waiting on the
+ *  user (blocked). */
+export function survivesTaskSync(task: BackgroundTask): boolean {
+  return isTerminalTaskStatus(task.status) || task.status === "blocked";
+}
+
+/** Drop terminal rows and remember their ids, so derivation cannot rebuild one
+ *  before the echoed user prompt reaches this page (or during a mid-turn send,
+ *  where no new user prompt will be written at all). */
+export function clearTerminalTasks(tasks: BackgroundTask[], cleared: Set<string>): BackgroundTask[] {
+  const kept: BackgroundTask[] = [];
+  for (const task of tasks) {
+    if (!isTerminalTaskStatus(task.status)) {
+      kept.push(task);
+      continue;
+    }
+    cleared.add(task.taskId);
+    cleared.add(task.toolUseId);
+  }
+  while (cleared.size > CLEARED_TASK_ID_CAP) {
+    const oldest = cleared.values().next().value;
+    if (oldest === undefined) break;
+    cleared.delete(oldest);
+  }
+  return kept;
+}
+
+/**
+ * Merge a `session:task_sync` into the task rows this page holds.
+ *
+ * A sync is authoritative for what is running, never for an outcome: a stored
+ * terminal row is kept when the sync omits it or lists it running, so a
+ * result does not vanish mid-read. A blocked row is kept while the sync still
+ * says running, but a terminal status the sync carries wins: the CLI killed
+ * the agent and the row must say so. The sync carries no activity, timing or
+ * usage, so those are carried over from the row it replaces.
+ */
+export function mergeTaskSync(
+  base: BackgroundTask[],
+  tasks: BackgroundTask[],
+  options: { clearFinished: boolean; clearedIds: Set<string> },
+): BackgroundTask[] {
+  const effectiveBase = options.clearFinished ? clearTerminalTasks(base, options.clearedIds) : base;
+  const incoming = options.clearFinished ? clearTerminalTasks(tasks, options.clearedIds) : tasks;
+  const synced = new Set(incoming.map((t) => t.taskId));
+  const keptSettled = effectiveBase.filter((t) => survivesTaskSync(t) && !synced.has(t.taskId));
+  const merged = incoming.map((task) => {
+    const held = effectiveBase.find((t) => t.taskId === task.taskId);
+    if (!held) return task;
+    const heldSettled = survivesTaskSync(held);
+    // A sync is authoritative for an outcome it carries: a blocked row the
+    // CLI killed must show killed, not stay blocked for the page's life. It
+    // still never regresses a settled row to running.
+    const keepHeldStatus = heldSettled && !isTerminalTaskStatus(task.status);
+    return {
+      ...task,
+      // A settled row keeps the launching tool use id the notification
+      // supplied; the sync only knows the agent id.
+      toolUseId: heldSettled ? held.toolUseId : task.toolUseId,
+      status: keepHeldStatus ? held.status : task.status,
+      activity: task.activity ?? held.activity,
+      summary: task.summary ?? held.summary,
+      startedAt: task.startedAt ?? held.startedAt,
+      lastActivityAt: task.lastActivityAt ?? held.lastActivityAt,
+      blockedKind: keepHeldStatus ? held.blockedKind : task.blockedKind,
+      tokens: task.tokens ?? held.tokens,
+      toolUses: task.toolUses ?? held.toolUses,
+      durationMs: task.durationMs ?? held.durationMs,
+    };
+  });
+  return capBackgroundTasks([...merged, ...keptSettled]);
+}

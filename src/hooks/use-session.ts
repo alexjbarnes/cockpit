@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { capBackgroundTasks, deriveAgentTasks, isTerminalTaskStatus } from "@/lib/agent-tasks";
+import { capBackgroundTasks, clearTerminalTasks, deriveAgentTasks, mergeTaskSync } from "@/lib/agent-tasks";
 import { type ContextSize, DEFAULT_CONTEXT_SIZE, resolveModel } from "@/lib/models";
 import type { PlanAnswerExtras } from "@/lib/plan-review/approval";
 import type { ProgramStatusSnapshot } from "@/lib/program-status";
@@ -163,36 +163,6 @@ interface UseSessionReturn {
   thinkingCheck: ThinkingCheck | null;
   confirmThinkingStrip: () => Promise<void>;
   cancelThinkingCheck: () => void;
-}
-
-/** Cleared agent ids remembered per page: 256 rows, two ids each. */
-const CLEARED_TASK_ID_CAP = 512;
-
-/** Rows that survive a task_sync: a settled outcome, or a row waiting on the
- *  user (blocked). */
-function survivesTaskSync(task: BackgroundTask): boolean {
-  return isTerminalTaskStatus(task.status) || task.status === "blocked";
-}
-
-/** Drop terminal rows and remember their ids, so derivation cannot rebuild one
- *  before the echoed user prompt reaches this page (or during a mid-turn send,
- *  where no new user prompt will be written at all). */
-function clearTerminalTasks(tasks: BackgroundTask[], cleared: Set<string>): BackgroundTask[] {
-  const kept: BackgroundTask[] = [];
-  for (const task of tasks) {
-    if (!isTerminalTaskStatus(task.status)) {
-      kept.push(task);
-      continue;
-    }
-    cleared.add(task.taskId);
-    cleared.add(task.toolUseId);
-  }
-  while (cleared.size > CLEARED_TASK_ID_CAP) {
-    const oldest = cleared.values().next().value;
-    if (oldest === undefined) break;
-    cleared.delete(oldest);
-  }
-  return kept;
 }
 
 export function useSession(sessionId: string, cwd?: string, historyView?: boolean): UseSessionReturn {
@@ -872,40 +842,15 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           // sync carries no activity, timing or usage, so those are carried
           // over from the row it replaces: otherwise every Stop (which carries
           // a sync) would blank the tool an agent is in the middle of running.
-          setHookTasks((prev) => {
+          setHookTasks((prev) =>
             // A user turn sends the whole list with this flag: the rows the
             // previous turn finished are no longer the current picture, in
             // this tab and every other one.
-            const clearFinished = msg.clearFinished === true;
-            const base = clearFinished ? clearTerminalTasks(prev, clearedTaskIdsRef.current) : prev;
-            const tasks = clearFinished ? clearTerminalTasks(msg.tasks, clearedTaskIdsRef.current) : msg.tasks;
-            const synced = new Set(tasks.map((t) => t.taskId));
-            // A sync is authoritative for what is running, never for an
-            // outcome: a terminal or blocked row is kept even when the sync
-            // omits it or still lists it running.
-            const keptFinished = base.filter((t) => survivesTaskSync(t) && !synced.has(t.taskId));
-            const merged = tasks.map((task) => {
-              const held = base.find((t) => t.taskId === task.taskId);
-              if (!held) return task;
-              const heldSettled = survivesTaskSync(held);
-              return {
-                ...task,
-                // A settled row keeps the launching tool use id the
-                // notification supplied; the sync only knows the agent id.
-                toolUseId: heldSettled ? held.toolUseId : task.toolUseId,
-                status: heldSettled ? held.status : task.status,
-                activity: task.activity ?? held.activity,
-                summary: task.summary ?? held.summary,
-                startedAt: task.startedAt ?? held.startedAt,
-                lastActivityAt: task.lastActivityAt ?? held.lastActivityAt,
-                blockedKind: heldSettled ? held.blockedKind : task.blockedKind,
-                tokens: task.tokens ?? held.tokens,
-                toolUses: task.toolUses ?? held.toolUses,
-                durationMs: task.durationMs ?? held.durationMs,
-              };
-            });
-            return capBackgroundTasks([...merged, ...keptFinished]);
-          });
+            mergeTaskSync(prev, msg.tasks, {
+              clearFinished: msg.clearFinished === true,
+              clearedIds: clearedTaskIdsRef.current,
+            }),
+          );
           break;
         }
 

@@ -199,7 +199,9 @@ export function startAgentRun<R extends AgentRunRecord>(
       const { taskId, status } = event.taskInfo;
       // "progress" is an activity line on a task that is still running, not
       // a completion; removing it here let a progressing agent look finished.
-      if (status === "running" || status === "progress") pendingTasks.add(taskId);
+      // "blocked" is an agent waiting on a person: it is alive, so ending the
+      // run here would tear down the PTY its question is waiting on.
+      if (status === "running" || status === "progress" || status === "blocked") pendingTasks.add(taskId);
       else pendingTasks.delete(taskId);
       jlog("task-update", { taskId, status, pending: pendingTasks.size });
     } else if (event.type === "task_sync") {
@@ -208,7 +210,7 @@ export function startAgentRun<R extends AgentRunRecord>(
       // missed, and an empty list is how completion is reported.
       pendingTasks.clear();
       for (const task of event.tasks ?? []) {
-        if (task.status === "running") pendingTasks.add(task.taskId);
+        if (task.status === "running" || task.status === "blocked") pendingTasks.add(task.taskId);
       }
       jlog("task-sync", { tasks: (event.tasks ?? []).map((t) => ({ taskId: t.taskId, status: t.status })), pending: pendingTasks.size });
     } else if (event.type === "permission_request" && event.requestId) {

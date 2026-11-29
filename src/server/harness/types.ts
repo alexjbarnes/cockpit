@@ -120,6 +120,9 @@ export interface HarnessProcess {
    *  the turn that launched it ended, so a returning page is told from this
    *  rather than from events it may have missed. */
   getRunningTaskIds?(): string[];
+  /** The CLI reported that all background agents were killed. Clear the
+   *  runtime's running set and report the new count. PTY only. */
+  markAgentsKilled?(): void;
   /** Evidence that an agent id exists, for a launch the CLI reported but whose
    *  start hook was missed. PTY only; the task-notification watcher is the
    *  caller once Phase 3 lands. */
