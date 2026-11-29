@@ -99,6 +99,17 @@ function PermissionInput({ toolName, input, parsed }: { toolName: string; input:
   );
 }
 
+/** The subagent that raised the request, when one did. A main-thread request
+ *  carries no agent, and no empty line is drawn for it. */
+function SubagentLine({ agent }: { agent?: PendingPermission["agent"] }) {
+  if (!agent?.description) return null;
+  return (
+    <div className="text-[11px] text-muted-foreground" data-testid="subagent-label">
+      Subagent: {agent.description}
+    </div>
+  );
+}
+
 export function PermissionPrompt({ permission, onRespond }: PermissionPromptProps) {
   const allowRef = useRef<HTMLButtonElement>(null);
 
@@ -136,6 +147,7 @@ export function PermissionPrompt({ permission, onRespond }: PermissionPromptProp
         <div className="flex items-start gap-3">
           <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
           <div className="min-w-0 flex-1">
+            <SubagentLine agent={permission.agent} />
             <div className="font-medium">Permission requested</div>
             <div className="mt-0.5 truncate text-xs text-muted-foreground">
               <span className="font-mono">{permission.toolName}</span>
@@ -245,6 +257,7 @@ function NetworkAccessPrompt({
         <div className="flex items-start gap-3">
           <Globe className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
           <div className="min-w-0 flex-1">
+            <SubagentLine agent={permission.agent} />
             <div className="flex items-baseline gap-2">
               <span className="font-medium">Network access requested</span>
               <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">{host}</span>

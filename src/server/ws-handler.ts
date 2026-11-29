@@ -444,6 +444,7 @@ export function createWebSocketHandler(
                   sessionId: msg.sessionId,
                   requestId: req.requestId,
                   questions: req.toolInput,
+                  ...(req.agent ? { agent: req.agent } : {}),
                 });
               } else {
                 const permMsg: ServerMessage & { type: "permission:request" } = {
@@ -453,6 +454,7 @@ export function createWebSocketHandler(
                   toolName: req.toolName,
                   input: req.toolInput,
                 };
+                if (req.agent) permMsg.agent = req.agent;
                 if (req.planFilePath || req.planContent) {
                   permMsg.planFilePath = req.planFilePath;
                   permMsg.planContent = req.planContent;
@@ -1112,6 +1114,7 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
         send(ws, {
           type: "session:task_update",
           sessionId,
+          ...(event.taskInfo.clearBlocked ? { clearBlocked: true } : {}),
           task: {
             taskId: event.taskInfo.taskId,
             toolUseId: event.taskInfo.toolUseId,
@@ -1124,6 +1127,9 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
             summary: event.taskInfo.summary,
             startedAt: event.taskInfo.startedAt,
             lastActivityAt: event.taskInfo.lastActivityAt,
+            // What a blocked row waits on. Omitted when the update says
+            // nothing about it (JSON drops undefined).
+            blockedKind: event.taskInfo.blockedKind,
             tokens: event.taskInfo.tokens,
             toolUses: event.taskInfo.toolUses,
             durationMs: event.taskInfo.durationMs,
@@ -1149,7 +1155,8 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
       // synchronously in applyProcessedResult before this event is emitted,
       // which deletes their pendingRequests entry. Forward a prompt only for
       // a request the server is still waiting on.
-      if (!sessionManager.getPendingRequest(sessionId, requestId)) break;
+      const pending = sessionManager.getPendingRequest(sessionId, requestId);
+      if (!pending) break;
       const toolName = event.toolName || "";
 
       if (toolName === "AskUserQuestion") {
@@ -1158,6 +1165,7 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
           sessionId,
           requestId,
           questions: event.toolInput || "",
+          ...(pending.agent ? { agent: pending.agent } : {}),
         });
       } else {
         const permMsg: ServerMessage & { type: "permission:request" } = {
@@ -1168,15 +1176,15 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
           input: event.toolInput || "",
           suggestions: event.permissionSuggestions as import("@/types").PermissionSuggestion[] | undefined,
         };
+        if (pending.agent) permMsg.agent = pending.agent;
         // The plan is the one stored with the request when it arrived, so a
         // client connecting later is shown the same text as one already here.
-        const pending = sessionManager.getPendingRequest(sessionId, requestId);
-        if (pending?.planFilePath || pending?.planContent) {
+        if (pending.planFilePath || pending.planContent) {
           permMsg.planFilePath = pending.planFilePath;
           permMsg.planContent = pending.planContent;
           permMsg.planVersion = pending.planVersion;
         }
-        if (pending?.configProposal) {
+        if (pending.configProposal) {
           permMsg.configProposal = pending.configProposal;
         }
         send(ws, permMsg);

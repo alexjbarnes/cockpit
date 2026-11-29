@@ -59,6 +59,15 @@ export interface ParsedEvent {
    *  self-modification writes). Never auto-approved, even under bypass;
    *  answered with PTY keystrokes rather than the hook response channel. */
   interactiveOnly?: boolean;
+  /** The subagent that raised a permission or question request. A
+   *  PermissionRequest carries its own `agent_id`/`agent_type`; the tool-call
+   *  tie supplies them when it names no agent. A request from the main thread
+   *  carries none of these. */
+  agentId?: string;
+  agentType?: string;
+  /** Always non-empty when agentId is set: the runtime falls back to the
+   *  agent type, then "Subagent", so no card shows a blank name. */
+  agentDescription?: string;
   interrupted?: boolean;
   clearPending?: boolean;
   rateLimitInfo?: { status: string; retryAfterMs?: number };
@@ -76,6 +85,12 @@ export interface ParsedEvent {
     activity?: string;
     startedAt?: number;
     lastActivityAt?: number;
+    /** What a blocked row is waiting on. */
+    blockedKind?: "permission" | "question";
+    /** The request resolved: this update may move a blocked row to running.
+     *  An ordinary activity update must not, because a child can keep working
+     *  while its own request waits. */
+    clearBlocked?: boolean;
     tokens?: number;
     toolUses?: number;
     durationMs?: number;

@@ -37,6 +37,7 @@ import type {
   ImageAttachment,
   InitData,
   ModelSlots,
+  RequestAgent,
   SandboxConfig,
   SendOptions,
   SessionInfo,
@@ -137,6 +138,20 @@ export interface PendingRequest {
   /** The stored version of the session's plan this request is about. */
   planVersion?: number;
   configProposal?: { toolName: string; domain: string; action: string; displayName?: string; idNames?: Record<string, string> };
+  /** The subagent that raised this request, when a child did. */
+  agent?: RequestAgent;
+  /** What the child's row is blocked on while this request waits. */
+  blockedKind?: "permission" | "question";
+}
+
+/** The subagent a stored permission action belongs to. */
+function requestAgentOf(action: { agentId?: string; agentType?: string; agentDescription?: string }): RequestAgent | undefined {
+  if (!action.agentId) return undefined;
+  return {
+    id: action.agentId,
+    ...(action.agentType ? { type: action.agentType } : {}),
+    ...(action.agentDescription ? { description: action.agentDescription } : {}),
+  };
 }
 
 export interface StreamingSnapshot {
@@ -1390,23 +1405,109 @@ export class SessionManager {
    *  a banner raised for it anywhere clears — including one raised by a push
    *  notification the user answered on their phone. */
   private dropPendingRequest(session: Session, sessionId: string, requestId: string): boolean {
+    // The agent id is read before the request goes: a child that was blocked on
+    // this request is running again once it is answered.
+    const request = session.pendingRequests.get(requestId);
     if (!session.pendingRequests.delete(requestId)) return false;
     // Broadcast, not per-session: the banner for this request may be on the
     // screen of someone watching a different session.
     emitSessionRequestResolved(sessionId, requestId);
+    // Another request naming the same child (a retried or parallel call) still
+    // holds it blocked.
+    if (request?.agent && !this.hasPendingRequestForAgent(session, request.agent.id)) {
+      this.unblockAgentTask(session, sessionId, request.agent.id);
+    }
     this.notifyPendingChanged(session, sessionId);
     return true;
   }
 
-  /** The same, for the paths that clear the lot: interrupt, exit, a stale
-   *  clear when a turn ends. */
+  /** Whether any request still waiting belongs to this child. */
+  private hasPendingRequestForAgent(session: Session, agentId: string): boolean {
+    for (const pending of session.pendingRequests.values()) {
+      if (pending.agent?.id === agentId) return true;
+    }
+    return false;
+  }
+
+  /** A turn ended. The parent's own requests are stale by then; a child's are
+   *  not, because the child is still waiting while the parent's turn is over. */
+  private dropParentPendingRequests(session: Session, sessionId: string): void {
+    for (const request of Array.from(session.pendingRequests.values())) {
+      if (!request.agent) this.dropPendingRequest(session, sessionId, request.requestId);
+    }
+  }
+
+  /** The same, for the paths that clear the lot: interrupt, exit, plan-mode
+   *  changes. */
   private dropAllPendingRequests(session: Session, sessionId: string): void {
     if (session.pendingRequests.size === 0) return;
-    for (const requestId of Array.from(session.pendingRequests.keys())) {
-      emitSessionRequestResolved(sessionId, requestId);
+    const agents = new Set<string>();
+    for (const request of session.pendingRequests.values()) {
+      emitSessionRequestResolved(sessionId, request.requestId);
+      if (request.agent) agents.add(request.agent.id);
     }
     session.pendingRequests.clear();
+    for (const agentId of agents) this.unblockAgentTask(session, sessionId, agentId);
     this.notifyPendingChanged(session, sessionId);
+  }
+
+  /** The stored row for a child, by its agent id or its launching tool use. */
+  private agentTaskRow(session: Session, agentId: string): BackgroundTask | undefined {
+    return session.backgroundTasks.find((t) => t.taskId === agentId || t.toolUseId === agentId);
+  }
+
+  /**
+   * Mark the child's row blocked while its own request waits. The row normally
+   * exists already (SubagentStart or a prior tool hook); a request from an
+   * agent whose start was missed creates one here, so the card and the row
+   * agree. A request from the main thread never reaches this.
+   */
+  private blockAgentTask(session: Session, sessionId: string, agent: RequestAgent, kind: "permission" | "question"): void {
+    const existing = this.agentTaskRow(session, agent.id);
+    // An agent that already finished cannot be waiting on this: blocking it
+    // would overwrite the outcome its row is keeping.
+    if (existing && isTerminalTaskStatus(existing.status)) return;
+    const event: ParsedEvent = {
+      type: "task_update",
+      taskInfo: {
+        taskId: existing?.taskId ?? agent.id,
+        toolUseId: existing?.toolUseId ?? agent.id,
+        status: "blocked",
+        title: existing?.title ?? agent.type ?? "Agent",
+        // The request's description is the one the card names, so the row
+        // says the same thing even if an earlier update never reached it.
+        description: agent.description || existing?.description || agent.type || "Subagent",
+        blockedKind: kind,
+        lastActivityAt: Date.now(),
+      },
+    };
+    this.rememberBackgroundTasks(session, event);
+    session.emitter.emit("event", sessionId, event);
+  }
+
+  /**
+   * The child's row goes back to running once the request it was blocked on is
+   * gone. Only a row this feature blocked is touched, so a terminal outcome is
+   * never regressed; a row that no longer exists is not conjured back.
+   */
+  private unblockAgentTask(session: Session, sessionId: string, agentId: string): void {
+    const existing = this.agentTaskRow(session, agentId);
+    if (existing?.status !== "blocked") return;
+    const event: ParsedEvent = {
+      type: "task_update",
+      taskInfo: {
+        taskId: existing.taskId,
+        toolUseId: existing.toolUseId,
+        status: "running",
+        title: existing.title,
+        description: existing.description,
+        blockedKind: undefined,
+        clearBlocked: true,
+        lastActivityAt: Date.now(),
+      },
+    };
+    this.rememberBackgroundTasks(session, event);
+    session.emitter.emit("event", sessionId, event);
   }
 
   getPendingRequests(sessionId: string): PendingRequest[] {
@@ -2087,6 +2188,7 @@ export class SessionManager {
           summary: held.summary,
           startedAt: held.startedAt,
           lastActivityAt: held.lastActivityAt,
+          blockedKind: held.blockedKind,
           tokens: held.tokens,
           toolUses: held.toolUses,
           durationMs: held.durationMs,
@@ -2109,19 +2211,26 @@ export class SessionManager {
     // while an omitted field is an update that says nothing about it. The same
     // holds for summary, which a terminal notification may deliberately empty.
     const hasActivity = Object.hasOwn(info, "activity");
+    const hasBlockedKind = Object.hasOwn(info, "blockedKind");
+    // A child can keep working while its own request waits (a second tool in
+    // the same message, say), and those activity updates say "running". Only
+    // the request's resolution may take the row off blocked.
+    const mappedStatus = info.status === "progress" ? "running" : info.status;
+    const holdBlocked = existing?.status === "blocked" && mappedStatus === "running" && info.clearBlocked !== true;
     const task: BackgroundTask = {
       taskId: info.taskId,
       // A task notification supplies the launching tool use id, the id the
       // transcript's Agent tool use is keyed by; a later hook update must not
       // throw that join away.
       toolUseId: existing?.toolUseId || info.toolUseId,
-      status: info.status === "progress" ? "running" : info.status,
+      status: holdBlocked ? "blocked" : mappedStatus,
       title: (isProgress ? info.title || undefined : info.title || info.description) || existing?.title,
       description: info.description || existing?.description || "",
       activity: isProgress ? info.description : hasActivity ? info.activity || undefined : existing?.activity,
       summary: info.summary !== undefined ? info.summary : existing?.summary,
       startedAt: info.startedAt ?? existing?.startedAt,
       lastActivityAt: info.lastActivityAt ?? existing?.lastActivityAt,
+      blockedKind: holdBlocked ? existing?.blockedKind : hasBlockedKind ? info.blockedKind : existing?.blockedKind,
       tokens: info.tokens !== undefined ? info.tokens : existing?.tokens,
       toolUses: info.toolUses !== undefined ? info.toolUses : existing?.toolUses,
       durationMs: info.durationMs !== undefined ? info.durationMs : existing?.durationMs,
@@ -2311,6 +2420,10 @@ export class SessionManager {
       // The exit cleanup skips a process killed here, so clear its status now.
       this.clearProgramStatus(session, session.info.id);
     }
+    // The process and every hook bridge it held are gone, so a request it was
+    // waiting on can no longer be answered. A child's request can now be
+    // pending while the session is idle, so this is not only a mid-turn case.
+    this.dropAllPendingRequests(session, session.info.id);
     // The exit handler skips a process killed here, so the mode it reported is
     // forgotten now. Otherwise the page would show it until the next process
     // reports, and a mode change that respawns would read as a mismatch.
@@ -2608,6 +2721,7 @@ export class SessionManager {
       } else {
         const plan = pa.toolName === "ExitPlanMode" ? planFromRequest(pa.rawToolInput) : {};
         const reqType = pa.toolName === "AskUserQuestion" ? "question" : "permission";
+        const agent = requestAgentOf(pa);
         session.pendingRequests.set(pa.requestId, {
           type: reqType,
           requestId: pa.requestId,
@@ -2618,14 +2732,20 @@ export class SessionManager {
           planFilePath: plan.planFilePath,
           planContent: plan.planContent,
           planVersion: rememberSessionPlan(sessionId, pa.requestId, plan),
+          ...(agent ? { agent, blockedKind: reqType } : {}),
         });
         this.notifyPendingChanged(session, sessionId);
+        // A child that raised the request is blocked on it: its row says so
+        // while the card is up, so the Background Tasks list and the card
+        // agree about who is waiting.
+        if (agent) this.blockAgentTask(session, sessionId, agent, reqType);
         // Everything above this point answered itself, so a request arriving
         // here is one the user actually has to deal with.
         notifySessionEvent(this.notifyContext(session, sessionId), reqType, {
           requestId: pa.requestId,
           toolName: pa.toolName,
           input: pa.toolInput || "",
+          ...(agent ? { agent } : {}),
         });
       }
     }
@@ -2667,15 +2787,17 @@ export class SessionManager {
         session.info.status = "idle";
         session.emitter.emit("status", sessionId, "idle");
       }
-      // A permission or AskUserQuestion ask blocks the turn from completing
-      // until it's resolved one way or another, so any pendingRequests entry
-      // still here once the turn produces a message_done is provably stale:
-      // either the user answered (which already clears it via
-      // respondToPermission) or the CLI's own internal fallback resolved it
-      // without ever telling cockpit. This is the only place that catches
-      // the second case, otherwise it orphans the sidebar's pending indicator.
+      // A permission or AskUserQuestion ask blocks the parent's turn from
+      // completing until it's resolved one way or another, so a parent's own
+      // pendingRequests entry still here once the turn produces a message_done
+      // is provably stale: either the user answered (which already clears it
+      // via respondToPermission) or the CLI's own internal fallback resolved it
+      // without ever telling cockpit. This is the only place that catches the
+      // second case, otherwise it orphans the sidebar's pending indicator. A
+      // child's request is not the parent's: the child keeps waiting after the
+      // parent's turn ends, so it stays until it is answered or settled.
       if (session.pendingRequests.size > 0) {
-        this.dropAllPendingRequests(session, sessionId);
+        this.dropParentPendingRequests(session, sessionId);
       }
     }
 
@@ -3450,6 +3572,10 @@ Additional Cockpit rules beyond the CLI's defaults:
         // process's count). This guarded callback is the safe place to drop
         // the sidebar's count, so an idle session stops pulsing.
         this.notifyAgentsChanged(session, sessionId, 0);
+        // The process and every hook bridge it held are gone, so a request it
+        // was waiting on can no longer be answered. Dropping it also returns a
+        // blocked child's row to running for the dead-work cleanup below.
+        this.dropAllPendingRequests(session, sessionId);
         // An agent's row that was still running died with the process. Terminal
         // rows keep their outcome (and summary) until the next user turn, but a
         // spinner for work that no longer exists would stay until the next

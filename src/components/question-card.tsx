@@ -2,7 +2,7 @@
 
 import { Check, Circle, MessageCircleQuestion, Pencil } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
-import type { ToolUse } from "@/types";
+import type { RequestAgent, ToolUse } from "@/types";
 
 interface QuestionOption {
   label: string;
@@ -93,11 +93,13 @@ interface QuestionPromptProps {
   questions: Question[];
   requestId: string;
   onSubmit: (requestId: string, answers: Record<string, string>) => void;
+  /** The subagent that asked, when a child did. */
+  agent?: RequestAgent;
 }
 
 const OTHER_LABEL = "__other__";
 
-export function QuestionPrompt({ questions, requestId, onSubmit }: QuestionPromptProps) {
+export function QuestionPrompt({ questions, requestId, onSubmit, agent }: QuestionPromptProps) {
   const [selections, setSelections] = useState<Record<string, string>>({});
   const [otherTexts, setOtherTexts] = useState<Record<string, string>>({});
   const [submitted, setSubmitted] = useState(false);
@@ -145,7 +147,14 @@ export function QuestionPrompt({ questions, requestId, onSubmit }: QuestionPromp
   }, [allAnswered, submitted, requestId, selections, otherTexts, questions, onSubmit]);
 
   return (
-    <div className="rounded-lg border border-border bg-card p-4">
+    <div className="rounded-lg border border-border bg-card p-4" data-testid="question-prompt">
+      {/* A child's own question says which child is asking. No agent means a
+          main-thread question, which draws no line. */}
+      {agent?.description && (
+        <div className="mb-2 text-[11px] text-muted-foreground" data-testid="subagent-label">
+          Subagent: {agent.description}
+        </div>
+      )}
       <div className="space-y-3">
         {questions.map((q, qi) => {
           const selected = selections[q.question];

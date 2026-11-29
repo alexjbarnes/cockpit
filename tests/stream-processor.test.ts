@@ -923,6 +923,52 @@ describe("processEvents", () => {
         }
       });
     });
+
+    // Phase 4 of CK-103: every branch that stores a request for the user must
+    // carry the child that raised it, including the sandbox-widening ask and a
+    // plan-mode user-facing tool where a child's request is otherwise
+    // anonymous.
+    it("carries the requesting subagent through every store branch", () => {
+      const agent = { agentId: "agent-1", agentType: "Explore", agentDescription: "Review the README" };
+      const cases: Array<{
+        name: string;
+        opts: { planMode: boolean; compacting: boolean };
+        event: Partial<ParsedEvent>;
+      }> = [
+        {
+          name: "interactive-only",
+          opts: defaults,
+          event: {
+            toolName: "unknown",
+            rawToolInput: { file_path: "/x/.claude/skills/a/SKILL.md" },
+            interactiveOnly: true,
+          },
+        },
+        {
+          name: "sandbox-widening",
+          opts: defaults,
+          event: { toolName: "Bash", rawToolInput: { command: "gh pr list", dangerouslyDisableSandbox: true } },
+        },
+        {
+          name: "ordinary",
+          opts: defaults,
+          event: { toolName: "Bash", rawToolInput: { command: "rm -rf build" } },
+        },
+        {
+          name: "plan-mode user-facing",
+          opts: { planMode: true, compacting: false },
+          event: { toolName: "AskUserQuestion", rawToolInput: { questions: [] } },
+        },
+      ];
+      for (const c of cases) {
+        const state = makeState();
+        const events: ParsedEvent[] = [makeEvent({ type: "permission_request", requestId: "req-1", ...c.event, ...agent })];
+        const result = processEvents(events, state, c.opts);
+
+        expect(result.permissionActions[0].type, c.name).toBe("store");
+        expect(result.permissionActions[0], c.name).toMatchObject(agent);
+      }
+    });
   });
 
   describe("snapshot", () => {

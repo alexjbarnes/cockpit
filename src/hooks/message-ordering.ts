@@ -1,5 +1,5 @@
 import { extractTextFiles } from "@/lib/paste-detect";
-import type { ChatMessage, DocumentAttachment, ImageAttachment, TextFileAttachment } from "@/types";
+import type { ChatMessage, DocumentAttachment, ImageAttachment, RequestAgent, TextFileAttachment } from "@/types";
 
 const stripAttachments = (s: string) => s.replace(/^\[Attached [^\]]+\]\n*/gm, "").trim();
 
@@ -30,6 +30,8 @@ export interface PendingQuestionEntry {
   requestId: string;
   questions: string;
   answered?: boolean;
+  /** The subagent that asked, when a child did. */
+  agent?: RequestAgent;
 }
 
 /**

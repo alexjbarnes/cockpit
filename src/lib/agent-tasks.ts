@@ -201,6 +201,7 @@ export function deriveAgentTasks(
       summary: hook?.summary,
       startedAt: hook?.startedAt,
       lastActivityAt: hook?.lastActivityAt,
+      blockedKind: hook?.blockedKind,
       tokens: hook?.tokens,
       toolUses: hook?.toolUses,
       durationMs: hook?.durationMs,
