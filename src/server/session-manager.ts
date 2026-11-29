@@ -2042,7 +2042,27 @@ export class SessionManager {
    *  one task, which may be new. */
   private rememberBackgroundTasks(session: Session, event: ParsedEvent): void {
     if (event.type === "task_sync" && Array.isArray(event.tasks)) {
-      session.backgroundTasks = event.tasks;
+      // Phase 2's never-started row is terminal: a sync is authoritative for
+      // what is running, but it must not erase that outcome or turn it back
+      // into a spinner. The full terminal merge (killed/stopped/blocked) is
+      // Phase 3.
+      const failed = new Map(session.backgroundTasks.filter((t) => t.status === "failed").map((t) => [t.taskId, t] as const));
+      const merged = event.tasks.map((task) => {
+        const held = failed.get(task.taskId);
+        if (!held) return task;
+        // The sync carries none of the activity/timing fields; the outcome
+        // and what the row last knew about the agent come from the held row.
+        return {
+          ...task,
+          status: "failed" as const,
+          activity: held.activity,
+          summary: held.summary,
+          startedAt: held.startedAt,
+          lastActivityAt: held.lastActivityAt,
+        };
+      });
+      const kept = [...failed.values()].filter((held) => !event.tasks?.some((task) => task.taskId === held.taskId));
+      session.backgroundTasks = [...merged, ...kept];
       return;
     }
     if (event.type !== "task_update" || !event.taskInfo) return;
@@ -2051,14 +2071,20 @@ export class SessionManager {
     // is identical to the one a client already connected would have received.
     // "progress" is an activity line on a task that is still running.
     const isProgress = info.status === "progress";
+    const existing = session.backgroundTasks.find((t) => t.taskId === info.taskId);
+    // Presence matters for activity: "" is the row's current tool clearing,
+    // while an omitted field is an update that says nothing about it.
+    const hasActivity = Object.hasOwn(info, "activity");
     const task: BackgroundTask = {
       taskId: info.taskId,
       toolUseId: info.toolUseId,
-      status: isProgress ? "running" : (info.status as "running" | "completed"),
-      title: isProgress ? undefined : info.title || info.description,
-      description: info.description,
-      activity: isProgress ? info.description : undefined,
-      summary: info.summary,
+      status: info.status === "progress" ? "running" : info.status,
+      title: (isProgress ? info.title || undefined : info.title || info.description) || existing?.title,
+      description: info.description || existing?.description || "",
+      activity: isProgress ? info.description : hasActivity ? info.activity || undefined : existing?.activity,
+      summary: info.summary !== undefined ? info.summary : existing?.summary,
+      startedAt: info.startedAt ?? existing?.startedAt,
+      lastActivityAt: info.lastActivityAt ?? existing?.lastActivityAt,
     };
     const rest = session.backgroundTasks.filter((t) => t.taskId !== task.taskId);
     session.backgroundTasks = [...rest, task];
@@ -3262,6 +3288,11 @@ Additional Cockpit rules beyond the CLI's defaults:
         session.harnessProcess = null;
         session.spawning = false;
         session.streamingSnapshot = null;
+        // The process's background work died with it, and the runtime clears
+        // its own set without an event (a late exit must not zero a newer
+        // process's count). This guarded callback is the safe place to drop
+        // the sidebar's count, so an idle session stops pulsing.
+        this.notifyAgentsChanged(session, sessionId, 0);
         // The process's status died with it; say so, or a dead session keeps
         // showing the blocked dot it had a moment before the exit.
         this.clearProgramStatus(session, sessionId);

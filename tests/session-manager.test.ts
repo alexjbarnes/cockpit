@@ -4771,6 +4771,105 @@ describe("SessionManager", () => {
         expect(manager.getBackgroundTasks(session.id)).toEqual([task("fresh", "running")]);
       });
 
+      it("copies an agent's activity and timing, merging across updates", () => {
+        const session = manager.createSession("/tmp");
+        const s = (manager as any).sessions.get(session.id)!;
+        const agent = (extra: Record<string, unknown>) => ({
+          taskId: "agent-1",
+          toolUseId: "agent-1",
+          status: "running" as const,
+          title: "Explore",
+          description: "Review the README",
+          ...extra,
+        });
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ activity: "Bash", startedAt: 10, lastActivityAt: 20 }) }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({
+          activity: "Bash",
+          startedAt: 10,
+          lastActivityAt: 20,
+        });
+
+        // "" clears the current tool; the start time is kept.
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ activity: "", lastActivityAt: 30 }) }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({
+          activity: undefined,
+          startedAt: 10,
+          lastActivityAt: 30,
+        });
+
+        // An omitted activity says nothing about it, so the stored one stays.
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ activity: "Read", lastActivityAt: 40 }) }],
+        });
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ lastActivityAt: 50 }) }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({ activity: "Read", lastActivityAt: 50 });
+      });
+
+      it("remembers a failed row and its summary", () => {
+        const session = manager.createSession("/tmp");
+        const s = (manager as any).sessions.get(session.id)!;
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [
+            {
+              type: "task_update",
+              taskInfo: {
+                taskId: "agent-never",
+                toolUseId: "agent-never",
+                status: "failed",
+                description: "Check the thing",
+                summary: "The CLI reported this agent's launch but it never started.",
+              },
+            },
+          ],
+        });
+
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({
+          status: "failed",
+          description: "Check the thing",
+          summary: "The CLI reported this agent's launch but it never started.",
+        });
+      });
+
+      it("keeps a failed row across a later sync, and will not regress it to running", () => {
+        const session = manager.createSession("/tmp");
+        const s = (manager as any).sessions.get(session.id)!;
+        const failed = {
+          taskId: "agent-never",
+          toolUseId: "agent-never",
+          status: "failed" as const,
+          description: "Check the thing",
+          summary: "The CLI reported this agent's launch but it never started.",
+        };
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: failed }],
+        });
+
+        // A sync is authoritative for what is running, not for an outcome.
+        (manager as any).applyProcessedResult(s, session.id, { ...base, emit: [{ type: "task_sync", tasks: [] }] });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject(failed);
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_sync", tasks: [task("agent-never", "running")] }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({ status: "failed", summary: failed.summary });
+      });
+
       it("stores a progress update as a running task carrying the activity line", () => {
         const session = manager.createSession("/tmp");
         const s = (manager as any).sessions.get(session.id)!;
@@ -5603,8 +5702,12 @@ describe("SessionManager", () => {
       manager.sendMessage(session.id, "hello");
       await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
 
-      // Set compacting flag as if /compact was in flight
+      // Set compacting flag as if /compact was in flight, and a running-agent
+      // count as if the CLI had reported one.
       s.compacting = true;
+      s.info.agentCount = 2;
+      const agentCounts: number[] = [];
+      s.emitter.on("agents", (_id: string, count: number) => agentCounts.push(count));
 
       // Trigger the real onExit callback
       const onExit = capturedPtyOpts!.onExit as (info: { exitCode: number; signal?: number }) => void;
@@ -5612,6 +5715,8 @@ describe("SessionManager", () => {
 
       expect(s.compacting).toBe(false);
       expect(emitted).toContain("__compact::done");
+      expect(s.info.agentCount).toBe(0);
+      expect(agentCounts).toEqual([0]);
     });
   });
 

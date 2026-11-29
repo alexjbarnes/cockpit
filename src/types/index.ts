@@ -116,11 +116,13 @@ export interface ContextUsage {
 export interface BackgroundTask {
   taskId: string;
   toolUseId: string;
-  status: "running" | "completed";
+  status: "running" | "completed" | "failed";
   title?: string;
   description: string;
   activity?: string;
   summary?: string;
+  startedAt?: number;
+  lastActivityAt?: number;
 }
 
 export interface ModelInfo {

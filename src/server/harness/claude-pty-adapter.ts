@@ -74,6 +74,10 @@ class ClaudePtyProcess implements HarnessProcess {
     return this.runtime.getPid();
   }
 
+  noteAgentEvidence(agentId: string): void {
+    this.runtime.noteAgentEvidence(agentId);
+  }
+
   stopWatcher(): void {
     this.watcher.stop();
   }

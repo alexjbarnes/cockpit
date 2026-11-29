@@ -146,6 +146,162 @@ test("a session reopened while its agent still runs shows the agent running", as
   }
 });
 
+/** The env cockpit put on the CLI it spawned, so a hook payload can be posted
+ *  the way the bridge would. The token is generated per registration and only
+ *  exists in that process's environment. */
+function cliHookEnv(sessionId: string): { url: string; token: string } | null {
+  let processes: string;
+  try {
+    processes = execSync("ps -axww -o pid=,command=", { encoding: "utf8" });
+  } catch {
+    return null;
+  }
+  for (const line of processes.split("\n")) {
+    if (!line.includes(`/hook-settings/${sessionId}.json`)) continue;
+    const pid = line.trim().split(/\s+/)[0];
+    try {
+      const envLine = execSync(`ps eww -p ${pid} -o command=`, { encoding: "utf8" });
+      const url = envLine.match(/COCKPIT_HOOK_URL=(\S+)/)?.[1];
+      const token = envLine.match(/COCKPIT_HOOK_TOKEN=(\S+)/)?.[1];
+      if (url && token) return { url, token };
+    } catch {
+      // process exited between the list and the env read
+    }
+  }
+  return null;
+}
+
+async function waitForCliHookEnv(page: Page, sessionId: string): Promise<{ url: string; token: string }> {
+  for (let i = 0; i < 60; i++) {
+    const env = cliHookEnv(sessionId);
+    if (env) return env;
+    await page.waitForTimeout(500);
+  }
+  throw new Error(`no claude process for session ${sessionId} exposed its hook env`);
+}
+
+test("an agent launched by another agent appears with the tool it is running", async ({ page, harness }) => {
+  test.setTimeout(240_000);
+  const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-task-nested-"));
+  mkdirSync(path.join(workDir, ".git"), { recursive: true });
+  harness.trustWorkDir(workDir);
+
+  const title = textResponse('{"title":"Nested review"}');
+  const parentLaunch = toolUseResponse("Agent", {
+    description: "Outer review",
+    prompt: "OUTER WORK: launch a helper to review the README",
+    subagent_type: "general-purpose",
+  });
+  // The outer agent launches the inner one; the inner's first tool is held
+  // running long enough for its row and current tool to be observed.
+  const innerLaunch = toolUseResponse("Agent", {
+    description: "Inner review",
+    prompt: "INNER WORK: read the README",
+    subagent_type: "general-purpose",
+  });
+  // A long-running command the CLI does not reject: a standalone `sleep` is
+  // blocked by its own Bash guard before any hook runs.
+  const innerBash = toolUseResponse("Bash", { command: "tail -f /dev/null", description: "Wait for the review" });
+
+  try {
+    const { url: sessionUrl } = await createSession(page, harness, workDir, "Reviewer");
+    await page.goto(sessionUrl);
+    await expect(page.getByTestId("message-input")).toBeVisible();
+    await page.waitForTimeout(5000);
+
+    harness.mock.setScript([
+      { match: '"json_schema"', events: title },
+      // Every turn that has just launched an agent ends there: the parent's
+      // after the outer, and the outer's after the inner. The CLI's launch
+      // text is capitalised; a lowercase match leaves both running and the
+      // outer would take the inner's work for its own.
+      { match: "Async agent launched", events: textResponse("Launched.") },
+      // The inner's own request carries neither the launch result nor the
+      // outer's prompt, so this is what makes it run a tool.
+      { match: "INNER WORK", events: innerBash },
+      { match: "OUTER WORK", events: innerLaunch },
+      { match: "KICKOFF NESTED", events: parentLaunch },
+    ]);
+    await page.getByTestId("message-input").fill("KICKOFF NESTED");
+    await page.getByTestId("btn-send").click();
+
+    // The inner agent is a hook-only row: no SubagentStart is needed for it to
+    // appear, and it shows the tool it is running right now.
+    const button = page.getByTitle(/\d+ background tasks?/);
+    await expect(button).toBeVisible({ timeout: 90_000 });
+    await button.click();
+    const rows = page.getByTestId("background-task");
+    // The row updated by the inner agent's own tool hook is the proof: it is
+    // running, it names the nested agent, and it shows the tool right now.
+    // Duplicate launches are tolerated; one such row is what the phase adds.
+    const bashRow = rows.filter({ hasText: "Bash" }).first();
+    await expect(bashRow).toBeVisible({ timeout: 60_000 });
+    await expect(bashRow).toHaveAttribute("data-status", "running");
+    await expect(bashRow).toContainText(/Inner review|INNER WORK/);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("a launch the CLI reported but never started becomes a failed row", async ({ page, harness }) => {
+  test.setTimeout(180_000);
+  const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-task-never-started-"));
+  mkdirSync(path.join(workDir, ".git"), { recursive: true });
+  harness.trustWorkDir(workDir);
+
+  try {
+    const { id: sessionId, url: sessionUrl } = await createSession(page, harness, workDir, "Ghost");
+    await page.goto(sessionUrl);
+    await expect(page.getByTestId("message-input")).toBeVisible();
+    await page.waitForTimeout(5000);
+
+    // This failure cannot be produced deterministically by the CLI itself: its
+    // async launches normally start. Post the one hook that reports such a
+    // launch through the same bridge endpoint the CLI uses, then let the real
+    // runtime and page produce the row.
+    const hookEnv = await waitForCliHookEnv(page, sessionId);
+    const res = await page.request.post(`${hookEnv.url}/hook/PostToolUse`, {
+      headers: { "X-Cockpit-Session": sessionId, "X-Cockpit-Token": hookEnv.token },
+      data: {
+        hook_event_name: "PostToolUse",
+        tool_name: "Agent",
+        tool_input: { description: "Ghost review", prompt: "GHOST WORK", subagent_type: "general-purpose" },
+        tool_use_id: "toolu_ghost",
+        tool_response: {
+          status: "async_launched",
+          agentId: "ghost-agent-1",
+          description: "Ghost review",
+          prompt: "GHOST WORK",
+        },
+      },
+    });
+    expect(res.ok()).toBe(true);
+
+    // Nothing else ever mentions the id, so after the 30s window the row must
+    // read failed rather than spin.
+    await page.getByTitle("0 background tasks").click();
+    const row = page.getByTestId("background-task");
+    await expect(row).toHaveAttribute("data-status", "failed", { timeout: 45_000 });
+    await expect(row).toContainText("Ghost review");
+    await expect(row).toContainText("The CLI reported this agent's launch but it never started.");
+    await expect(row.locator(".animate-spin")).toHaveCount(0);
+
+    // A later Stop carries an empty background_tasks sync. It is authoritative
+    // for what is running and says nothing about an outcome: the failed row
+    // must survive it rather than vanish or spin again.
+    const stopped = await page.request.post(`${hookEnv.url}/hook/Stop`, {
+      headers: { "X-Cockpit-Session": sessionId, "X-Cockpit-Token": hookEnv.token },
+      data: { hook_event_name: "Stop", last_assistant_message: "", background_tasks: [] },
+    });
+    expect(stopped.ok()).toBe(true);
+    await page.waitForTimeout(1000);
+    await expect(row).toHaveAttribute("data-status", "failed");
+    await expect(row).toContainText("The CLI reported this agent's launch but it never started.");
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
 test("two agents still running on return are both shown running", async ({ page, harness }) => {
   test.setTimeout(180_000);
   const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-task-replay-2-"));

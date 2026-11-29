@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, CheckCircle2, ChevronRight, Loader2, X } from "lucide-react";
+import { Activity, CheckCircle2, ChevronRight, Loader2, X, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { agentFromTask } from "@/lib/agent-transcript";
@@ -77,6 +77,8 @@ export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
                   >
                     {task.status === "completed" ? (
                       <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-green-500" />
+                    ) : task.status === "failed" ? (
+                      <XCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-500" />
                     ) : (
                       <Loader2 className="h-4 w-4 shrink-0 mt-0.5 animate-spin text-muted-foreground" />
                     )}
@@ -88,7 +90,7 @@ export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
                       {task.activity && task.activity !== (task.title || task.description) && (
                         <div className="text-xs text-muted-foreground truncate mt-0.5">{task.activity}</div>
                       )}
-                      {task.status === "completed" && task.summary && (
+                      {(task.status === "completed" || task.status === "failed") && task.summary && (
                         <div className="text-xs text-muted-foreground truncate mt-0.5">{task.summary}</div>
                       )}
                     </div>
