@@ -56,6 +56,12 @@ export function disposeTerminalInstance(terminalId: string): void {
 interface TerminalPanelProps {
   terminalId: string;
   cwd: string;
+  /** The session whose own CLI this tab shows, when it is a Claude TUI tab. */
+  sessionId?: string;
+  /** Attached to the session's PTY: reconnect by session, never spawn a
+   *  shell, and never answer DA1 (the server answered the CLI's 7501 query,
+   *  and a reply here would be typed into the CLI's input). */
+  sessionTui?: boolean;
   active?: boolean;
   /** Called after a reconnect starts a new PTY, so the tab can point at it. */
   onTerminalReplaced?: (oldTerminalId: string, newTerminalId: string) => void;
@@ -162,10 +168,18 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function TerminalPanel({ terminalId: initialTerminalId, cwd, active = true, onTerminalReplaced }: TerminalPanelProps) {
+export function TerminalPanel({
+  terminalId: initialTerminalId,
+  cwd,
+  sessionId,
+  sessionTui = false,
+  active = true,
+  onTerminalReplaced,
+}: TerminalPanelProps) {
   const [currentTerminalId, setCurrentTerminalId] = useState(initialTerminalId);
   const [reconnectKey, setReconnectKey] = useState(0);
   const [reconnecting, setReconnecting] = useState(false);
+  const [unavailable, setUnavailable] = useState<string | null>(null);
 
   const handleReconnect = useCallback(async () => {
     setReconnecting(true);
@@ -173,23 +187,47 @@ export function TerminalPanel({ terminalId: initialTerminalId, cwd, active = tru
       const res = await fetch("/api/terminal", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd }),
+        body: JSON.stringify(sessionTui && sessionId ? { sessionId } : { cwd }),
       });
+      if (res.status === 409) {
+        // The session's CLI is not running: a reattach cannot help until a
+        // message has started one.
+        setUnavailable("The session is not running. Send a message first.");
+        return;
+      }
       if (!res.ok) return;
       const { terminalId } = await res.json();
+      setUnavailable(null);
       onTerminalReplaced?.(currentTerminalId, terminalId);
       setCurrentTerminalId(terminalId);
       setReconnectKey((k) => k + 1);
     } finally {
       setReconnecting(false);
     }
-  }, [cwd, currentTerminalId, onTerminalReplaced]);
+  }, [cwd, sessionId, sessionTui, currentTerminalId, onTerminalReplaced]);
+
+  if (unavailable) {
+    return (
+      <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+        <span>{unavailable}</span>
+        <button
+          type="button"
+          onClick={handleReconnect}
+          disabled={reconnecting}
+          className="px-3 py-1.5 text-xs font-medium rounded-md bg-muted hover:bg-muted/80 transition-colors disabled:opacity-50"
+        >
+          {reconnecting ? "Reconnecting..." : "Retry"}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <TerminalPanelInner
       key={`${currentTerminalId}-${reconnectKey}`}
       terminalId={currentTerminalId}
       cwd={cwd}
+      sessionTui={sessionTui}
       active={active}
       onReconnect={handleReconnect}
       reconnecting={reconnecting}
@@ -202,7 +240,7 @@ interface InnerProps extends TerminalPanelProps {
   reconnecting: boolean;
 }
 
-function TerminalPanelInner({ terminalId, cwd: _cwd, active = true, onReconnect, reconnecting }: InnerProps) {
+function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active = true, onReconnect, reconnecting }: InnerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<GhosttyTerminal | null>(null);
   const fitRef = useRef<(() => void) | null>(null);
@@ -685,8 +723,11 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, active = true, onReconnect,
             fitRef.current?.();
           }
           // Queries inside the replay were answered when they were first
-          // produced; replying now would type the answer into the shell.
-          if (!wasReplay && queries > 0 && !ghosttyAnsweredDa1) {
+          // produced; replying now would type the answer into the shell. On a
+          // session TUI there is no client DA1 answer at all: the server
+          // answered the CLI's 7501 query, and a DA1 reply here would land in
+          // the CLI's input.
+          if (!sessionTui && !wasReplay && queries > 0 && !ghosttyAnsweredDa1) {
             for (let i = 0; i < queries; i++) sendData(DA1_RESPONSE);
           }
         };
@@ -746,7 +787,7 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, active = true, onReconnect,
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [terminalId, viewKey, settingsLoaded]);
+  }, [terminalId, viewKey, settingsLoaded, sessionTui]);
 
   const sendToTerminal = useCallback((data: string) => {
     const ws = wsRef.current;

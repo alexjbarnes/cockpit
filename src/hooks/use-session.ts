@@ -157,6 +157,8 @@ interface UseSessionReturn {
   retry: () => void;
   currentRuntime: "pty" | "stream";
   setRuntime: (runtime: "pty" | "stream") => void;
+  /** The CLI process is up, so its TUI can be attached in a tab. */
+  processAlive: boolean;
   notifications: SessionNotifications | null;
   setNotifications: (notifications: SessionNotifications | null) => void;
   restartSession: () => void;
@@ -178,6 +180,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   const [currentModel, setCurrentModel] = useState("sonnet");
   const [currentContextSize, setCurrentContextSize] = useState<ContextSize>(DEFAULT_CONTEXT_SIZE);
   const [currentRuntime, setCurrentRuntime] = useState<"pty" | "stream">("stream");
+  const [processAlive, setProcessAlive] = useState(false);
   const [notifications, setNotificationsState] = useState<SessionNotifications | null>(null);
   const [permissionMode, setPermissionModeState] = useState<SessionPermissionMode>("manual");
   const [appliedPermissionMode, setAppliedPermissionMode] = useState<SessionPermissionMode>("manual");
@@ -1111,6 +1114,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           if (msg.info.runtime) {
             setCurrentRuntime(msg.info.runtime);
           }
+          setProcessAlive(!!msg.info.processAlive);
           setNotificationsState(msg.info.notifications ?? null);
           break;
         }
@@ -1662,6 +1666,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
     retry,
     currentRuntime,
     setRuntime,
+    processAlive,
     notifications,
     setNotifications,
     restartSession,

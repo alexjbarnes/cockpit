@@ -356,6 +356,37 @@ export class PtyRuntime {
     return this.pid;
   }
 
+  /** Follow the raw PTY output, for a terminal view attached to this session.
+   *  The runtime stays the only owner of the process; the view is a second
+   *  consumer. Returns an unsubscribe, empty when there is no process. */
+  subscribeOutput(listener: (data: string) => void): () => void {
+    return this.pty?.subscribe(listener) ?? (() => {});
+  }
+
+  /** The raw stream so far, replayed when a terminal attaches. */
+  getOutputBuffer(): string {
+    return this.pty?.getBuffer() ?? "";
+  }
+
+  /** The PTY's size. The terminal's resize goes through here, and its detach
+   *  restores what it found. */
+  getOutputSize(): { cols: number; rows: number } {
+    return this.pty?.getSize() ?? { cols: 160, rows: 50 };
+  }
+
+  /** Raw keystrokes from the terminal. Deliberately not typed as user text:
+   *  the view sends whatever the CLI's own TUI expects. A view left open after
+   *  the process exited must be a no-op, not a throw. */
+  writeRaw(data: string): void {
+    if (!this.isAlive) return;
+    this.pty?.sendKey(data);
+  }
+
+  /** Put the PTY back at the size a terminal view found it at. */
+  restoreSize(cols: number, rows: number): void {
+    this.pty?.resize(cols, rows);
+  }
+
   /** Feed a raw chunk to the OSC 7501 scanner before anything strips it. The
    *  query is answered with the single 7501 reply; DA1, XTVERSION and DECRQM
    *  are deliberately left unanswered (see program-status.ts). */
@@ -670,8 +701,8 @@ export class PtyRuntime {
         this.emitApiError(
           dialog === NETWORK_DIALOG_TITLE
             ? "Your message was not sent. A sandboxed command is waiting on a network access request: answer its card, then send again."
-            : `Your message was not sent. The CLI is waiting on a dialog that has to be answered in the terminal: "${dialog}". ` +
-                "Stop the session to dismiss it, then send again.",
+            : `Your message was not sent. The CLI is waiting on a dialog that has to be answered in the Claude TUI tab: "${dialog}". ` +
+                "Open the Claude TUI tab in the session header and answer it there, or stop the session to dismiss it, then send again.",
           { keepScreen: true },
         );
         return;
@@ -985,7 +1016,7 @@ export class PtyRuntime {
     this.emit([
       {
         type: "system_message",
-        text: `The CLI is still showing its "${cleared}" dialog after ${MAX_PASSES} attempts to dismiss it. It has to be answered in the terminal.`,
+        text: `The CLI is still showing its "${cleared}" dialog after ${MAX_PASSES} attempts to dismiss it. It has to be answered in the Claude TUI tab.`,
       },
     ]);
   }
@@ -1822,7 +1853,7 @@ export class PtyRuntime {
           this.emit([
             {
               type: "system_message",
-              text: `The CLI is waiting on a dialog in the terminal${message ? `: ${message}` : ` (${type})`}. Answer it there; cockpit cannot.`,
+              text: `The CLI is waiting on a dialog in the Claude TUI tab${message ? `: ${message}` : ` (${type})`}. Answer it there; cockpit cannot.`,
             },
           ]);
           return;

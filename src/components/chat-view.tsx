@@ -18,7 +18,7 @@ import { pairQuestionBlocks, splitAtQuestion } from "@/lib/split-question-blocks
 import { turnStartAnchor } from "@/lib/turn-anchor";
 import { cn } from "@/lib/utils";
 import type { Provider } from "@/types";
-import { useShell, useShellSessionModel } from "./app-shell";
+import { useShell, useShellProcessAlive, useShellSessionModel } from "./app-shell";
 import { ConfigProposalCard } from "./chat/config-proposal-card";
 import { InputArea } from "./input-area";
 import { MessageBubble } from "./message-bubble";
@@ -111,6 +111,7 @@ export function ChatView({
     retry,
     currentRuntime,
     setRuntime,
+    processAlive,
     notifications,
     setNotifications,
     restartSession,
@@ -123,6 +124,8 @@ export function ChatView({
   const { setHeader, setBackgroundTasks, setInitData: setShellInitData, setRuntime: setShellRuntime } = useShell();
   // Header widgets (the usage indicator) follow this session's provider.
   useShellSessionModel(historyView ? undefined : currentModel);
+  // The header's Claude TUI button enables once the CLI can be attached.
+  useShellProcessAlive(historyView ? false : processAlive);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const [showScrollDown, setShowScrollDown] = useState(false);

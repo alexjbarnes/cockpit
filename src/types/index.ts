@@ -23,6 +23,9 @@ export interface SessionInfo {
   /** Claude is blocked on a TUI dialog that raised no hook request (OSC 7501).
    *  A real hook request is still surfaced by pendingRequestCount, which wins. */
   blocked?: { kind?: "permission" | "question" | "auth"; msg?: string };
+  /** The CLI process is up and its own TUI can be attached in a tab. Live
+   *  only: false while spawning, after an exit, and after a kill. */
+  processAlive?: boolean;
   /** What this session sends out when it finishes, asks, or waits for
    *  approval. Absent means silent, which is the default. */
   notifications?: SessionNotifications;

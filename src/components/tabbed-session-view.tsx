@@ -235,6 +235,8 @@ function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessi
               <TerminalPanel
                 terminalId={tab.terminalId}
                 cwd={liveCwd}
+                sessionId={sessionId}
+                sessionTui={tab.sessionTui}
                 active={activeTabId === tab.id}
                 onTerminalReplaced={tabs.replaceTerminalId}
               />
@@ -273,6 +275,8 @@ function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessi
               <TerminalPanel
                 terminalId={tab.terminalId}
                 cwd={liveCwd}
+                sessionId={sessionId}
+                sessionTui={tab.sessionTui}
                 active={splitTabId === tab.id}
                 onTerminalReplaced={tabs.replaceTerminalId}
               />
@@ -316,6 +320,8 @@ function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessi
             <TerminalPanel
               terminalId={tab.terminalId}
               cwd={liveCwd}
+              sessionId={sessionId}
+              sessionTui={tab.sessionTui}
               active={activeTabId === tab.id}
               onTerminalReplaced={tabs.replaceTerminalId}
             />

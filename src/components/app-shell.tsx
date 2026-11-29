@@ -1,6 +1,6 @@
 "use client";
 
-import { FolderTree, Terminal, X } from "lucide-react";
+import { FolderTree, Monitor, Terminal, X } from "lucide-react";
 import Image from "next/image";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, type ReactNode, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -51,7 +51,7 @@ export interface TabActions {
   openFile: (filePath: string) => void;
   openDiff: (filePath: string) => void;
   openChanges: () => void;
-  openTerminal?: (terminalId: string, label?: string) => void;
+  openTerminal?: (terminalId: string, label?: string, opts?: { sessionTui?: boolean }) => void;
 }
 
 interface ShellContextValue {
@@ -64,6 +64,9 @@ interface ShellContextValue {
   setSessionModel: (model: string | undefined) => void;
   runtime: "pty" | "stream";
   setRuntime: (runtime: "pty" | "stream") => void;
+  /** The open session's CLI process is up and its TUI can be attached. */
+  processAlive: boolean;
+  setProcessAlive: (alive: boolean) => void;
   backgroundTasks: BackgroundTask[];
   setBackgroundTasks: (tasks: BackgroundTask[]) => void;
   initData: InitData | null;
@@ -93,6 +96,8 @@ const ShellContext = createContext<ShellContextValue>({
   setSessionModel: () => {},
   runtime: "stream",
   setRuntime: () => {},
+  processAlive: false,
+  setProcessAlive: () => {},
   backgroundTasks: [],
   setBackgroundTasks: () => {},
   initData: null,
@@ -143,6 +148,15 @@ export function useShellSessionModel(model: string | undefined) {
     setSessionModel(model);
     return () => setSessionModel(undefined);
   }, [model, setSessionModel]);
+}
+
+/** Published by the active session view so the header's Claude TUI button
+ *  enables only once there is a process to attach to. */
+export function useShellProcessAlive(alive: boolean) {
+  const { setProcessAlive } = useShell();
+  useEffect(() => {
+    setProcessAlive(alive);
+  }, [alive, setProcessAlive]);
 }
 
 function EditableTitle({ title, onRename }: { title: string; onRename?: (name: string) => void }) {
@@ -222,6 +236,48 @@ function NewTerminalButton({ cwd }: { cwd: string }) {
   return (
     <Button variant="ghost" size="icon" onClick={handleClick} disabled={creating} title="New terminal (Ctrl+`)">
       <Terminal className="h-4 w-4" />
+    </Button>
+  );
+}
+
+/** Opens a tab on the session's own CLI, the fallback for dialogs cockpit has
+ *  no card for. Enabled only while the process is up; a 409 means it went away
+ *  between the info update and the click, which reads as "not running". */
+function ClaudeTuiButton({ sessionId }: { sessionId: string }) {
+  const { tabActions, processAlive, setProcessAlive } = useShell();
+  const [creating, setCreating] = useState(false);
+
+  const handleClick = useCallback(async () => {
+    if (!tabActions?.openTerminal) return;
+    setCreating(true);
+    try {
+      const res = await fetch("/api/terminal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId }),
+      });
+      if (res.status === 409) {
+        setProcessAlive(false);
+        return;
+      }
+      if (!res.ok) return;
+      const { terminalId } = await res.json();
+      tabActions.openTerminal(terminalId, "Claude TUI", { sessionTui: true });
+    } finally {
+      setCreating(false);
+    }
+  }, [sessionId, tabActions, setProcessAlive]);
+
+  return (
+    <Button
+      variant="ghost"
+      size="icon"
+      onClick={handleClick}
+      disabled={creating || !processAlive}
+      title={processAlive ? "Claude TUI" : "Send a message to start the session"}
+      data-testid="btn-claude-tui"
+    >
+      <Monitor className="h-4 w-4" />
     </Button>
   );
 }
@@ -320,6 +376,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [initData, setInitData] = useState<InitData | null>(null);
   const [sidebarSectionsMap, setSidebarSectionsMap] = useState<Map<string, SidebarSectionConfig>>(new Map());
   const [runtime, setRuntimeState] = useState<"pty" | "stream">("stream");
+  const [processAlive, setProcessAliveState] = useState(false);
   const [tabActions, setTabActionsState] = useState<TabActions | null>(null);
   // The page modal lives here rather than in the sidebar so anything in the
   // shell, including a session's context panel, can open a page in it.
@@ -378,6 +435,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     setRuntimeState(val);
   }, []);
 
+  const setProcessAlive = useCallback((val: boolean) => {
+    setProcessAliveState(val);
+  }, []);
+
   const setTabActions = useCallback((actions: TabActions | null) => {
     setTabActionsState(actions);
   }, []);
@@ -421,6 +482,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       setSessionModel,
       runtime,
       setRuntime,
+      processAlive,
+      setProcessAlive,
       backgroundTasks,
       setBackgroundTasks,
       initData,
@@ -444,6 +507,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       setSessionModel,
       runtime,
       setRuntime,
+      processAlive,
+      setProcessAlive,
       backgroundTasks,
       initData,
       sidebarSectionsMap,
@@ -506,6 +571,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                           <>
                             <SessionIssuesButton />
                             {cwd && <NewTerminalButton cwd={cwd} />}
+                            {runtime === "pty" && sessionId && <ClaudeTuiButton sessionId={sessionId} />}
                             <SearchButton />
                             {cwd && <BackgroundTasksButton tasks={backgroundTasks} />}
                           </>

@@ -74,6 +74,30 @@ class ClaudePtyProcess implements HarnessProcess {
     return this.runtime.getPid();
   }
 
+  attachTerminal(listener: (data: string) => void): () => void {
+    return this.runtime.subscribeOutput(listener);
+  }
+
+  getTerminalBuffer(): string {
+    return this.runtime.getOutputBuffer();
+  }
+
+  getTerminalSize(): { cols: number; rows: number } {
+    return this.runtime.getOutputSize();
+  }
+
+  writeTerminal(data: string): void {
+    this.runtime.writeRaw(data);
+  }
+
+  resizeTerminal(cols: number, rows: number): void {
+    this.runtime.resize(cols, rows);
+  }
+
+  restoreSize(cols: number, rows: number): void {
+    this.runtime.restoreSize(cols, rows);
+  }
+
   noteAgentEvidence(agentId: string): void {
     this.runtime.noteAgentEvidence(agentId);
   }
