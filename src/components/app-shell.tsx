@@ -64,6 +64,9 @@ interface ShellContextValue {
   setSessionModel: (model: string | undefined) => void;
   runtime: "pty" | "stream";
   setRuntime: (runtime: "pty" | "stream") => void;
+  /** The active session's CLI process is up and can be attached to. */
+  processAlive: boolean;
+  setProcessAlive: (alive: boolean) => void;
   backgroundTasks: BackgroundTask[];
   setBackgroundTasks: (tasks: BackgroundTask[]) => void;
   initData: InitData | null;
@@ -93,6 +96,8 @@ const ShellContext = createContext<ShellContextValue>({
   setSessionModel: () => {},
   runtime: "stream",
   setRuntime: () => {},
+  processAlive: false,
+  setProcessAlive: () => {},
   backgroundTasks: [],
   setBackgroundTasks: () => {},
   initData: null,
@@ -143,6 +148,16 @@ export function useShellSessionModel(model: string | undefined) {
     setSessionModel(model);
     return () => setSessionModel(undefined);
   }, [model, setSessionModel]);
+}
+
+/** Published by the active session view so the header's Claude TUI control
+ *  knows whether there is a live process to attach to. */
+export function useShellProcessAlive(alive: boolean) {
+  const { setProcessAlive } = useShell();
+  useEffect(() => {
+    setProcessAlive(alive);
+    return () => setProcessAlive(false);
+  }, [alive, setProcessAlive]);
 }
 
 function EditableTitle({ title, onRename }: { title: string; onRename?: (name: string) => void }) {
@@ -320,6 +335,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [initData, setInitData] = useState<InitData | null>(null);
   const [sidebarSectionsMap, setSidebarSectionsMap] = useState<Map<string, SidebarSectionConfig>>(new Map());
   const [runtime, setRuntimeState] = useState<"pty" | "stream">("stream");
+  const [processAlive, setProcessAlive] = useState(false);
   const [tabActions, setTabActionsState] = useState<TabActions | null>(null);
   // The page modal lives here rather than in the sidebar so anything in the
   // shell, including a session's context panel, can open a page in it.
@@ -421,6 +437,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       setSessionModel,
       runtime,
       setRuntime,
+      processAlive,
+      setProcessAlive,
       backgroundTasks,
       setBackgroundTasks,
       initData,
@@ -444,6 +462,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       setSessionModel,
       runtime,
       setRuntime,
+      processAlive,
       backgroundTasks,
       initData,
       sidebarSectionsMap,

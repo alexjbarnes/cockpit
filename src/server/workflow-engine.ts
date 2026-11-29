@@ -27,7 +27,9 @@ import { checkJobModel } from "./provider-catalog";
 import { releaseRunPorts, reserveRunPort } from "./run-ports";
 import type { SessionQuestionAnswer } from "./session-attention";
 import type { SessionManager } from "./session-manager";
+import { getSessionPrefs } from "./session-prefs";
 import { hasWorkflowSkill, repoSkillPath, userSkillPath, workflowSkillPath } from "./skills";
+import { CONTINUATION_PROMPT, turnState } from "./transcript";
 import {
   type AgentWork,
   agentWork,
@@ -592,6 +594,104 @@ export class WorkflowEngine {
     }
   }
 
+  /**
+   * Carry on a run a restart cut short, in the session that was working it.
+   * The continuation prompt is the only signal: `--resume` plus it makes the
+   * CLI repair its own cut-off tool call (never CLAUDE_CODE_RESUME_INTERRUPTED_TURN,
+   * which can re-run it), and a turn that ended with a background agent still
+   * working collects the agent's result instead of being closed.
+   */
+  private resume(live: Live, run: WorkflowRun, issue: Issue, project: Project, cwd: string): void {
+    const { work } = live;
+    const rule = work.rule;
+    const key = issue.key.toUpperCase();
+    const permission = rule.permission ?? "bypass";
+    const contextSize = rule.contextSize && rule.contextSize in CONTEXT_SIZES ? (rule.contextSize as ContextSize) : undefined;
+    const minutes = rule.maxDurationMinutes ?? DEFAULT_RUN_MINUTES;
+    logDiag(issue.key, "workflow:run-resume", {
+      runId: run.id,
+      restartCount: run.restartCount,
+      workStatus: work.workStatus,
+      skill: rule.skill,
+      cwd,
+    });
+
+    try {
+      trustDirectory(cwd);
+      const port = reserveRunPort(run.id);
+      startAgentRun<WorkflowRun>(this.sessionManager, {
+        log: { prefix: "workflow", fields: { issueKey: issue.key, workStatus: work.workStatus, runId: run.id } },
+        cwd,
+        sessionName: `[${issue.key}] ${rule.skill}`,
+        resumeSessionId: run.sessionId,
+        prompt: CONTINUATION_PROMPT,
+        session: {
+          bypassPermissions: permission === "bypass",
+          sandbox: { enabled: rule.sandbox === true },
+          runtime: rule.runtime,
+          workflowContext: {
+            projectId: project.id,
+            workStatus: work.workStatus,
+            skill: rule.skill,
+            runId: run.id,
+            issueKey: issue.key,
+            notifyProviders: rule.notifyProviders,
+          },
+          runEnv: { COCKPIT_RUN_PORT: String(port), COCKPIT_ISSUE_KEY: issue.key },
+        },
+        model: rule.model,
+        contextSize,
+        thinkingLevel: rule.thinkingLevel,
+        permissions:
+          permission === "bypass"
+            ? { kind: "bypass" }
+            : permission === "ask"
+              ? { kind: "ask" }
+              : {
+                  kind: "allowlist",
+                  allowedTools: [...new Set([...(rule.allowedTools ?? []), "Skill"])],
+                  mcpToolFilters: rule.mcpToolFilters,
+                  inboxTool: true,
+                },
+        mcpServers: permission === "allowlist" ? [...(rule.mcpServers ?? []), "cockpit-config"] : (rule.mcpServers ?? []),
+        keepServers: ["cockpit-config"],
+        maxDurationMinutes: minutes,
+        // The same record, not a new one: the run has been this run since it
+        // started, and its original startedAt and identity stay.
+        record: (session) => {
+          live.runtime = session.runtime;
+          return run;
+        },
+        save: saveWorkflowRun,
+        started: (resumed, settle) => {
+          live.record = resumed;
+          live.settle = settle;
+          saveWorkflowRun(resumed);
+        },
+        questions: {
+          asked: (_run, q) => this.onAsked(live, q),
+          closed: (_run, requestId) => live.asking.delete(requestId),
+          answered: (_run, answer) => this.onAnswered(live, answer),
+        },
+        idle: () => this.onIdle(live),
+        ended: (ended) => this.onEnded(live, ended),
+        released: () => this.release(key),
+        stopped: () => this.release(key),
+      });
+    } catch (err) {
+      releaseRunPorts(run.id);
+      this.live.delete(key);
+      const message = `The run could not be resumed: ${err instanceof Error ? err.message : String(err)}`;
+      run.status = "failure";
+      run.error = message;
+      run.completedAt = Date.now();
+      run.durationMs = run.completedAt - run.startedAt;
+      saveWorkflowRun(run);
+      this.flag(issue.key, work, message);
+      this.kick();
+    }
+  }
+
   private onAsked(live: Live, q: { requestId: string; input: string }): void {
     live.asking.set(q.requestId, { input: q.input, at: Date.now() });
     const issue = getIssue(live.issueKey);
@@ -860,39 +960,84 @@ export class WorkflowEngine {
   }
 
   /**
-   * Runs a restart cut short. Each is closed as failed and its issue is left
-   * where it is, so it waits for an agent again: an issue whose last run of
-   * that work was also cut short is held, in case it is what brings Cockpit
-   * down.
+   * Runs a restart cut short. When the session's transcript shows the turn was
+   * still under way (or was waiting on a background agent), the same run is
+   * carried on in the same session instead; only a run with nothing to resume
+   * is closed as failed and its issue left to wait for an agent again. A run
+   * resumed once and cut short again is closed and held: something about it
+   * brings Cockpit down.
    */
   private recover(): void {
     for (const run of loadUnfinishedRuns()) {
+      const issue = getIssue(run.issueKey);
+      const workflow = issue ? workflowForProjectId(issue.projectId) : undefined;
+      const work =
+        workflow && run.workStatus
+          ? agentWork(workflow).find((w) => w.workStatus === run.workStatus && w.rule.skill === run.skill)
+          : undefined;
+      if (!issue || !work || !holds(work, issue.status)) {
+        this.closeCutShort(run);
+        continue;
+      }
+      const project = loadProjects().find((p) => p.id === issue.projectId);
+      const resumable = !!project && !!run.sessionId && !!getSessionPrefs(run.sessionId) && turnState(run.sessionId, run.cwd) !== "none";
+      if (resumable && project) {
+        const restartCount = (run.restartCount ?? 0) + 1;
+        run.restartCount = restartCount;
+        if (restartCount >= 2) {
+          this.closeCutShort(run);
+          this.flag(issue.key, work, "Cockpit restarted twice while an agent was working on this. Run it again when you are ready.", {
+            actor: this.runActor(run),
+            runId: run.id,
+          });
+          continue;
+        }
+        // Saved before the resume so a crash during it still counts.
+        saveWorkflowRun(run);
+        const live: Live = {
+          issueKey: issue.key,
+          projectId: issue.projectId,
+          work,
+          runId: run.id,
+          record: run,
+          nudged: false,
+          asking: new Map(),
+        };
+        this.live.set(issue.key.toUpperCase(), live);
+        this.resume(live, run, issue, project, run.cwd);
+        continue;
+      }
+      // Nothing to carry on: today's failure-and-retry path.
       const before = run.workStatus ? runsOf(run.issueKey, run.workStatus, run.skill).filter((r) => r.id !== run.id) : [];
       const repeat = before.at(-1)?.error === RESTART_ERROR;
-      run.status = "failure";
-      run.error = RESTART_ERROR;
-      run.completedAt = Date.now();
-      run.durationMs = run.completedAt - run.startedAt;
-      saveWorkflowRun(run);
-      const issue = getIssue(run.issueKey);
-      if (!issue || !run.workStatus) continue;
-      const workflow = workflowForProjectId(issue.projectId);
-      const work = workflow && agentWork(workflow).find((w) => w.workStatus === run.workStatus && w.rule.skill === run.skill);
-      if (!work || !holds(work, issue.status)) continue;
+      this.closeCutShort(run);
       if (repeat) {
-        const actor: IssueActor = {
-          kind: "workflow",
-          workStatus: run.workStatus,
-          skill: run.skill,
-          runId: run.id,
-          sessionId: run.sessionId,
-        };
         this.flag(issue.key, work, "Cockpit restarted twice while an agent was working on this. Run it again when you are ready.", {
-          actor,
+          actor: this.runActor(run),
           runId: run.id,
         });
       }
     }
+  }
+
+  /** The actor a cut-short run's own session writes as. */
+  private runActor(run: WorkflowRun): IssueActor {
+    return {
+      kind: "workflow",
+      workStatus: run.workStatus,
+      skill: run.skill,
+      runId: run.id,
+      sessionId: run.sessionId,
+    };
+  }
+
+  /** Close a run the restart cut short, as a failure the issue can be retried from. */
+  private closeCutShort(run: WorkflowRun): void {
+    run.status = "failure";
+    run.error = RESTART_ERROR;
+    run.completedAt = Date.now();
+    run.durationMs = run.completedAt - run.startedAt;
+    saveWorkflowRun(run);
   }
 
   /** The run on an issue right now, if there is one. */

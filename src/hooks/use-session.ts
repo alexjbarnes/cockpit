@@ -116,6 +116,8 @@ interface UseSessionReturn {
   backgroundTasks: BackgroundTask[];
   /** Claude's own state from the CLI's OSC 7501 reports. */
   programStatus: ProgramStatusSnapshot;
+  /** The CLI process is up and can be attached to in the Claude TUI tab. */
+  processAlive: boolean;
   btw: BtwState | null;
   promptHistory: string[];
   /** promptHistory plus prompts from other sessions, for the composer's
@@ -203,6 +205,9 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   // through its hook row instead.
   const clearedTaskIdsRef = useRef<Set<string>>(new Set());
   const [programStatus, setProgramStatus] = useState<ProgramStatusSnapshot>({ root: null, children: [] });
+  // The CLI process is up and attachable. Set by the server once the spawn is
+  // ready; false again on exit, kill, or a page that arrives before the spawn.
+  const [processAlive, setProcessAlive] = useState(false);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const [promptHistory, setPromptHistory] = useState<string[]>([]);
   const [suggestionHistory, setSuggestionHistory] = useState<string[]>([]);
@@ -1111,6 +1116,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           if (msg.info.runtime) {
             setCurrentRuntime(msg.info.runtime);
           }
+          setProcessAlive(msg.info.processAlive === true);
           setNotificationsState(msg.info.notifications ?? null);
           break;
         }
@@ -1635,6 +1641,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
     queuePaused,
     backgroundTasks,
     programStatus,
+    processAlive,
     btw,
     promptHistory,
     suggestionHistory,

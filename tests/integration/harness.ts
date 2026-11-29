@@ -11,7 +11,7 @@
 //
 // stopHarness() tears everything down and removes the tmpdir.
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { randomBytes, scryptSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -36,6 +36,11 @@ export interface Harness {
   cockpitToken: string;
   configDir: string;
   claudeDir: string;
+  /** Kill the server and every CLI it spawned, then start a new one on a new
+   *  port with the same config dirs and the same mock API. The mock keeps its
+   *  script and request log. `cockpitPort`/`cockpitUrl` follow the new server;
+   *  the auth cookie is per origin, so callers re-add it for the new port. */
+  restart(): Promise<void>;
   /** Tear down server, mock, and tmpdir. */
   stop(): Promise<void>;
 }
@@ -133,19 +138,23 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
 
   const cockpitPort = await getFreePort();
   const cockpitToken = uuidv4();
+  const runtime = opts.runtime ?? "pty";
+  const claudeBin = opts.claudeBin ?? process.env.CLAUDE_BIN ?? "claude";
+  const spawnFor = (port: number) =>
+    spawnCockpit({
+      cockpitPort: port,
+      cockpitToken,
+      configDir,
+      claudeDir,
+      runtime,
+      claudeBin,
+      openRouterBaseUrl: opts.openRouterViaMock ? `http://127.0.0.1:${mock.port}` : undefined,
+      zenBaseUrl: opts.zenViaMock ? `http://127.0.0.1:${mock.port}/v1` : undefined,
+      groqBaseUrl: opts.groqViaMock ? `http://127.0.0.1:${mock.port}/v1` : undefined,
+      deepseekBaseUrl: opts.deepseekViaMock ? `http://127.0.0.1:${mock.port}` : undefined,
+    });
 
-  const proc = spawnCockpit({
-    cockpitPort,
-    cockpitToken,
-    configDir,
-    claudeDir,
-    runtime: opts.runtime ?? "pty",
-    claudeBin: opts.claudeBin ?? process.env.CLAUDE_BIN ?? "claude",
-    openRouterBaseUrl: opts.openRouterViaMock ? `http://127.0.0.1:${mock.port}` : undefined,
-    zenBaseUrl: opts.zenViaMock ? `http://127.0.0.1:${mock.port}/v1` : undefined,
-    groqBaseUrl: opts.groqViaMock ? `http://127.0.0.1:${mock.port}/v1` : undefined,
-    deepseekBaseUrl: opts.deepseekViaMock ? `http://127.0.0.1:${mock.port}` : undefined,
-  });
+  let proc = spawnFor(cockpitPort);
   if (process.env.COCKPIT_IT_DEBUG === "1") captureCockpitLogs(proc);
 
   // Track this cockpit's process group so the exit hook can reap it if stop()
@@ -155,7 +164,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
 
   await waitForCockpitReady(cockpitPort);
 
-  return {
+  const harness: Harness = {
     mock,
     cockpitPort,
     cockpitUrl: `http://127.0.0.1:${cockpitPort}`,
@@ -168,6 +177,17 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
       config.projects = { ...(config.projects ?? {}), [path.resolve(dir)]: { hasTrustDialogAccepted: true } };
       writeFileSync(file, JSON.stringify(config, null, 2));
     },
+    async restart() {
+      if (proc.pid) activeGroups.delete(proc.pid);
+      await killProcessTree(proc);
+      const port = await getFreePort();
+      proc = spawnFor(port);
+      if (process.env.COCKPIT_IT_DEBUG === "1") captureCockpitLogs(proc);
+      if (proc.pid) activeGroups.add(proc.pid);
+      harness.cockpitPort = port;
+      harness.cockpitUrl = `http://127.0.0.1:${port}`;
+      await waitForCockpitReady(port);
+    },
     async stop() {
       if (proc.pid) activeGroups.delete(proc.pid);
       await stopProcess(proc);
@@ -179,6 +199,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
       }
     },
   };
+  return harness;
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -513,6 +534,72 @@ async function stopProcess(proc: ChildProcess): Promise<void> {
       }
     }, 3_000);
   });
+}
+
+/**
+ * Kill a cockpit server and everything it started, as a crash would. The
+ * server's own process group is not enough: node-pty puts every CLI in a new
+ * session with its own process group, so a group kill of the server alone
+ * leaves the CLI running and writing the transcript. Descendants are killed
+ * first, each with its own group, then the server.
+ */
+async function killProcessTree(proc: ChildProcess): Promise<void> {
+  const pid = proc.pid;
+  if (!pid) return;
+  for (const child of descendants(pid).reverse()) {
+    try {
+      process.kill(-child, "SIGKILL");
+    } catch {
+      // not a group leader
+    }
+    try {
+      process.kill(child, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+  if (proc.exitCode != null) return;
+  await new Promise<void>((resolve) => {
+    proc.once("exit", () => resolve());
+    setTimeout(resolve, 3_000);
+  });
+}
+
+/** Every process below `root`, parents before children. */
+function descendants(root: number): number[] {
+  let table = "";
+  try {
+    table = execFileSync("ps", ["-eo", "pid=,ppid="], { encoding: "utf-8" });
+  } catch {
+    return [];
+  }
+  const children = new Map<number, number[]>();
+  for (const line of table.split("\n")) {
+    const [pidText, ppidText] = line.trim().split(/\s+/);
+    const pid = Number(pidText);
+    const ppid = Number(ppidText);
+    if (!Number.isFinite(pid) || !Number.isFinite(ppid)) continue;
+    const list = children.get(ppid) ?? [];
+    list.push(pid);
+    children.set(ppid, list);
+  }
+  const found: number[] = [];
+  const queue = [...(children.get(root) ?? [])];
+  while (queue.length > 0) {
+    const next = queue.shift() as number;
+    found.push(next);
+    queue.push(...(children.get(next) ?? []));
+  }
+  return found;
 }
 
 // ──────────────────────────────────────────────────────────────────────

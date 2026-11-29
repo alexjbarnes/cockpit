@@ -44,6 +44,10 @@ interface TranscriptEntry {
   cwd?: string;
   timestamp?: string;
   isMeta?: boolean;
+  /** Written by a background agent, not the main thread: not a turn boundary. */
+  isSidechain?: boolean;
+  /** On a system/turn_duration record: agents still running when it ended. */
+  pendingBackgroundAgentCount?: number;
   /** Set on the user message Claude Code writes when it compacts a previous
    *  context: the summary is not a prompt the user typed. */
   isCompactSummary?: boolean;
@@ -206,6 +210,151 @@ export function parseTaskNotification(entry: TranscriptEntry): TaskNotification 
     durationMs,
     at,
   };
+}
+
+/** What a restart left a session's turn in. */
+export type TurnState = "interrupted" | "waiting" | "none";
+
+/**
+ * Typed into a restored session whose turn a restart cut short. `--resume`
+ * plus this prompt makes the CLI write the missing tool result itself and
+ * carry on; the alternative, CLAUDE_CODE_RESUME_INTERRUPTED_TURN, rebuilds the
+ * original request and can re-run an interrupted side-effecting tool call.
+ */
+export const CONTINUATION_PROMPT = "Continue from where you left off.";
+
+/**
+ * Visit a file's lines newest first, without the chat-line filter
+ * `readChatLinesBefore` applies: turn records (`system/turn_duration`) are not
+ * chat lines, and they are exactly what this scan looks for. Reads backwards
+ * in growing chunks and stops as soon as `visit` returns true. A partial line
+ * at the append end is visited and fails to parse, which is harmless.
+ */
+function scanRawLinesBackwards(filePath: string, visit: (line: string) => boolean): void {
+  const fd = openSync(filePath, "r");
+  try {
+    let cursor = fstatSync(fd).size;
+    let pending = Buffer.alloc(0);
+    let chunkSize = INITIAL_CHUNK_SIZE;
+    while (cursor > 0) {
+      const readSize = Math.min(chunkSize, cursor);
+      cursor -= readSize;
+      const chunk = Buffer.alloc(readSize);
+      readSync(fd, chunk, 0, readSize, cursor);
+      pending = Buffer.concat([chunk, pending]);
+      let lineEnd = pending.length;
+      while (lineEnd > 0) {
+        const newline = pending.lastIndexOf(0x0a, lineEnd - 1);
+        if (newline === -1) break;
+        const line = pending
+          .subarray(newline + 1, lineEnd)
+          .toString("utf-8")
+          .replace(/\r$/, "");
+        if (visit(line)) return;
+        lineEnd = newline;
+      }
+      pending = pending.subarray(0, lineEnd);
+      chunkSize = Math.min(chunkSize * 2, MAX_CHUNK_SIZE);
+    }
+    if (pending.length > 0) visit(pending.toString("utf-8").replace(/\r$/, ""));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Whether a restart left the session mid-turn, and how it should be brought
+ * back. Read from the raw transcript, in file order, newest first:
+ *
+ * - A conversation line newer than the newest `turn_duration` means a user
+ *   turn was under way when the process went: `interrupted`. A task
+ *   notification is background evidence, not a user turn, and assistant,
+ *   progress and sidechain entries belong to background agents, so none of
+ *   them count as that line.
+ * - Otherwise the newest turn ended. If it ended with a background agent
+ *   still running, or a task notification arrived after it, the result is
+ *   waiting to be collected: `waiting`.
+ * - Anything else, including a missing transcript, is `none`.
+ *
+ * Scanning newest first makes the ordering exact and cheap: the first
+ * conversation line met is newer than any turn_duration not yet seen, and the
+ * first turn_duration met is the newest.
+ */
+export function turnState(cliSessionId: string, cwd: string): TurnState {
+  const filePath = getTranscriptPath(cliSessionId, cwd);
+  if (!existsSync(filePath)) return "none";
+  let sawConversation = false;
+  let sawNotification = false;
+  let state: TurnState | null = null;
+  try {
+    scanRawLinesBackwards(filePath, (line) => {
+      let entry: TranscriptEntry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        return false;
+      }
+      if (entry.type === "system" && entry.subtype === "turn_duration") {
+        const pending = finiteNumber(entry.pendingBackgroundAgentCount) ?? 0;
+        state = pending > 0 || sawNotification ? "waiting" : "none";
+        return true;
+      }
+      if (parseTaskNotification(entry)) {
+        sawNotification = true;
+        return false;
+      }
+      // Tool results are user entries too. The compact summary is CLI-written,
+      // and a sidechain or meta entry is not a prompt anyone sent.
+      if (entry.type === "user" && entry.message && !entry.isSidechain && !entry.isMeta && !entry.isCompactSummary) {
+        sawConversation = true;
+        state = "interrupted";
+        return true;
+      }
+      return false;
+    });
+  } catch {
+    return "none";
+  }
+  return state ?? (sawConversation ? "interrupted" : "none");
+}
+
+/**
+ * The newest assistant text in the transcript, for a run that is being
+ * resumed: its pre-restart message may be the only one this process's stream
+ * will ever see, and reaching an idle without any text would otherwise look
+ * like a turn that never completed. Null when the window has none.
+ */
+export function readLastAssistantText(cliSessionId: string, cwd: string): string | null {
+  const filePath = getTranscriptPath(cliSessionId, cwd);
+  if (!existsSync(filePath)) return null;
+  let found: string | null = null;
+  try {
+    scanRawLinesBackwards(filePath, (line) => {
+      let entry: TranscriptEntry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        return false;
+      }
+      if (entry.type !== "assistant" || !entry.message) return false;
+      const content = entry.message.content;
+      let text = "";
+      if (typeof content === "string") text = content;
+      else if (Array.isArray(content)) {
+        text = content
+          .filter((b) => b.type === "text" && typeof b.text === "string")
+          .map((b) => b.text)
+          .join("\n");
+      }
+      text = text.trim();
+      if (!text) return false;
+      found = text;
+      return true;
+    });
+  } catch {
+    return null;
+  }
+  return found;
 }
 
 /**
