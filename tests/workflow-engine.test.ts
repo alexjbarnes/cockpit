@@ -11,6 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/server/transcript", () => ({
   countTranscriptMessages: vi.fn(() => 0),
+  turnState: vi.fn(() => "none"),
+  readLastAssistantText: vi.fn(() => null),
+  CONTINUATION_PROMPT: "Continue from where you left off.",
 }));
 
 vi.mock("@/server/inbox", async (importOriginal) => {
@@ -35,6 +38,8 @@ import { setDefaults } from "@/server/defaults";
 import { addInboxMessage } from "@/server/inbox";
 import { applyIssueUpdate, applyProjectUpdate, buildIssue, buildProject, getIssue, saveIssue, saveProject } from "@/server/issue-storage";
 import { emitSessionQuestionAnswered } from "@/server/session-attention";
+import { setSessionPrefs } from "@/server/session-prefs";
+import { turnState } from "@/server/transcript";
 import { buildRunPrompt, WORKFLOW_MAX_WORK_RUNS, WorkflowEngine } from "@/server/workflow-engine";
 import {
   agentWork,
@@ -135,6 +140,7 @@ async function settle(): Promise<void> {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(turnState).mockReturnValue("none");
   trusted.length = 0;
   modelCheck.result = { ok: true };
   dir = mkdtempSync(path.join(tmpdir(), "cockpit-engine-"));
@@ -970,6 +976,67 @@ describe("after a restart", () => {
       attention: { reason: expect.stringContaining("restarted twice") },
     });
     expect(sm.sessions).toHaveLength(0);
+  });
+
+  /** A leftover run whose session is still restorable, since prefs are what
+   *  a resume needs (the fake session manager does not write them itself). */
+  function resumable(issue: Issue, id: string, over: Partial<WorkflowRun> = {}): { sessionId: string; startedAt: number } {
+    const session = sm.createSession(repo, "run", {});
+    setSessionPrefs(session.id, { name: "run" });
+    const startedAt = Date.now() - 5000;
+    leftover(issue, id, startedAt, { sessionId: session.id, ...over });
+    return { sessionId: session.id, startedAt };
+  }
+
+  it("carries on a run whose turn the restart interrupted, in the same session and record", () => {
+    setup();
+    const issue = makeIssue("Refining");
+    const { sessionId, startedAt } = resumable(issue, "cut");
+    vi.mocked(turnState).mockReturnValue("interrupted");
+
+    engine.start();
+
+    expect(sm.resumeForRun).toHaveBeenCalledWith(
+      sessionId,
+      repo,
+      expect.objectContaining({ workflowContext: expect.objectContaining({ issueKey: issue.key }) }),
+    );
+    // The same record, still running, counted once, and not retried.
+    const runs = loadWorkflowRuns(issue.key);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject({ id: "cut", status: "running", startedAt, restartCount: 1 });
+    expect(engine.liveRun(issue.key)?.id).toBe("cut");
+    // The continuation prompt, not the prompt a fresh run would get.
+    expect(sm.get(sessionId).messages).toEqual(["Continue from where you left off."]);
+    expect(sm.sessions).toHaveLength(1);
+  });
+
+  it("does not resume a second time: it closes the run and flags attention", () => {
+    setup();
+    const issue = makeIssue("Refining");
+    resumable(issue, "cut", { restartCount: 1 });
+    vi.mocked(turnState).mockReturnValue("interrupted");
+
+    engine.start();
+
+    expect(sm.resumeForRun).not.toHaveBeenCalled();
+    expect(loadWorkflowRuns(issue.key)).toMatchObject([
+      { id: "cut", status: "failure", restartCount: 2, error: expect.stringContaining("restarted") },
+    ]);
+    expect(getIssue(issue.key)?.attention?.reason).toContain("restarted twice");
+  });
+
+  it("continues a run that was waiting on a background agent", () => {
+    setup();
+    const issue = makeIssue("Refining");
+    const { sessionId, startedAt } = resumable(issue, "wait");
+    vi.mocked(turnState).mockReturnValue("waiting");
+
+    engine.start();
+
+    expect(sm.resumeForRun).toHaveBeenCalledWith(sessionId, repo, expect.anything());
+    expect(sm.get(sessionId).messages).toEqual(["Continue from where you left off."]);
+    expect(loadWorkflowRuns(issue.key)).toMatchObject([{ id: "wait", status: "running", startedAt, restartCount: 1 }]);
   });
 
   it("closes the run and leaves alone an issue that has gone or moved on, or a run from before workflows ran skills", () => {

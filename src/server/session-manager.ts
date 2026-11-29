@@ -72,6 +72,7 @@ import { findChainForCliSession, getSessionPrefs, type SessionRuntime, setSessio
 import { getCockpitMcp } from "./singleton";
 import { createStreamState, processEvents, type StreamState } from "./stream-processor";
 import {
+  CONTINUATION_PROMPT,
   findSessionCwd,
   invalidateGlobalPromptHistory,
   loadGlobalPromptHistory,
@@ -83,6 +84,7 @@ import {
   sumTranscriptUsage,
   type TaskNotification,
   transcriptExists,
+  turnState,
 } from "./transcript";
 
 export type { SessionRuntime };
@@ -3428,6 +3430,19 @@ Additional Cockpit rules beyond the CLI's defaults:
     const willResume = transcriptExists(session.cliSessionId, session.info.cwd);
     this.log(sessionId, `spawning CLI process (resume=${willResume}, model=${session.info.model || "sonnet"}, runtime=${session.runtime})`);
 
+    // A restored session whose last turn a restart cut short is sent the
+    // continuation prompt as its first message, which is what makes the CLI
+    // repair the orphaned tool call itself. A session that merely ended with
+    // background work pending is spawned idle: the pending result is collected
+    // by the user's next message (or a workflow's continuation prompt).
+    let initialText = text;
+    let continuing = false;
+    if (!text && willResume && turnState(session.cliSessionId, session.info.cwd) === "interrupted") {
+      initialText = CONTINUATION_PROMPT;
+      continuing = true;
+      this.log(sessionId, "restored session was mid-turn: continuing it");
+    }
+
     const resolved = resolveProviderModel(session.info.model ?? "sonnet");
 
     // A provider-qualified model that no longer resolves has been delisted, or
@@ -3577,7 +3592,7 @@ Additional Cockpit rules beyond the CLI's defaults:
       modelSlots: session.modelSlots,
       appendSystemPrompt,
       mcpConfigPath,
-      text,
+      text: initialText,
       images,
       documents,
       reminderText: reminder,
@@ -3617,10 +3632,13 @@ Additional Cockpit rules beyond the CLI's defaults:
         session.spawning = false;
         this.log(sessionId, "CLI ready");
         // A handle killed while it was starting is not the session's process
-        // any more, and must not report the replacement alive.
+        // any more, and must not report the replacement alive. Attachable only
+        // now the PTY exists.
         if (session.harnessProcess !== handle) return;
         this.setProcessAlive(session, sessionId, true);
+        // A Claude TUI tab attached to the old process moves to this one.
         session.emitter.emit("spawn", sessionId);
+        if (continuing) this.emitSystem(session, sessionId, "Cockpit restarted; continuing the unfinished turn.");
       })
       .catch((err: unknown) => {
         session.spawning = false;
@@ -3689,6 +3707,7 @@ Additional Cockpit rules beyond the CLI's defaults:
         session.harnessProcess = null;
         session.spawning = false;
         session.streamingSnapshot = null;
+        // Nothing can be attached to a process that is gone.
         this.setProcessAlive(session, sessionId, false);
         // The process's background work died with it, and the runtime clears
         // its own set without an event (a late exit must not zero a newer

@@ -16,7 +16,7 @@ import { INBOX_TOOL_NAME, isMcpToolAllowed, isToolAllowed } from "./run-permissi
 import { onSessionQuestionAnswered, onSessionRequestResolved, type SessionQuestionAnswer } from "./session-attention";
 import type { SessionManager } from "./session-manager";
 import type { SessionRuntime } from "./session-prefs";
-import { countTranscriptMessages } from "./transcript";
+import { countTranscriptMessages, readLastAssistantText } from "./transcript";
 
 export type AgentRunStatus = "running" | "success" | "failure" | "timeout" | "stopped";
 
@@ -140,7 +140,12 @@ export function startAgentRun<R extends AgentRunRecord>(
   spec.started?.(run, settle);
 
   const toolTracker = new Map<string, JobRunToolUse>();
-  let lastAssistantText = "";
+  // A resumed run's pre-restart message is already in the transcript, and this
+  // process's stream will never replay it. Without it, a turn that ends (or is
+  // cut short again) before writing a new one would be failed as "no assistant
+  // message", which is the signature of a genuinely empty run, not this.
+  let lastAssistantText = resumed && spec.resumeSessionId ? (readLastAssistantText(spec.resumeSessionId, spec.cwd) ?? "") : "";
+  if (lastAssistantText) jlog("resume-seeded-text", { textLen: lastAssistantText.length });
   const enabledServers = new Set(spec.mcpServers);
   const keptServers = new Set(spec.keepServers ?? []);
   // Background subagents outlive the turn that launched them. If the turn

@@ -64,7 +64,7 @@ interface ShellContextValue {
   setSessionModel: (model: string | undefined) => void;
   runtime: "pty" | "stream";
   setRuntime: (runtime: "pty" | "stream") => void;
-  /** The open session's CLI process is up and its TUI can be attached. */
+  /** The active session's CLI process is up and can be attached to. */
   processAlive: boolean;
   setProcessAlive: (alive: boolean) => void;
   backgroundTasks: BackgroundTask[];
@@ -150,12 +150,13 @@ export function useShellSessionModel(model: string | undefined) {
   }, [model, setSessionModel]);
 }
 
-/** Published by the active session view so the header's Claude TUI button
- *  enables only once there is a process to attach to. */
+/** Published by the active session view so the header's Claude TUI control
+ *  knows whether there is a live process to attach to. */
 export function useShellProcessAlive(alive: boolean) {
   const { setProcessAlive } = useShell();
   useEffect(() => {
     setProcessAlive(alive);
+    return () => setProcessAlive(false);
   }, [alive, setProcessAlive]);
 }
 
@@ -376,7 +377,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [initData, setInitData] = useState<InitData | null>(null);
   const [sidebarSectionsMap, setSidebarSectionsMap] = useState<Map<string, SidebarSectionConfig>>(new Map());
   const [runtime, setRuntimeState] = useState<"pty" | "stream">("stream");
-  const [processAlive, setProcessAliveState] = useState(false);
+  const [processAlive, setProcessAlive] = useState(false);
   const [tabActions, setTabActionsState] = useState<TabActions | null>(null);
   // The page modal lives here rather than in the sidebar so anything in the
   // shell, including a session's context panel, can open a page in it.
@@ -433,10 +434,6 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const setRuntime = useCallback((val: "pty" | "stream") => {
     setRuntimeState(val);
-  }, []);
-
-  const setProcessAlive = useCallback((val: boolean) => {
-    setProcessAliveState(val);
   }, []);
 
   const setTabActions = useCallback((actions: TabActions | null) => {

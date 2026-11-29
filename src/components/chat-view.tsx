@@ -122,9 +122,9 @@ export function ChatView({
   const { settings } = useSettings();
   const router = useRouter();
   const { setHeader, setBackgroundTasks, setInitData: setShellInitData, setRuntime: setShellRuntime } = useShell();
-  // Header widgets (the usage indicator) follow this session's provider.
+  // Header widgets (the usage indicator) follow this session's provider, and
+  // the Claude TUI control follows whether its process is attachable.
   useShellSessionModel(historyView ? undefined : currentModel);
-  // The header's Claude TUI button enables once the CLI can be attached.
   useShellProcessAlive(historyView ? false : processAlive);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
