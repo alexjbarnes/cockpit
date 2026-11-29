@@ -1113,11 +1113,15 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
           task: {
             taskId: event.taskInfo.taskId,
             toolUseId: event.taskInfo.toolUseId,
-            status: isProgress ? "running" : (event.taskInfo.status as "running" | "completed"),
+            status: event.taskInfo.status === "progress" ? "running" : event.taskInfo.status,
             title: isProgress ? undefined : event.taskInfo.title || event.taskInfo.description,
             description: event.taskInfo.description,
-            activity: isProgress ? event.taskInfo.description : undefined,
+            // "" clears the row's current tool on the client; an omitted field
+            // leaves it alone (JSON drops undefined).
+            activity: isProgress ? event.taskInfo.description : event.taskInfo.activity,
             summary: event.taskInfo.summary,
+            startedAt: event.taskInfo.startedAt,
+            lastActivityAt: event.taskInfo.lastActivityAt,
           },
         });
       }

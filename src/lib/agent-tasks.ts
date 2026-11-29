@@ -122,20 +122,32 @@ export function deriveAgentTasks(messages: ChatMessage[], hookTasks: BackgroundT
     const hook = hookById.get(key) ?? hookById.get(tool.id);
     // The CLI's own report wins outright when there is one: it is the only
     // source that knows an agent is still working after the turn that
-    // launched it ended. Without it, a synchronous agent is finished when its
-    // tool use is, while an async one completes its tool use at launch and so
-    // is judged by whether the session is still working.
-    const finished = hook ? hook.status === "completed" : asyncLaunch ? !sessionActive : tool.status === "done";
+    // launched it ended, and it is the only source that can say "failed" (a
+    // launch the CLI reported that never started). Without it, a synchronous
+    // agent is finished when its tool use is, while an async one completes
+    // its tool use at launch and so is judged by whether the session is still
+    // working.
+    const status: BackgroundTask["status"] = hook
+      ? hook.status
+      : asyncLaunch
+        ? sessionActive
+          ? "running"
+          : "completed"
+        : tool.status === "done"
+          ? "completed"
+          : "running";
 
     const description = str(input.description) ?? str(input.prompt) ?? hook?.description ?? "Agent";
     derived.push({
       taskId: key,
       toolUseId: key,
-      status: finished ? "completed" : "running",
+      status,
       title: str(input.subagent_type) ?? hook?.title ?? "Agent",
       description: description.length > 200 ? `${description.slice(0, 200)}…` : description,
       activity: hook?.activity,
       summary: hook?.summary,
+      startedAt: hook?.startedAt,
+      lastActivityAt: hook?.lastActivityAt,
     });
   }
 

@@ -788,8 +788,12 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
                       status: msg.task.status,
                       title: t.title || msg.task.title,
                       description: msg.task.description || t.description,
-                      activity: msg.task.activity || t.activity,
-                      summary: msg.task.summary || t.summary,
+                      // Presence, not truthiness: "" is the current tool
+                      // clearing, while an absent field says nothing.
+                      activity: "activity" in msg.task ? msg.task.activity || undefined : t.activity,
+                      summary: msg.task.summary !== undefined ? msg.task.summary : t.summary,
+                      startedAt: msg.task.startedAt ?? t.startedAt,
+                      lastActivityAt: msg.task.lastActivityAt ?? t.lastActivityAt,
                     }
                   : t,
               );
@@ -807,11 +811,30 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
         case "session:task_sync": {
           // The CLI's own view of what is in flight, so it replaces the list
           // rather than merging: an id it omits is genuinely finished. Recent
-          // completions are kept so a result does not vanish mid-read.
+          // completions are kept so a result does not vanish mid-read. The
+          // sync carries no activity or timing, so those are carried over from
+          // the row it replaces: otherwise every Stop (which carries a sync)
+          // would blank the tool an agent is in the middle of running.
           setHookTasks((prev) => {
             const synced = new Set(msg.tasks.map((t) => t.taskId));
-            const keptCompletions = prev.filter((t) => t.status === "completed" && !synced.has(t.taskId));
-            return [...msg.tasks, ...keptCompletions];
+            // A sync is authoritative for what is running, never for an
+            // outcome: a completed or failed row is kept even when the sync
+            // omits it or still lists it running.
+            const terminal = (t: BackgroundTask) => t.status === "completed" || t.status === "failed";
+            const keptFinished = prev.filter((t) => terminal(t) && !synced.has(t.taskId));
+            const merged = msg.tasks.map((task) => {
+              const held = prev.find((t) => t.taskId === task.taskId);
+              if (!held) return task;
+              return {
+                ...task,
+                status: terminal(held) ? held.status : task.status,
+                activity: task.activity ?? held.activity,
+                summary: task.summary ?? held.summary,
+                startedAt: task.startedAt ?? held.startedAt,
+                lastActivityAt: task.lastActivityAt ?? held.lastActivityAt,
+              };
+            });
+            return [...merged, ...keptFinished];
           });
           break;
         }

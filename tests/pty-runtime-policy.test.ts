@@ -762,6 +762,335 @@ describe("a Bash call asking to leave the sandbox", () => {
   });
 });
 
+// Phase 2 of CK-103: tool hooks carry the child's agent_id, so each agent's
+// row can show the tool it is running without waiting for another
+// background_tasks list — including a nested agent or one whose SubagentStart
+// was missed. An async launch that never produces any evidence is failed
+// rather than spinning forever.
+describe("child agent activity", () => {
+  type Handler = Record<string, (p: Record<string, unknown>) => unknown>;
+
+  function handlerFor(runtime: PtyRuntime): Handler {
+    return (runtime as never as { buildHandler(): Handler }).buildHandler();
+  }
+
+  function agentUpdates(events: ParsedEvent[], agentId?: string) {
+    return events
+      .filter((e) => e.type === "task_update" && !!e.taskInfo)
+      .map((e) => e.taskInfo as NonNullable<ParsedEvent["taskInfo"]>)
+      .filter((t) => !agentId || t.taskId === agentId);
+  }
+
+  const counts = (events: ParsedEvent[]) =>
+    events.filter((e) => e.type === "system_message" && e.text?.startsWith("__agents::")).map((e) => e.text);
+
+  const launchPayload = (agentId: string, description = "Check the thing") => ({
+    hook_event_name: "PostToolUse",
+    tool_name: "Agent",
+    tool_input: { description, prompt: "do the thing", subagent_type: "Explore" },
+    tool_use_id: "toolu_launch",
+    tool_response: { status: "async_launched", agentId, description, prompt: "do the thing" },
+  });
+
+  it("a new agent id on a tool hook adds a running row with the tool it runs", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1", agent_id: "agent-1" });
+
+    expect(agentUpdates(events, "agent-1")).toMatchObject([
+      {
+        taskId: "agent-1",
+        toolUseId: "agent-1",
+        status: "running",
+        title: "Agent",
+        description: "Subagent running",
+        activity: "Bash",
+      },
+    ]);
+    expect(agentUpdates(events, "agent-1")[0].startedAt).toEqual(expect.any(Number));
+    expect(agentUpdates(events, "agent-1")[0].lastActivityAt).toEqual(expect.any(Number));
+    expect(runtime.getRunningTaskIds()).toEqual(["agent-1"]);
+    expect(counts(events)).toEqual(["__agents::1"]);
+  });
+
+  it("PostToolUse clears the current tool and a second call replaces it", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1", agent_id: "agent-1" });
+    const afterPre = agentUpdates(events, "agent-1").at(-1) as NonNullable<ParsedEvent["taskInfo"]>;
+    handler.onPostToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1", agent_id: "agent-1" });
+    const afterPost = agentUpdates(events, "agent-1").at(-1) as NonNullable<ParsedEvent["taskInfo"]>;
+    expect(afterPost.activity).toBe("");
+    expect(afterPost.lastActivityAt).toBeGreaterThanOrEqual(afterPre.lastActivityAt as number);
+
+    handler.onPreToolUse({ tool_name: "Read", tool_input: { file_path: "/x" }, tool_use_id: "toolu_2", agent_id: "agent-1" });
+    expect(agentUpdates(events, "agent-1").at(-1)?.activity).toBe("Read");
+    expect(agentUpdates(events, "agent-1").at(-1)?.startedAt).toBe(afterPre.startedAt);
+    // The row was already there, so the count is reported once.
+    expect(counts(events)).toEqual(["__agents::1"]);
+  });
+
+  it("a failed tool call clears the current tool too", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "make" }, tool_use_id: "toolu_1", agent_id: "agent-1" });
+    handler.onPostToolUseFailure({ tool_name: "Bash", tool_input: { command: "make" }, tool_use_id: "toolu_1", agent_id: "agent-1" });
+    expect(agentUpdates(events, "agent-1").at(-1)?.activity).toBe("");
+  });
+
+  it("a hook without an agent id changes no agent row", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1" });
+    handler.onPostToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1" });
+
+    expect(agentUpdates(events)).toHaveLength(0);
+    expect(runtime.getRunningTaskIds()).toEqual([]);
+  });
+
+  it("does not take an agent id equal to the session id for a child", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onPreToolUse({
+      session_id: "s-policy-test",
+      agent_id: "s-policy-test",
+      tool_name: "Bash",
+      tool_input: { command: "ls" },
+      tool_use_id: "toolu_1",
+    });
+
+    expect(agentUpdates(events)).toHaveLength(0);
+    expect(runtime.getRunningTaskIds()).toEqual([]);
+  });
+
+  it("prunes an agent the CLI no longer lists, and a later tool hook adds it back", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onPreToolUse({ tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_1", agent_id: "agent-gone" });
+    expect(runtime.getRunningTaskIds()).toEqual(["agent-gone"]);
+
+    // The authoritative list no longer names it, so its runtime state goes.
+    handler.onStop({ background_tasks: [] });
+    expect(runtime.getRunningTaskIds()).toEqual([]);
+
+    // A late stop for the pruned id is the unknown-internal-agent case.
+    events.length = 0;
+    handler.onSubagentStop({ agent_id: "agent-gone", last_assistant_message: "late" });
+    expect(agentUpdates(events, "agent-gone")).toHaveLength(0);
+
+    // A tool hook for it again is the missed/resumed start: a row comes back.
+    events.length = 0;
+    handler.onPreToolUse({ tool_name: "Read", tool_input: { file_path: "/x" }, tool_use_id: "toolu_2", agent_id: "agent-gone" });
+    expect(agentUpdates(events, "agent-gone").at(-1)).toMatchObject({ status: "running", activity: "Read" });
+    expect(runtime.getRunningTaskIds()).toEqual(["agent-gone"]);
+  });
+
+  it("SubagentStart seeds the agent type and start time", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onSubagentStart({ agent_id: "agent-1", agent_type: "general-purpose" });
+
+    const [row] = agentUpdates(events, "agent-1");
+    expect(row).toMatchObject({ status: "running", title: "general-purpose", description: "general-purpose" });
+    expect(row.startedAt).toEqual(expect.any(Number));
+    expect(row.startedAt).toBe(row.lastActivityAt);
+  });
+
+  it("a SubagentStop updates the summary and last activity but does not complete the row", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onSubagentStart({ agent_id: "agent-1", agent_type: "Explore" });
+    events.length = 0;
+    handler.onSubagentStop({ agent_id: "agent-1", agent_type: "Explore", last_assistant_message: "found it" });
+
+    const updates = agentUpdates(events, "agent-1");
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.every((u) => u.status === "running")).toBe(true);
+    expect(updates.at(-1)).toMatchObject({ status: "running", summary: "found it", activity: "" });
+  });
+
+  it("ignores a stop for an id that never started here", () => {
+    const { runtime, events } = makeRuntime("manual");
+    const handler = handlerFor(runtime);
+
+    handler.onSubagentStop({ agent_id: "internal-x", last_assistant_message: "internal" });
+
+    expect(agentUpdates(events, "internal-x")).toHaveLength(0);
+  });
+
+  describe("a launch that never starts", () => {
+    async function started() {
+      const { runtime, events } = makeRuntime("manual");
+      await runtime.start();
+      const feed = (chunk: string) => ptyState.last?.opts.onData?.(chunk);
+      return { runtime, events, handler: handlerFor(runtime), feed };
+    }
+
+    it("becomes a failed row after the window, with the launch's description", async () => {
+      const { runtime, events, handler } = await started();
+      try {
+        vi.useFakeTimers();
+        handler.onPostToolUse(launchPayload("agent-never"));
+
+        vi.advanceTimersByTime(29_999);
+        expect(agentUpdates(events, "agent-never")).toHaveLength(0);
+        expect(runtime.getRunningTaskIds()).toEqual([]);
+
+        vi.advanceTimersByTime(1);
+        expect(agentUpdates(events, "agent-never")).toMatchObject([
+          {
+            status: "failed",
+            description: "Check the thing",
+            summary: "The CLI reported this agent's launch but it never started.",
+          },
+        ]);
+        expect(runtime.getRunningTaskIds()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("is cleared by a SubagentStart, a tool hook, an OSC child record or noteAgentEvidence", async () => {
+      vi.useFakeTimers();
+      try {
+        for (const evidence of ["start", "tool", "osc", "notification", "stop"] as const) {
+          const { runtime, events, handler, feed } = await started();
+          handler.onPostToolUse(launchPayload(`agent-${evidence}`));
+          if (evidence === "start") handler.onSubagentStart({ agent_id: "agent-start", agent_type: "Explore" });
+          if (evidence === "tool") {
+            handler.onPreToolUse({ tool_name: "Bash", tool_input: {}, tool_use_id: "t", agent_id: "agent-tool" });
+          }
+          if (evidence === "osc") feed(`\x1b]7501;id=agent-osc:state=working\x07`);
+          if (evidence === "notification") runtime.noteAgentEvidence("agent-notification");
+          if (evidence === "stop") handler.onSubagentStop({ agent_id: "agent-stop", last_assistant_message: "done" });
+
+          vi.advanceTimersByTime(30_000);
+          expect(
+            agentUpdates(events).filter((t) => t.status === "failed"),
+            `${evidence} should clear the launch expectation`,
+          ).toHaveLength(0);
+          await runtime.kill();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("is not armed when the agent is already running", async () => {
+      const { events, handler } = await started();
+      try {
+        vi.useFakeTimers();
+        handler.onSubagentStart({ agent_id: "agent-early", agent_type: "Explore" });
+        handler.onPostToolUse(launchPayload("agent-early"));
+        vi.advanceTimersByTime(30_000);
+        expect(agentUpdates(events).filter((t) => t.status === "failed")).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("is cleared by the CLI's background_tasks list naming it running", async () => {
+      // A missed SubagentStart with the agent still thinking: the only trace
+      // before its first tool is the parent Stop's own list. That list is
+      // proof it started, so the window must not fail it.
+      const { runtime, events, handler } = await started();
+      try {
+        vi.useFakeTimers();
+        handler.onPostToolUse(launchPayload("agent-listed"));
+        handler.onStop({
+          background_tasks: [{ id: "agent-listed", status: "running", agent_type: "Explore", description: "listed" }],
+        });
+        expect(runtime.getRunningTaskIds()).toEqual(["agent-listed"]);
+
+        vi.advanceTimersByTime(30_000);
+        expect(agentUpdates(events).filter((t) => t.status === "failed")).toHaveLength(0);
+        expect(runtime.getRunningTaskIds()).toEqual(["agent-listed"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("puts the launch description on a row whose start carried none", async () => {
+      const { events, handler } = await started();
+      handler.onSubagentStart({ agent_id: "agent-early", agent_type: "Explore" });
+      events.length = 0;
+      handler.onPostToolUse(launchPayload("agent-early", "Review the README"));
+      expect(agentUpdates(events, "agent-early").at(-1)?.description).toBe("Review the README");
+    });
+
+    it("arms nothing for a response that is not an async launch", async () => {
+      const { events, handler } = await started();
+      try {
+        vi.useFakeTimers();
+        handler.onPostToolUse({ ...launchPayload("x"), tool_response: "no agent metadata here" });
+        handler.onPostToolUse({ ...launchPayload("x"), tool_response: { status: "async_launched" } });
+        // A synchronous agent's report can quote "agentId: ..." in its text.
+        handler.onPostToolUse({
+          ...launchPayload("x"),
+          tool_response: "The file mentions agentId: not-a-launch in this example.",
+        });
+        // An object with an id but not the launch status is a normal result.
+        handler.onPostToolUse({
+          ...launchPayload("x"),
+          tool_response: { status: "completed", agentId: "not-a-launch" },
+        });
+        vi.advanceTimersByTime(30_000);
+        expect(agentUpdates(events).filter((t) => t.status === "failed")).toHaveLength(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("falls back to the launch text when the response is a string", async () => {
+      const { events, handler } = await started();
+      try {
+        vi.useFakeTimers();
+        handler.onPostToolUse({
+          ...launchPayload("x"),
+          tool_response: "Async agent launched successfully.\nagentId: agent-from-text",
+        });
+        vi.advanceTimersByTime(30_000);
+        expect(agentUpdates(events, "agent-from-text").at(-1)?.status).toBe("failed");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("clears its timer on interrupt, kill and a natural exit", async () => {
+      vi.useFakeTimers();
+      try {
+        for (const end of ["interrupt", "kill", "exit"] as const) {
+          const { runtime, events, handler } = await started();
+          const launches = (runtime as never as { agentLaunches: Map<string, unknown> }).agentLaunches;
+          handler.onPostToolUse(launchPayload(`agent-${end}`));
+          expect(launches.size, "the launch should be pending").toBe(1);
+          if (end === "interrupt") runtime.interrupt();
+          else if (end === "kill") await runtime.kill();
+          else ptyState.last?.opts.onExit?.({ exitCode: 0 });
+          // Proves the expectation itself went, not just that the exit guard
+          // kept a leaked timer quiet.
+          expect(launches.size, `${end} should clear the expectation`).toBe(0);
+          vi.advanceTimersByTime(30_000);
+          expect(
+            agentUpdates(events).filter((t) => t.status === "failed"),
+            `${end} should clear the timer`,
+          ).toHaveLength(0);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+});
+
 describe("OSC 7501 program status", () => {
   type Internals = {
     ptyOutputBuffer: string;

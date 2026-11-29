@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
-import { withoutEmptyBackgroundTasks } from "@/lib/agent-tasks";
+import { agentIdFromOutput, isAsyncLaunchOutput, withoutEmptyBackgroundTasks } from "@/lib/agent-tasks";
 import {
   createProgramStatusScanner,
   PROGRAM_STATUS_QUERY_REPLY,
@@ -89,6 +89,23 @@ const NETWORK_DIALOG_TITLE = "Network request outside of sandbox";
 /** Ceiling on tool calls remembered between PreToolUse and PostToolUse, so a
  *  call that never finishes (interrupted mid-tool) cannot pile up. */
 const MAX_TOOL_CALLS_TRACKED = 200;
+/** How long an async launch the CLI reported may go without any trace — no
+ *  SubagentStart, tool hook, OSC child record or task notification — before
+ *  its row is failed instead of spinning forever. */
+const LAUNCH_START_TIMEOUT_MS = 30_000;
+/** The failure a launch gets when the CLI reported success but nothing ever
+ *  started under that id. */
+const LAUNCH_NEVER_STARTED_SUMMARY = "The CLI reported this agent's launch but it never started.";
+
+/** What the runtime knows about a child agent, from the moment its start hook
+ *  arrives (or its first tool hook, if the start was missed). */
+interface AgentRuntimeEntry {
+  startedAt: number;
+  lastActivityAt: number;
+  tool?: string;
+  agentType?: string;
+  description?: string;
+}
 
 function stringOrEmpty(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -179,7 +196,16 @@ export class PtyRuntime {
   /** Tool calls between their PreToolUse and their PostToolUse, by
    *  tool_use_id. A PermissionRequest names no id of its own, so this is how
    *  one is tied to its call (callAwaitingPermission). */
-  private readonly toolCallsInFlight = new Map<string, { tool: string; input: string }>();
+  private readonly toolCallsInFlight = new Map<string, { tool: string; input: string; agentId?: string }>();
+  /** Each child agent's current tool and timing, keyed by the CLI's agent id.
+   *  A tool hook is the only thing that carries live work, and a nested or
+   *  missed SubagentStart still names its agent here, so this is the source
+   *  the task rows update from. */
+  private readonly agentRuntime = new Map<string, AgentRuntimeEntry>();
+  /** Async launches the CLI has reported but which have shown no trace yet,
+   *  by agent id. The timer is cleared by the first evidence; if it fires
+   *  with none, the row is failed rather than spinning forever. */
+  private readonly agentLaunches = new Map<string, { timer: ReturnType<typeof setTimeout>; description?: string }>();
   /** Synthetic requests for TUI-only dialogs (see onNotification), by id:
    *  answered with keystrokes into the PTY, not through the hook response
    *  channel. A network dialog also carries the host it asks about. */
@@ -319,6 +345,10 @@ export class PtyRuntime {
         continue;
       }
       if (!this.programStatus.apply(event.report)) continue;
+      // A child record is proof the agent exists, even if its start hook never
+      // arrived, so it clears a launch expectation instead of letting the
+      // "never started" timer fail a row for a working agent.
+      if (event.report.id) this.noteAgentEvidence(event.report.id);
       const snapshot = this.programStatus.snapshot();
       const signature = programStatusSignature(snapshot);
       if (signature === this.programStatusSignature) continue;
@@ -421,6 +451,11 @@ export class PtyRuntime {
         // and a late exit from a replaced process must not clear the new one.
         this.clearProgramStatus({ emit: false });
         this.stopHeldWatch();
+        // Nothing the process reported can still start now, and its timers
+        // must not outlive it.
+        this.clearLaunchExpectations();
+        this.agentRuntime.clear();
+        this.runningTasks.clear();
         this.opts.onExit(info);
         this.cleanup().catch(() => {});
       },
@@ -849,6 +884,9 @@ export class PtyRuntime {
     // retyping the message they interrupted would restart it behind their back.
     this.sendEpoch++;
     this.dialogEpoch++;
+    // A launch still inside its start window is no longer expected: the user
+    // has ended the turn that reported it.
+    this.clearLaunchExpectations();
     this.pty.sendKey("\x1b");
     for (const [, pending] of this.pendingPermissions) {
       pending.resolve({ behavior: "deny", message: "interrupted" });
@@ -948,7 +986,9 @@ export class PtyRuntime {
     // its program status no longer means anything.
     this.clearProgramStatus();
     this.toolCallsInFlight.clear();
-    this.runningTasks.clear();
+    this.clearLaunchExpectations();
+    this.agentRuntime.clear();
+    this.clearRunningTasks();
     this.turnInProgress = false;
     this.heldMidTurn = [];
     this.stopHeldWatch();
@@ -972,7 +1012,19 @@ export class PtyRuntime {
     }
     const before = this.runningTasks.size;
     this.runningTasks.clear();
-    for (const id of running) this.runningTasks.add(id);
+    for (const id of running) {
+      this.runningTasks.add(id);
+      // The CLI naming an id as running is the strongest evidence that a
+      // launch did start, even when its SubagentStart was missed and it has
+      // not made a tool call yet: never let the start window fail it.
+      this.takeLaunchExpectation(id);
+    }
+    // The runtime's per-agent state follows the same set: an id the CLI no
+    // longer lists is not something a later stop or activity update should
+    // claim still exists. A tool hook for it re-adds it (the missed start).
+    for (const id of [...this.agentRuntime.keys()]) {
+      if (!this.runningTasks.has(id)) this.agentRuntime.delete(id);
+    }
     logDiag(this.opts.sessionId, "pty:background-tasks", { running: [...running], listed: raw.length, source: "hook" });
     this.reportRunningTasks(before);
   }
@@ -990,6 +1042,196 @@ export class PtyRuntime {
   private reportRunningTasks(previous: number): void {
     if (this.runningTasks.size === previous) return;
     this.emit([{ type: "system_message", text: `__agents::${this.runningTasks.size}` }]);
+  }
+
+  /** Forget the running set, reporting the count so the sidebar and the
+   *  `__agents::` gate do not keep work that is no longer there. `kill` and
+   *  `interrupt` use this too; both end the work the set described. */
+  clearRunningTasks(): void {
+    const before = this.runningTasks.size;
+    this.runningTasks.clear();
+    this.reportRunningTasks(before);
+  }
+
+  /** Every running agent is gone (the CLI's `agents_killed` record names no
+   *  ids in 2.1.326). A later tool hook re-adds a resumed one as running. */
+  markAgentsKilled(): void {
+    this.clearLaunchExpectations();
+    this.agentRuntime.clear();
+    this.clearRunningTasks();
+  }
+
+  /** The child an agent id names, or undefined for the main thread. The base
+   *  hook schema omits `agent_id` there; a payload that sets it to the session
+   *  id is the main thread reporting under both names. */
+  private childAgentId(payload: Record<string, unknown>): string | undefined {
+    const agentId = stringOrEmpty(payload.agent_id);
+    if (!agentId || agentId === stringOrEmpty(payload.session_id)) return undefined;
+    return agentId;
+  }
+
+  /**
+   * Record what a child agent is doing and emit its running row.
+   *
+   * A hook for an id the runtime has not seen is the missed-start case: the
+   * agent (often one launched by another agent) is working, so it is added to
+   * the running set here rather than waiting for a start hook that will not
+   * come. Only a present `agent_id` reaches this.
+   */
+  private reportAgentActivity(
+    agentId: string,
+    patch: {
+      tool?: string;
+      activity?: string;
+      agentType?: string;
+      description?: string;
+      startedAt?: number;
+      lastActivityAt?: number;
+      summary?: string;
+    },
+  ): void {
+    // Any report is evidence the agent exists; it clears a launch expectation
+    // and contributes the description the Agent tool's launch carried.
+    const expectedDescription = this.takeLaunchExpectation(agentId);
+    const now = Date.now();
+    let entry = this.agentRuntime.get(agentId);
+    if (!entry) {
+      entry = { startedAt: patch.startedAt ?? now, lastActivityAt: patch.lastActivityAt ?? now };
+      this.agentRuntime.set(agentId, entry);
+    }
+    if (patch.startedAt !== undefined) entry.startedAt = patch.startedAt;
+    if (patch.lastActivityAt !== undefined) entry.lastActivityAt = patch.lastActivityAt;
+    if (patch.agentType !== undefined) entry.agentType = patch.agentType;
+    if (patch.description !== undefined) entry.description = patch.description;
+    else if (expectedDescription && !entry.description) entry.description = expectedDescription;
+    if ("tool" in patch) entry.tool = patch.tool;
+
+    const before = this.runningTasks.size;
+    this.runningTasks.add(agentId);
+    this.reportRunningTasks(before);
+
+    const taskInfo: NonNullable<ParsedEvent["taskInfo"]> = {
+      taskId: agentId,
+      toolUseId: agentId,
+      status: "running",
+      title: entry.agentType || "Agent",
+      description: entry.description || entry.agentType || "Subagent running",
+      startedAt: entry.startedAt,
+      lastActivityAt: entry.lastActivityAt,
+    };
+    if ("activity" in patch) taskInfo.activity = patch.activity;
+    if (patch.summary !== undefined) taskInfo.summary = patch.summary;
+    this.emit([{ type: "task_update", taskInfo }]);
+  }
+
+  /**
+   * Evidence that an agent id exists, for a launch the CLI reported whose
+   * start was missed. The transcript watcher calls this for each task
+   * notification (Phase 3); the hooks and OSC child records call it here.
+   */
+  noteAgentEvidence(agentId: string): void {
+    if (agentId) this.takeLaunchExpectation(agentId);
+  }
+
+  /** Stop expecting `agentId` to start, returning the description its launch
+   *  carried. Undefined means it was not armed. */
+  private takeLaunchExpectation(agentId: string): string | undefined {
+    const expectation = this.agentLaunches.get(agentId);
+    if (!expectation) return undefined;
+    clearTimeout(expectation.timer);
+    this.agentLaunches.delete(agentId);
+    const entry = this.agentRuntime.get(agentId);
+    if (expectation.description && entry && !entry.description) entry.description = expectation.description;
+    return expectation.description;
+  }
+
+  private clearLaunchExpectations(): void {
+    for (const expectation of this.agentLaunches.values()) clearTimeout(expectation.timer);
+    this.agentLaunches.clear();
+  }
+
+  /** An `Agent` tool's result object in CLI 2.1.326 is the async launch's
+   *  metadata, not the old "Async agent launched" text; a string result is
+   *  the older shape and still parses. */
+  private readAgentLaunch(response: unknown): { agentId: string; description?: string } | undefined {
+    if (response && typeof response === "object" && !Array.isArray(response)) {
+      const launch = response as Record<string, unknown>;
+      // A synchronous Agent's result is an object too, and its text can
+      // mention an agentId; only the async launch shape is a launch.
+      if (stringOrEmpty(launch.status) !== "async_launched") return undefined;
+      const agentId = stringOrEmpty(launch.agentId);
+      if (agentId) return { agentId, description: stringOrEmpty(launch.description) || undefined };
+    }
+    // The older string shape only counts when it is a launch result, not an
+    // agent report that happens to quote an id.
+    if (typeof response === "string" && isAsyncLaunchOutput(response)) {
+      const agentId = agentIdFromOutput(response);
+      if (agentId) return { agentId };
+    }
+    return undefined;
+  }
+
+  /**
+   * The Agent tool returned, so the CLI says this agent launched. Normally its
+   * SubagentStart has already arrived, in which case there is nothing to
+   * expect. If it has not, arm a window: anything that proves the agent exists
+   * clears it, and a window that expires with no trace means the launch was
+   * reported but never happened.
+   */
+  private noteAgentLaunch(payload: Record<string, unknown>): void {
+    if (payload.tool_name !== "Agent") return;
+    const launch = this.readAgentLaunch(payload.tool_response);
+    if (!launch) return;
+    const { agentId, description } = launch;
+    const existing = this.agentRuntime.get(agentId);
+    if (existing || this.runningTasks.has(agentId)) {
+      // The start beat the launch's return. The description is still worth
+      // putting on a row that does not have one yet: SubagentStart carries no
+      // description, so without this the row only gets it at its first tool.
+      this.takeLaunchExpectation(agentId);
+      if (description && !existing?.description) {
+        this.reportAgentActivity(agentId, { description, lastActivityAt: Date.now() });
+      }
+      return;
+    }
+    const pending = this.agentLaunches.get(agentId);
+    if (pending) {
+      if (description) pending.description = description;
+      return;
+    }
+    const timer = setTimeout(() => this.failNeverStartedLaunch(agentId), LAUNCH_START_TIMEOUT_MS);
+    this.agentLaunches.set(agentId, { timer, description });
+    logDiag(this.opts.sessionId, "pty:agent-launch-pending", { agentId, description: description ?? null });
+  }
+
+  /** The window closed with no hook, tool, OSC child or notification: the CLI
+   *  reported a launch that never happened. Say so instead of spinning. */
+  private failNeverStartedLaunch(agentId: string): void {
+    const expectation = this.agentLaunches.get(agentId);
+    if (!expectation) return;
+    this.agentLaunches.delete(agentId);
+    // A list that names it running wins over a window that was armed before
+    // that list arrived.
+    if (this.exited || !this.pty || this.runningTasks.has(agentId)) return;
+    const before = this.runningTasks.size;
+    this.runningTasks.delete(agentId);
+    this.agentRuntime.delete(agentId);
+    this.reportRunningTasks(before);
+    logDiag(this.opts.sessionId, "pty:agent-launch-never-started", { agentId });
+    this.emit([
+      {
+        type: "task_update",
+        taskInfo: {
+          taskId: agentId,
+          toolUseId: agentId,
+          status: "failed",
+          title: "Agent",
+          description: expectation.description || "Agent",
+          summary: LAUNCH_NEVER_STARTED_SUMMARY,
+          lastActivityAt: Date.now(),
+        },
+      },
+    ]);
   }
 
   /**
@@ -1164,6 +1406,12 @@ export class PtyRuntime {
           events = events.filter((e) => !(e.type === "system_message" && e.text === "__tool_use_start"));
         }
         this.emit(events);
+        // Read after the status gate: this hook's own arrival must not change
+        // whether the gate sees background work still running.
+        const agentId = this.childAgentId(payload);
+        if (agentId) {
+          this.reportAgentActivity(agentId, { tool: toolName, activity: toolName, lastActivityAt: Date.now() });
+        }
         return this.sandboxEscapeAsk(toolName, payload.tool_input);
       },
       onPostToolUse: (payload) => {
@@ -1175,6 +1423,13 @@ export class PtyRuntime {
         logDiag(this.opts.sessionId, "hook:PostToolUse", { tool: toolName, toolUseId });
         console.log(`[pty-runtime] PostToolUse: tool=${toolName} cli_session=${cliSession} tool_use_id=${toolUseId}`);
         this.settleToolCall(payload);
+        const agentId = this.childAgentId(payload);
+        if (agentId) {
+          // "" clears the row's current-tool line; an omitted activity would
+          // leave the last tool showing after it finished.
+          this.reportAgentActivity(agentId, { tool: undefined, activity: "", lastActivityAt: Date.now() });
+        }
+        this.noteAgentLaunch(payload);
         this.emit(translateHookEvent("PostToolUse", payload));
       },
       // Fires as the CLI starts (and on resume, /clear and compaction). It is
@@ -1191,6 +1446,10 @@ export class PtyRuntime {
           isTimeout: payload.is_timeout === true,
         });
         this.settleToolCall(payload);
+        const agentId = this.childAgentId(payload);
+        if (agentId) {
+          this.reportAgentActivity(agentId, { tool: undefined, activity: "", lastActivityAt: Date.now() });
+        }
         this.emit(translateHookEvent("PostToolUseFailure", payload));
       },
       onPermissionDenied: (payload) => {
@@ -1363,13 +1622,21 @@ export class PtyRuntime {
         console.log(`[pty-runtime] SubagentStart full payload keys: ${Object.keys(payload).join(", ")}`);
         // Optimistic: the first authoritative list arrives with the parent's
         // Stop, and waiting for it would leave the indicator dark while an
-        // agent was plainly launching.
-        const startedAgent = stringOrEmpty(payload.agent_id);
-        const beforeStart = this.runningTasks.size;
-        if (startedAgent) this.runningTasks.add(startedAgent);
-        this.reportRunningTasks(beforeStart);
+        // agent was plainly launching. The row carries the agent type and the
+        // start time; its description, when the start hook has none, comes
+        // from the Agent tool's launch result (see noteAgentLaunch).
+        const startedAgent = this.childAgentId(payload);
+        if (startedAgent) {
+          const existing = this.agentRuntime.get(startedAgent);
+          const now = Date.now();
+          this.reportAgentActivity(startedAgent, {
+            lastActivityAt: now,
+            ...(existing ? {} : { startedAt: now }),
+            agentType: agentType === "unknown" ? undefined : agentType,
+            description: stringOrEmpty(payload.description) || undefined,
+          });
+        }
         logDiag(this.opts.sessionId, "pty:subagent-start", { agentId: startedAgent || null, running: this.runningTasks.size });
-        this.emit(translateHookEvent("SubagentStart", payload));
       },
       onSubagentStop: (payload) => {
         this.cancelErrorDebounce();
@@ -1379,20 +1646,36 @@ export class PtyRuntime {
         const agentType = typeof payload.agent_type === "string" ? payload.agent_type : "unknown";
         console.log(`[pty-runtime] SubagentStop: cli_session=${cliSession} tool_use_id=${toolUseId} type=${agentType}`);
         console.log(`[pty-runtime] SubagentStop full payload keys: ${Object.keys(payload).join(", ")}`);
-        // The stop itself decides nothing: it fires ~90ms after the start while
-        // this very payload's background_tasks still reports the agent running,
-        // and stops also arrive for ids that never started here. Only the list
-        // counts. An empty list here is not final either: it can arrive while
-        // the agents it belongs to are still working, and treating it as "all
+        // The stop itself completes nothing: it fires ~90ms after the start
+        // while this very payload's background_tasks still reports the agent
+        // running, and stops also arrive for ids that never started here. It
+        // is still the last direct word from the agent, so its summary and
+        // last activity update the row. The translator would mark it complete,
+        // so its per-id update is dropped and replaced here, where the known
+        // ids are in scope.
+        const stoppedAgent = this.childAgentId(payload);
+        const expected = !!stoppedAgent && this.agentLaunches.has(stoppedAgent);
+        const known = !!stoppedAgent && (expected || this.agentRuntime.has(stoppedAgent) || this.runningTasks.has(stoppedAgent));
+        if (stoppedAgent && known) {
+          const lastMessage = typeof payload.last_assistant_message === "string" ? payload.last_assistant_message : "";
+          this.reportAgentActivity(stoppedAgent, {
+            tool: undefined,
+            activity: "",
+            lastActivityAt: Date.now(),
+            summary: lastMessage.slice(0, 500) || undefined,
+          });
+        }
+        // An empty list here is not final either: it can arrive while the
+        // agents it belongs to are still working, and treating it as "all
         // done" wiped the set a returning page depends on.
         const tasksPayload = withoutEmptyBackgroundTasks(payload);
         this.syncRunningTasks(tasksPayload);
         logDiag(this.opts.sessionId, "pty:subagent-stop", {
-          agentId: stringOrEmpty(payload.agent_id) || null,
+          agentId: stoppedAgent || null,
           running: this.runningTasks.size,
           hadList: Array.isArray(payload.background_tasks),
         });
-        this.emit(translateHookEvent("SubagentStop", tasksPayload));
+        this.emit(translateHookEvent("SubagentStop", tasksPayload).filter((e) => e.type !== "task_update"));
       },
       onPreCompact: (payload) => {
         this.cancelErrorDebounce();
@@ -1601,7 +1884,11 @@ export class PtyRuntime {
   private noteToolCall(payload: Record<string, unknown>, tool: string): void {
     const id = stringOrEmpty(payload.tool_use_id);
     if (!id) return;
-    this.toolCallsInFlight.set(id, { tool, input: JSON.stringify(payload.tool_input ?? null) });
+    this.toolCallsInFlight.set(id, {
+      tool,
+      input: JSON.stringify(payload.tool_input ?? null),
+      agentId: this.childAgentId(payload),
+    });
     if (this.toolCallsInFlight.size > MAX_TOOL_CALLS_TRACKED) {
       const oldest = this.toolCallsInFlight.keys().next().value;
       if (oldest !== undefined) this.toolCallsInFlight.delete(oldest);

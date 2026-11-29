@@ -63,6 +63,26 @@ describe("deriveAgentTasks", () => {
     ]);
   });
 
+  it("keeps a failed hook row failed when it matches the launch", () => {
+    // A launch the CLI reported but that never started: the hook row is the
+    // only thing that knows, so derivation must not turn it back into a
+    // spinning row because its tool use is still "running".
+    const messages = [msg([tool({ id: "toolu_1", output: ASYNC_OUTPUT, input: JSON.stringify({ description: "d" }) })])];
+    const hooks: BackgroundTask[] = [
+      {
+        taskId: "ac6a880af087a5341",
+        toolUseId: "ac6a880af087a5341",
+        status: "failed",
+        description: "Ghost review",
+        summary: "The CLI reported this agent's launch but it never started.",
+      },
+    ];
+
+    const [task] = deriveAgentTasks(messages, hooks, true);
+    expect(task.status).toBe("failed");
+    expect(task.summary).toBe("The CLI reported this agent's launch but it never started.");
+  });
+
   it("marks an async agent completed when the stop hook lands, matching on agent id", () => {
     const messages = [msg([tool({ id: "toolu_1", output: ASYNC_OUTPUT, input: JSON.stringify({ description: "d" }) })])];
     const hooks: BackgroundTask[] = [
@@ -141,6 +161,40 @@ describe("deriveAgentTasks", () => {
   it("keeps a hook task whose agent is outside the loaded messages", () => {
     const hooks: BackgroundTask[] = [{ taskId: "s", toolUseId: "orphan", status: "completed", description: "older agent" }];
     expect(deriveAgentTasks([], hooks)).toEqual(hooks);
+  });
+
+  it("keeps a hook-only agent's current tool and timing", () => {
+    // A nested agent, or one whose SubagentStart was missed, is known only to
+    // the tool hooks: it must survive derivation with its activity and times.
+    const hook: BackgroundTask = {
+      taskId: "agent-1",
+      toolUseId: "agent-1",
+      status: "running",
+      title: "Explore",
+      description: "Look through the docs",
+      activity: "Bash",
+      startedAt: 1000,
+      lastActivityAt: 2000,
+    };
+
+    expect(deriveAgentTasks([], [hook])).toEqual([hook]);
+  });
+
+  it("copies the hook's activity and timing onto a row derived from its launch", () => {
+    const messages = [msg([tool({ id: "toolu_1", output: ASYNC_OUTPUT, input: JSON.stringify({ description: "d" }) })])];
+    const hooks: BackgroundTask[] = [
+      {
+        taskId: "ac6a880af087a5341",
+        toolUseId: "ac6a880af087a5341",
+        status: "running",
+        description: "Review the README",
+        activity: "Read",
+        startedAt: 1000,
+        lastActivityAt: 2000,
+      },
+    ];
+
+    expect(deriveAgentTasks(messages, hooks)[0]).toMatchObject({ activity: "Read", startedAt: 1000, lastActivityAt: 2000 });
   });
 
   it("does not list one agent twice when it appears in several messages", () => {

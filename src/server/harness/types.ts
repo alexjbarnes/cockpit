@@ -112,6 +112,10 @@ export interface HarnessProcess {
    *  the turn that launched it ended, so a returning page is told from this
    *  rather than from events it may have missed. */
   getRunningTaskIds?(): string[];
+  /** Evidence that an agent id exists, for a launch the CLI reported but whose
+   *  start hook was missed. PTY only; the task-notification watcher is the
+   *  caller once Phase 3 lands. */
+  noteAgentEvidence?(agentId: string): void;
   /** Claude's own state, from the OSC 7501 reports the PTY runtime parses.
    *  PTY only; the stream transport leaves it undefined. */
   getProgramStatus?(): ProgramStatusSnapshot;

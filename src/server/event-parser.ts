@@ -66,10 +66,16 @@ export interface ParsedEvent {
   taskInfo?: {
     taskId: string;
     toolUseId: string;
-    status: "running" | "progress" | "completed";
+    /** "failed" is the launch-never-started row; the rest of the terminal
+     *  states arrive with the task notification in Phase 3. */
+    status: "running" | "progress" | "completed" | "failed";
     title?: string;
     description: string;
     summary?: string;
+    /** The child's current tool, or "" when it has none. */
+    activity?: string;
+    startedAt?: number;
+    lastActivityAt?: number;
   };
   /** Full replacement list for task_sync: the CLI's own view of what is
    *  running, including after the turn that launched it has ended. */
