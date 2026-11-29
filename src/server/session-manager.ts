@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { v4 as uuidv4 } from "uuid";
-import { reconcileBackgroundTasks } from "@/lib/agent-tasks";
+import { capBackgroundTasks, isTerminalTaskStatus, reconcileBackgroundTasks } from "@/lib/agent-tasks";
 import { classifyCliCommand } from "@/lib/cli-commands";
 import { describeJobTargets } from "@/lib/job-target-label";
 import {
@@ -80,6 +80,7 @@ import {
   readSessionAiTitle,
   readTranscriptCwd,
   sumTranscriptUsage,
+  type TaskNotification,
   transcriptExists,
 } from "./transcript";
 
@@ -94,6 +95,16 @@ export type { SessionRuntime };
  * subscription. Stream stays selectable but is no longer the default.
  */
 const DEFAULT_RUNTIME: SessionRuntime = "pty";
+
+/** The task notifications whose `at` is remembered, matching the cap on the
+ *  other task collections. */
+const TASK_NOTIFICATION_CAP = 256;
+
+/** A row a task_sync must never erase or regress: a settled outcome, or one
+ *  waiting on the user. */
+function survivesTaskSync(status: BackgroundTask["status"]): boolean {
+  return isTerminalTaskStatus(status) || status === "blocked";
+}
 
 const smLog = (sessionId: string, msg: string) => {
   if (!isDebugEnabled()) return;
@@ -201,6 +212,13 @@ interface Session {
   contextWindowSize: number;
   /** Last reported background tasks, replayed to a client on connect. */
   backgroundTasks: BackgroundTask[];
+  /** The `at` of the last task notification applied per task id. The watcher
+   *  re-reads the same tail on every write, and a resumed agent notifies more
+   *  than once: an older notice must not replay an outcome. */
+  taskNotificationAt: Map<string, number>;
+  /** The newest `system/agents_killed` marker the transcript reported. Phase 5
+   *  applies it; this phase only collects it. */
+  agentsKilledAt?: number;
   /** Claude's own state from the PTY's OSC 7501 reports, replayed on connect.
    *  Cleared when the process exits so a dead session cannot show blocked. */
   programStatus?: ProgramStatusSnapshot;
@@ -530,6 +548,7 @@ export class SessionManager {
       contextUsage: null,
       contextWindowSize: this.resolveContextWindow(info.model, info.contextSize ?? DEFAULT_CONTEXT_SIZE),
       backgroundTasks: [],
+      taskNotificationAt: new Map(),
       pendingRequests: new Map(),
       streamingSnapshot: null,
       queuedMessages: [],
@@ -713,6 +732,7 @@ export class SessionManager {
         contextUsage: null,
         contextWindowSize: this.resolveContextWindow(modelSlots.main ?? undefined, restoredContextSize),
         backgroundTasks: [],
+        taskNotificationAt: new Map(),
         pendingRequests: new Map(),
         initData: prefs?.initData,
         streamingSnapshot: null,
@@ -2042,27 +2062,40 @@ export class SessionManager {
    *  one task, which may be new. */
   private rememberBackgroundTasks(session: Session, event: ParsedEvent): void {
     if (event.type === "task_sync" && Array.isArray(event.tasks)) {
-      // Phase 2's never-started row is terminal: a sync is authoritative for
-      // what is running, but it must not erase that outcome or turn it back
-      // into a spinner. The full terminal merge (killed/stopped/blocked) is
-      // Phase 3.
-      const failed = new Map(session.backgroundTasks.filter((t) => t.status === "failed").map((t) => [t.taskId, t] as const));
-      const merged = event.tasks.map((task) => {
-        const held = failed.get(task.taskId);
-        if (!held) return task;
-        // The sync carries none of the activity/timing fields; the outcome
-        // and what the row last knew about the agent come from the held row.
+      // A sync is authoritative for what is running, never for an outcome: the
+      // CLI's own list is where an agent that finished is simply absent, so a
+      // stored terminal row must survive both omission and being listed
+      // running. Only a stored running row follows the sync.
+      const finished = new Map(session.backgroundTasks.filter((t) => survivesTaskSync(t.status)).map((t) => [t.taskId, t] as const));
+      const merged = event.tasks.map((task): BackgroundTask => {
+        const held = finished.get(task.taskId) ?? [...finished.values()].find((t) => t.toolUseId === task.taskId);
+        if (!held) {
+          return { ...task, status: task.status === "progress" ? "running" : task.status };
+        }
+        // The sync carries none of the outcome, activity, timing or usage
+        // fields; what the row last knew about the agent comes from the held
+        // row.
         return {
           ...task,
-          status: "failed" as const,
+          // The notification's launching tool use id is what joins the row to
+          // the transcript's Agent card; the sync only knows the agent id.
+          toolUseId: held.toolUseId,
+          status: held.status,
+          title: held.title ?? task.title,
+          description: held.description || task.description,
           activity: held.activity,
           summary: held.summary,
           startedAt: held.startedAt,
           lastActivityAt: held.lastActivityAt,
+          tokens: held.tokens,
+          toolUses: held.toolUses,
+          durationMs: held.durationMs,
         };
       });
-      const kept = [...failed.values()].filter((held) => !event.tasks?.some((task) => task.taskId === held.taskId));
-      session.backgroundTasks = [...merged, ...kept];
+      const kept = [...finished.values()].filter(
+        (held) => !event.tasks?.some((task) => task.taskId === held.taskId || task.taskId === held.toolUseId),
+      );
+      session.backgroundTasks = capBackgroundTasks([...merged, ...kept]);
       return;
     }
     if (event.type !== "task_update" || !event.taskInfo) return;
@@ -2073,11 +2106,15 @@ export class SessionManager {
     const isProgress = info.status === "progress";
     const existing = session.backgroundTasks.find((t) => t.taskId === info.taskId);
     // Presence matters for activity: "" is the row's current tool clearing,
-    // while an omitted field is an update that says nothing about it.
+    // while an omitted field is an update that says nothing about it. The same
+    // holds for summary, which a terminal notification may deliberately empty.
     const hasActivity = Object.hasOwn(info, "activity");
     const task: BackgroundTask = {
       taskId: info.taskId,
-      toolUseId: info.toolUseId,
+      // A task notification supplies the launching tool use id, the id the
+      // transcript's Agent tool use is keyed by; a later hook update must not
+      // throw that join away.
+      toolUseId: existing?.toolUseId || info.toolUseId,
       status: info.status === "progress" ? "running" : info.status,
       title: (isProgress ? info.title || undefined : info.title || info.description) || existing?.title,
       description: info.description || existing?.description || "",
@@ -2085,9 +2122,120 @@ export class SessionManager {
       summary: info.summary !== undefined ? info.summary : existing?.summary,
       startedAt: info.startedAt ?? existing?.startedAt,
       lastActivityAt: info.lastActivityAt ?? existing?.lastActivityAt,
+      tokens: info.tokens !== undefined ? info.tokens : existing?.tokens,
+      toolUses: info.toolUses !== undefined ? info.toolUses : existing?.toolUses,
+      durationMs: info.durationMs !== undefined ? info.durationMs : existing?.durationMs,
     };
     const rest = session.backgroundTasks.filter((t) => t.taskId !== task.taskId);
-    session.backgroundTasks = [...rest, task];
+    session.backgroundTasks = capBackgroundTasks([...rest, task]);
+  }
+
+  /** Fold the transcript's task notifications into the remembered list.
+   *
+   *  This is the CLI's own completion report, and the only source that carries
+   *  a finished agent's summary and usage. The watcher re-reads the same tail
+   *  on every write, so the per-task `at` watermark is what keeps a repeated
+   *  notice from re-completing a row that has since resumed. A notice older
+   *  than the latest user message belongs to a cleared turn and is ignored;
+   *  that keeps a server restart (which loses the in-memory watermark) from
+   *  resurrecting a finished row from the transcript tail. */
+  private applyTaskNotifications(session: Session, sessionId: string, notifications: TaskNotification[], lastUserTurnAt?: number): void {
+    for (const note of notifications) {
+      // The notice is proof the agent existed, even when it is too old to
+      // apply: it clears Phase 2's launch-never-started expectation.
+      session.harnessProcess?.noteAgentEvidence?.(note.taskId);
+      // An undated notice (at 0) is not evidence it predates the turn.
+      if (lastUserTurnAt !== undefined && lastUserTurnAt > 0 && note.at > 0 && note.at < lastUserTurnAt) continue;
+      const appliedAt = session.taskNotificationAt.get(note.taskId);
+      if (appliedAt !== undefined && note.at <= appliedAt) continue;
+      session.taskNotificationAt.set(note.taskId, note.at);
+      logDiag(sessionId, "task:notification", {
+        taskId: note.taskId,
+        status: note.status,
+        tokens: note.tokens,
+        toolUses: note.toolUses,
+        durationMs: note.durationMs,
+      });
+
+      const existing = session.backgroundTasks.find(
+        (t) => t.taskId === note.taskId || t.taskId === note.toolUseId || t.toolUseId === note.taskId || t.toolUseId === note.toolUseId,
+      );
+      // A notice with no <tool-use-id> falls back to the task id; it must not
+      // throw away the launching tool use id an earlier notice supplied.
+      const noticeToolUseId = note.toolUseId === note.taskId && existing ? existing.toolUseId : note.toolUseId;
+      const task: BackgroundTask = {
+        taskId: existing?.taskId ?? note.taskId,
+        // The notification names the launching Agent tool use, which is the id
+        // the transcript's tool use joins on; keep it so a page can fold the
+        // row into the card instead of listing the agent twice.
+        toolUseId: noticeToolUseId,
+        status: note.status,
+        title: existing?.title ?? "Agent",
+        description: existing?.description || note.summary || "Agent",
+        activity: existing?.activity,
+        summary: note.summary ?? existing?.summary,
+        startedAt: existing?.startedAt,
+        lastActivityAt: existing?.lastActivityAt,
+        tokens: note.tokens ?? existing?.tokens,
+        toolUses: note.toolUses ?? existing?.toolUses,
+        durationMs: note.durationMs ?? existing?.durationMs,
+      };
+      const changed =
+        !existing ||
+        existing.toolUseId !== task.toolUseId ||
+        existing.status !== task.status ||
+        existing.title !== task.title ||
+        existing.description !== task.description ||
+        existing.summary !== task.summary ||
+        existing.tokens !== task.tokens ||
+        existing.toolUses !== task.toolUses ||
+        existing.durationMs !== task.durationMs;
+      if (existing) {
+        if (!changed) continue;
+        session.backgroundTasks = session.backgroundTasks.map((t) => (t === existing ? task : t));
+      } else {
+        session.backgroundTasks.push(task);
+      }
+      session.emitter.emit("event", sessionId, {
+        type: "task_update",
+        taskInfo: {
+          taskId: task.taskId,
+          toolUseId: task.toolUseId,
+          status: task.status,
+          title: task.title,
+          description: task.description,
+          ...(task.activity !== undefined ? { activity: task.activity } : {}),
+          ...(task.summary !== undefined ? { summary: task.summary } : {}),
+          ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+          ...(task.lastActivityAt !== undefined ? { lastActivityAt: task.lastActivityAt } : {}),
+          ...(task.tokens !== undefined ? { tokens: task.tokens } : {}),
+          ...(task.toolUses !== undefined ? { toolUses: task.toolUses } : {}),
+          ...(task.durationMs !== undefined ? { durationMs: task.durationMs } : {}),
+        },
+      });
+    }
+    session.backgroundTasks = capBackgroundTasks(session.backgroundTasks);
+    // LRU by `at`, like the other task collections, so a long-lived session
+    // cannot grow the watermark without bound.
+    if (session.taskNotificationAt.size > TASK_NOTIFICATION_CAP) {
+      const oldest = [...session.taskNotificationAt.entries()].sort((a, b) => a[1] - b[1]);
+      for (const [id] of oldest.slice(0, session.taskNotificationAt.size - TASK_NOTIFICATION_CAP)) {
+        session.taskNotificationAt.delete(id);
+      }
+    }
+  }
+
+  /** A real user turn closes the previous one: finished rows clear. Engine
+   *  nudges and queue flushes do not come through here. */
+  private clearFinishedTasks(session: Session, sessionId: string): void {
+    const finished = session.backgroundTasks.filter((t) => isTerminalTaskStatus(t.status));
+    if (finished.length === 0) return;
+    session.backgroundTasks = session.backgroundTasks.filter((t) => !isTerminalTaskStatus(t.status));
+    session.emitter.emit("event", sessionId, {
+      type: "task_sync",
+      tasks: [...session.backgroundTasks],
+      clearFinished: true,
+    });
   }
 
   getInitData(sessionId: string): InitData | undefined {
@@ -2618,6 +2766,9 @@ export class SessionManager {
         session.queuedMessages.length = 0;
         session.queuePaused = false;
         session.info.status = "idle";
+        // A conversation reset is a user turn: the previous conversation's
+        // finished rows go with it, on every open page.
+        this.clearFinishedTasks(session, sessionId);
         session.emitter.emit("clear", sessionId);
         session.emitter.emit("status", sessionId, "idle");
         setSessionPrefs(sessionId, {
@@ -2844,6 +2995,12 @@ Additional Cockpit rules beyond the CLI's defaults:
         this.emitSystem(session, sessionId, "__compact::start");
       }
     }
+
+    // A message a person sent from a page opens a real turn: rows the last
+    // turn finished are no longer the current picture. Only this path passes
+    // userTurn, so an engine's continuation or a queue flush cannot erase a
+    // run's failed row.
+    if (opts?.userTurn) this.clearFinishedTasks(session, sessionId);
 
     // If the message would likely overflow the context window, compact first
     // and queue the message for delivery after compaction finishes.
@@ -3293,6 +3450,15 @@ Additional Cockpit rules beyond the CLI's defaults:
         // process's count). This guarded callback is the safe place to drop
         // the sidebar's count, so an idle session stops pulsing.
         this.notifyAgentsChanged(session, sessionId, 0);
+        // An agent's row that was still running died with the process. Terminal
+        // rows keep their outcome (and summary) until the next user turn, but a
+        // spinner for work that no longer exists would stay until the next
+        // Stop sync. Say so now, on every open page.
+        const liveTasks = session.backgroundTasks.filter((t) => t.status !== "running");
+        if (liveTasks.length !== session.backgroundTasks.length) {
+          session.backgroundTasks = capBackgroundTasks(liveTasks);
+          session.emitter.emit("event", sessionId, { type: "task_sync", tasks: [...session.backgroundTasks] });
+        }
         // The process's status died with it; say so, or a dead session keeps
         // showing the blocked dot it had a moment before the exit.
         this.clearProgramStatus(session, sessionId);
@@ -3343,7 +3509,21 @@ Additional Cockpit rules beyond the CLI's defaults:
         setSessionPrefs(sessionId, { worktreeCwd: worktreeCwd ?? null });
         session.emitter.emit("info_updated", sessionId, { ...session.info });
       },
-      onTranscriptUpdate: (messages, lastUsage) => {
+      onTranscriptUpdate: (messages, lastUsage, taskNotifications, agentsKilledAt) => {
+        // The CLI's own completion reports. Applied before the message dedupe:
+        // a notification can be the only new line in a write. A notice older
+        // than the latest user message belongs to a cleared turn.
+        let lastUserTurnAt: number | undefined;
+        for (let i = messages.length - 1; i >= 0; i--) {
+          if (messages[i].role === "user" && !messages[i].isCompactSummary) {
+            lastUserTurnAt = messages[i].timestamp;
+            break;
+          }
+        }
+        this.applyTaskNotifications(session, sessionId, taskNotifications ?? [], lastUserTurnAt);
+        // Collected for Phase 5, which marks the running agents killed. Not
+        // applied here.
+        if (agentsKilledAt !== undefined) session.agentsKilledAt = agentsKilledAt;
         // The watcher reports every write to the file, and most of the CLI's
         // writes are records the chat never shows (each API request and its
         // blobs). Each update is the whole tail, tens to hundreds of KB, so a

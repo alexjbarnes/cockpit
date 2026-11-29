@@ -694,7 +694,9 @@ export function createWebSocketHandler(
           if (!sessionCleanups.has(msg.sessionId)) {
             subscribeSession(msg.sessionId);
           }
-          const opts = { afterTurn: msg.afterTurn };
+          // A page's message is a real user turn, unlike an engine nudge or a
+          // queue flush: it clears the previous turn's finished task rows.
+          const opts = { afterTurn: msg.afterTurn, userTurn: true };
           const sent = sessionManager.sendMessage(msg.sessionId, msg.text, msg.images, msg.documents, opts);
           if (!sent) {
             sessionManager.recoverSession(msg.sessionId, { cwd: msg.cwd, pinExact: msg.historyView }).then((recovered) => {
@@ -1122,6 +1124,9 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
             summary: event.taskInfo.summary,
             startedAt: event.taskInfo.startedAt,
             lastActivityAt: event.taskInfo.lastActivityAt,
+            tokens: event.taskInfo.tokens,
+            toolUses: event.taskInfo.toolUses,
+            durationMs: event.taskInfo.durationMs,
           },
         });
       }
@@ -1129,7 +1134,12 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
 
     case "task_sync":
       if (event.tasks) {
-        send(ws, { type: "session:task_sync", sessionId, tasks: event.tasks });
+        send(ws, {
+          type: "session:task_sync",
+          sessionId,
+          tasks: event.tasks.map((task) => ({ ...task, status: task.status === "progress" ? ("running" as const) : task.status })),
+          ...(event.clearFinished ? { clearFinished: true } : {}),
+        });
       }
       break;
 

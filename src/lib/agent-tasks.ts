@@ -65,12 +65,12 @@ export function reconcileBackgroundTasks(tasks: BackgroundTask[], runningIds: re
   if (runningIds.length === 0) return tasks;
   const running = new Set(runningIds);
   const known = new Set<string>();
-  const reconciled = tasks.map((t) => {
-    if (!running.has(t.taskId) && !running.has(t.toolUseId)) return t;
-    known.add(t.taskId);
-    known.add(t.toolUseId);
-    return t.status === "running" ? t : { ...t, status: "running" as const };
-  });
+  const reconciled = [...tasks];
+  for (const task of tasks) {
+    if (!running.has(task.taskId) && !running.has(task.toolUseId)) continue;
+    known.add(task.taskId);
+    known.add(task.toolUseId);
+  }
   for (const id of running) {
     if (known.has(id)) continue;
     reconciled.push({ taskId: id, toolUseId: id, status: "running", title: "Agent", description: "Subagent running" });
@@ -92,16 +92,66 @@ export function withoutEmptyBackgroundTasks(payload: Record<string, unknown>): R
   return rest;
 }
 
-export function deriveAgentTasks(messages: ChatMessage[], hookTasks: BackgroundTask[], sessionActive = true): BackgroundTask[] {
+/** A task whose outcome is settled: it no longer counts as running, and only a
+ *  new user turn (or a genuine resume) may clear it. */
+export function isTerminalTaskStatus(status: BackgroundTask["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "killed" || status === "stopped";
+}
+
+/** The remembered task rows kept for replay, matching the 256-entry cap on the
+ *  other task collections. A job session can run agents all day and never
+ *  receives a user turn, so terminal rows need their own cap. Running rows are
+ *  never dropped: the set is small and the sidebar count depends on it. */
+export const MAX_BACKGROUND_TASKS = 256;
+
+export function capBackgroundTasks(tasks: BackgroundTask[]): BackgroundTask[] {
+  if (tasks.length <= MAX_BACKGROUND_TASKS) return tasks;
+  const drop = new Set<string>();
+  for (const task of tasks) {
+    if (tasks.length - drop.size <= MAX_BACKGROUND_TASKS) break;
+    if (isTerminalTaskStatus(task.status)) drop.add(task.taskId);
+  }
+  return drop.size === 0 ? tasks : tasks.filter((task) => !drop.has(task.taskId));
+}
+
+export function deriveAgentTasks(
+  messages: ChatMessage[],
+  hookTasks: BackgroundTask[],
+  sessionActive = true,
+  clearedIds: ReadonlySet<string> = new Set(),
+): BackgroundTask[] {
   // Hook events are keyed by the agent id the CLI reports, which is the id an
   // async launch hands back in its output — that is the join between the two
   // sources.
-  const hookById = new Map(hookTasks.map((t) => [t.toolUseId, t]));
+  // Either id can be the join: a hook row carries the agent id in both, while
+  // a task-notification row carries the launching tool use id in toolUseId
+  // (that is what the transcript's Agent tool use is keyed by).
+  const hookById = new Map<string, BackgroundTask>();
+  for (const hook of hookTasks) {
+    hookById.set(hook.toolUseId, hook);
+    if (!hookById.has(hook.taskId)) hookById.set(hook.taskId, hook);
+  }
   const derived: BackgroundTask[] = [];
   const claimed = new Set<string>();
 
+  // A user message opens the current turn. Only launches made since then are
+  // derived: once the next turn starts, the previous turn's finished agents
+  // are cleared from the list (the user-turn clear). An agent from an earlier
+  // turn that is still running is carried by its hook row, which is not
+  // cleared; derivation would otherwise resurrect the finished ones from the
+  // transcript's Agent tool uses forever, including after a reload.
+  let turnStart = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    // A compaction summary is a synthetic user message, not a new turn.
+    if (message.role === "user" && !message.isCompactSummary) {
+      turnStart = i;
+      break;
+    }
+  }
+
   const agentTools: ToolUse[] = [];
-  for (const m of messages) collectAgentTools(m.toolUses, agentTools);
+  for (let i = turnStart; i < messages.length; i++) collectAgentTools(messages[i].toolUses, agentTools);
 
   for (const tool of agentTools) {
     const input = parseInput(tool.input);
@@ -109,6 +159,9 @@ export function deriveAgentTasks(messages: ChatMessage[], hookTasks: BackgroundT
     const agentId = tool.output?.match(AGENT_ID_RE)?.[1];
     const key = agentId ?? tool.id;
     if (claimed.has(key)) continue;
+    // A row the user-turn clear removed must not come back from its tool use.
+    // A resumed agent arrives through a hook row, not derivation.
+    if (clearedIds.has(key) || clearedIds.has(tool.id)) continue;
     // Claim both ids: a completion can arrive under either (see below), and
     // both must be excluded from the hook-only pass so neither duplicates.
     claimed.add(key);
@@ -148,6 +201,9 @@ export function deriveAgentTasks(messages: ChatMessage[], hookTasks: BackgroundT
       summary: hook?.summary,
       startedAt: hook?.startedAt,
       lastActivityAt: hook?.lastActivityAt,
+      tokens: hook?.tokens,
+      toolUses: hook?.toolUses,
+      durationMs: hook?.durationMs,
     });
   }
 

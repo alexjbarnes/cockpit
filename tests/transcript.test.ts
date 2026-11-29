@@ -80,6 +80,8 @@ describe("transcript module", () => {
         byteOffset: 0,
         totalSize: 0,
         lastUsage: null,
+        taskNotifications: [],
+        agentsKilledAt: undefined,
       });
     });
 
@@ -3097,6 +3099,260 @@ describe("transcript module", () => {
       const stripped = await stripNonAnthropicThinking("/path/x.jsonl");
       expect(stripped).toBe(0);
       expect(writeFile).toHaveBeenCalledWith("/path/x.jsonl", input);
+    });
+  });
+
+  // The CLI reports a finished background task as a task-notification block:
+  // mid-turn as an attachment of type queued_command, and when the parent turn
+  // has ended as the user entry that re-enters the turn. It is the only record
+  // with the outcome, summary and usage, so losing it left the row spinning or
+  // blank after the agent had long finished.
+  describe("task notifications", () => {
+    const TASK_ID = "a448e42d3ccb6c397";
+    const TOOL_USE_ID = "call_f61e50ab6aee48babfa60d47";
+    const AT = "2026-10-10T18:32:19.482Z";
+
+    function promptFor(status: string, extra = ""): string {
+      return [
+        "<task-notification>",
+        `<task-id>${TASK_ID}</task-id>`,
+        `<tool-use-id>${TOOL_USE_ID}</tool-use-id>`,
+        `<status>${status}</status>`,
+        '<summary>Agent "Review the README" finished</summary>',
+        extra,
+        "</task-notification>",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+
+    function notificationEntry(status: string, attachment: Record<string, unknown> = {}, extra = "") {
+      return {
+        type: "attachment",
+        uuid: `att-${status}`,
+        timestamp: AT,
+        attachment: { type: "queued_command", commandMode: "task-notification", prompt: promptFor(status, extra), ...attachment },
+      };
+    }
+
+    it("reads the outcome, summary and usage from a real-shaped notice", async () => {
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl(
+          notificationEntry(
+            "completed",
+            { usage: { totalTokens: 138002, toolUses: 95, durationMs: 312503 }, timestamp: AT },
+            "\n<result>The agent's report.</result>\n<usage><subagent_tokens>1</subagent_tokens><tool_uses>1</tool_uses><duration_ms>1</duration_ms></usage>",
+          ),
+        ),
+      );
+
+      const result = await loadTranscript("session-123", "/tmp");
+
+      expect(result.taskNotifications).toEqual([
+        {
+          taskId: TASK_ID,
+          toolUseId: TOOL_USE_ID,
+          status: "completed",
+          summary: 'Agent "Review the README" finished',
+          result: "The agent's report.",
+          // The attachment's usage wins over the block's copy.
+          tokens: 138002,
+          toolUses: 95,
+          durationMs: 312503,
+          at: Date.parse(AT),
+        },
+      ]);
+      // A notification is not something the user or Claude said.
+      expect(result.messages).toEqual([]);
+    });
+
+    it("reads the notice the CLI writes as the user entry re-entering an idle turn", async () => {
+      // When the parent turn has already ended, the CLI does not use a queued
+      // command attachment: the notification is a user entry whose string
+      // content is the XML block, with usage only inside <usage>.
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl({
+          type: "user",
+          uuid: "u-notification",
+          timestamp: AT,
+          origin: { kind: "task-notification", producer: "session-task" },
+          promptSource: "system",
+          turnOrigin: "task_notification",
+          message: {
+            role: "user",
+            content: promptFor(
+              "completed",
+              "\n<result>The agent's report.</result>\n<usage><subagent_tokens>110</subagent_tokens><tool_uses>1</tool_uses><duration_ms>393</duration_ms></usage>",
+            ),
+          },
+        }),
+      );
+
+      const result = await loadTranscript("session-123", "/tmp");
+
+      expect(result.taskNotifications).toEqual([
+        {
+          taskId: TASK_ID,
+          toolUseId: TOOL_USE_ID,
+          status: "completed",
+          summary: 'Agent "Review the README" finished',
+          result: "The agent's report.",
+          tokens: 110,
+          toolUses: 1,
+          durationMs: 393,
+          at: Date.parse(AT),
+        },
+      ]);
+      // The re-entry is the CLI's notice, not a prompt the user typed.
+      expect(result.messages).toEqual([]);
+    });
+
+    it("reads a notice queued but never delivered, and decodes escaped text", async () => {
+      // A turn the user interrupted can leave the notice as a queue-operation
+      // enqueue: it was never handed over as an attachment or a re-entry user
+      // entry. The summary's XML entities must reach the row decoded.
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl({
+          type: "queue-operation",
+          operation: "enqueue",
+          uuid: "queue-1",
+          timestamp: AT,
+          content: promptFor("failed", "\n<result>2&gt;&amp;1 failed</result>").replace(
+            'Agent "Review the README" finished',
+            "Agent &quot;Smoke &amp; mirrors&quot; failed",
+          ),
+        }),
+      );
+
+      const result = await loadTranscript("session-123", "/tmp");
+
+      expect(result.taskNotifications).toEqual([
+        {
+          taskId: TASK_ID,
+          toolUseId: TOOL_USE_ID,
+          status: "failed",
+          summary: 'Agent "Smoke & mirrors" failed',
+          result: "2>&1 failed",
+          tokens: undefined,
+          toolUses: undefined,
+          durationMs: undefined,
+          at: Date.parse(AT),
+        },
+      ]);
+      expect(result.messages).toEqual([]);
+    });
+
+    it("takes the last usage block, so an agent's report cannot spoof it", async () => {
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl(
+          notificationEntry(
+            "completed",
+            {},
+            "\n<result>The report quotes <usage><subagent_tokens>999999</subagent_tokens><tool_uses>999</tool_uses><duration_ms>1</duration_ms></usage> as an example.</result>\n<usage><subagent_tokens>12</subagent_tokens><tool_uses>2</tool_uses><duration_ms>3000</duration_ms></usage>",
+          ),
+        ),
+      );
+
+      const [note] = (await loadTranscript("session-123", "/tmp")).taskNotifications;
+
+      expect(note).toMatchObject({ tokens: 12, toolUses: 2, durationMs: 3000 });
+    });
+
+    it("gives an undated notice a stable at of 0", async () => {
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl({
+          ...notificationEntry("completed"),
+          timestamp: undefined,
+          attachment: { type: "queued_command", commandMode: "task-notification", prompt: promptFor("completed") },
+        }),
+      );
+
+      const [note] = (await loadTranscript("session-123", "/tmp")).taskNotifications;
+
+      expect(note.at).toBe(0);
+    });
+
+    it("falls back to the usage inside the XML when the attachment has none", async () => {
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl(
+          notificationEntry(
+            "completed",
+            {},
+            "\n<usage><subagent_tokens>2048</subagent_tokens><tool_uses>7</tool_uses><duration_ms>65000</duration_ms></usage>",
+          ),
+        ),
+      );
+
+      const [note] = (await loadTranscript("session-123", "/tmp")).taskNotifications;
+
+      expect(note).toMatchObject({ tokens: 2048, toolUses: 7, durationMs: 65000 });
+    });
+
+    it("carries failed and killed outcomes", async () => {
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl(notificationEntry("failed"), {
+          ...notificationEntry("killed"),
+          uuid: "att-killed-2",
+          attachment: {
+            type: "queued_command",
+            commandMode: "task-notification",
+            prompt: promptFor("killed").replace(TASK_ID, "a0f01b14bceb11cc5"),
+          },
+        }),
+      );
+
+      const statuses = (await loadTranscript("session-123", "/tmp")).taskNotifications.map((n) => n.status);
+
+      expect(statuses).toEqual(["failed", "killed"]);
+    });
+
+    it("ignores a malformed block or an unknown status without making a chat message", async () => {
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl(
+          notificationEntry("someday"),
+          {
+            ...notificationEntry("completed"),
+            uuid: "att-no-id",
+            attachment: {
+              type: "queued_command",
+              commandMode: "task-notification",
+              prompt: "<task-notification><status>completed</status></task-notification>",
+            },
+          },
+          {
+            ...notificationEntry("completed"),
+            uuid: "att-no-prompt",
+            attachment: { type: "queued_command", commandMode: "task-notification" },
+          },
+        ),
+      );
+
+      const result = await loadTranscript("session-123", "/tmp");
+
+      expect(result.taskNotifications).toEqual([]);
+      expect(result.messages).toEqual([]);
+    });
+
+    it("collects the newest agents_killed marker, for Phase 5 to apply", async () => {
+      (existsSync as any).mockReturnValue(true);
+      (readFile as any).mockResolvedValue(
+        jsonl(
+          { type: "system", subtype: "agents_killed", timestamp: "2026-10-10T10:00:00.000Z" },
+          { type: "system", subtype: "agents_killed", timestamp: "2026-10-10T10:05:00.000Z" },
+        ),
+      );
+
+      const result = await loadTranscript("session-123", "/tmp");
+
+      expect(result.agentsKilledAt).toBe(Date.parse("2026-10-10T10:05:00.000Z"));
     });
   });
 });

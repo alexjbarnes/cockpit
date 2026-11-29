@@ -148,16 +148,25 @@ describe("SessionManager", () => {
   });
 
   describe("getBackgroundTasks", () => {
-    it("reports an agent running when the runtime says so, whatever the remembered list holds", () => {
+    it("never resurrects a terminal row the runtime still names", () => {
       const session = manager.createSession("/tmp");
       const s = (manager as any).sessions.get(session.id)!;
-      // The event-built list can be stale or empty: an empty background_tasks
-      // sync from a stop, or a page that was elsewhere while the agent went on.
-      s.backgroundTasks = [{ taskId: "agent-1", toolUseId: "agent-1", status: "completed", title: "Agent", description: "d" }];
+      // The runtime's set can lag a completion until the next Stop or
+      // SubagentStop. A reconnect in that window must not turn the finished
+      // row back into a spinner.
+      const done = { taskId: "agent-1", toolUseId: "agent-1", status: "completed", title: "Agent", description: "d" };
+      s.backgroundTasks = [done];
       s.harnessProcess = { isAlive: true, getRunningTaskIds: () => ["agent-1"] };
-      expect(manager.getBackgroundTasks(session.id)).toEqual([
-        { taskId: "agent-1", toolUseId: "agent-1", status: "running", title: "Agent", description: "d" },
-      ]);
+      expect(manager.getBackgroundTasks(session.id)).toEqual([done]);
+    });
+
+    it("keeps a running row the runtime names", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const live = { taskId: "agent-1", toolUseId: "agent-1", status: "running", title: "Agent", description: "d" };
+      s.backgroundTasks = [live];
+      s.harnessProcess = { isAlive: true, getRunningTaskIds: () => ["agent-1"] };
+      expect(manager.getBackgroundTasks(session.id)).toEqual([live]);
     });
 
     it("adds a running agent the remembered list never had", () => {
@@ -4889,6 +4898,248 @@ describe("SessionManager", () => {
 
       it("returns an empty list for a session it does not hold", () => {
         expect(manager.getBackgroundTasks("nope")).toEqual([]);
+      });
+
+      // The CLI reports a finished background task in the transcript's task
+      // notification (a queued-command attachment mid-turn, or the user entry
+      // that re-enters an idle turn). It is the only record of the outcome,
+      // summary and usage, and the watcher re-reads the same tail on every
+      // write, so the merge is watermarked by the notice's timestamp.
+      describe("task notifications", () => {
+        const note = (extra: Partial<import("@/server/transcript").TaskNotification> = {}) => ({
+          taskId: "a448e42d3ccb6c397",
+          toolUseId: "call_f61e50ab6aee48babfa60d47",
+          status: "completed" as const,
+          summary: 'Agent "Review the README" finished',
+          tokens: 138002,
+          toolUses: 95,
+          durationMs: 312503,
+          at: 1000,
+          ...extra,
+        });
+
+        function sessionWith(row: Record<string, unknown>) {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+          s.backgroundTasks = [row];
+          return { session, s };
+        }
+
+        it("merges a terminal notice into the agent's row and emits one update", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "a448e42d3ccb6c397",
+            status: "running",
+            title: "Explore",
+            description: "Review the README",
+            activity: "Bash",
+            startedAt: 10,
+            lastActivityAt: 20,
+          });
+          s.harnessProcess = { noteAgentEvidence: vi.fn() };
+          const events: ParsedEvent[] = [];
+          manager.subscribe(session.id, (event) => events.push(event));
+
+          (manager as any).applyTaskNotifications(s, session.id, [note()]);
+
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({
+            taskId: "a448e42d3ccb6c397",
+            // The launch id the transcript's Agent tool use is keyed by.
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            title: "Explore",
+            description: "Review the README",
+            activity: "Bash",
+            summary: 'Agent "Review the README" finished',
+            tokens: 138002,
+            toolUses: 95,
+            durationMs: 312503,
+            startedAt: 10,
+            lastActivityAt: 20,
+          });
+          // The launch window is cleared even before the row is looked at.
+          expect(s.harnessProcess.noteAgentEvidence).toHaveBeenCalledWith("a448e42d3ccb6c397");
+          const updates = events.filter((e) => e.type === "task_update");
+          expect(updates).toHaveLength(1);
+          expect(updates[0].taskInfo).toMatchObject({ status: "completed", toolUses: 95, tokens: 138002, durationMs: 312503 });
+        });
+
+        it("adds a hook-only row for an agent no hook ever named", () => {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+
+          (manager as any).applyTaskNotifications(s, session.id, [note()]);
+
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            title: "Agent",
+            description: 'Agent "Review the README" finished',
+            tokens: 138002,
+          });
+        });
+
+        it("ignores an older notice and applies a newer one without duplicating the row", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+            summary: "first",
+          });
+          const events: ParsedEvent[] = [];
+          manager.subscribe(session.id, (event) => events.push(event));
+
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 2000, summary: "second", tokens: 2000 })]);
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 500, summary: "stale", tokens: 1 })]);
+
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({ summary: "second", tokens: 2000 });
+          expect(events.filter((e) => e.type === "task_update")).toHaveLength(1);
+        });
+
+        it("does not re-complete a row that has resumed, and leaves the old watermark alone", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+            summary: "done",
+          });
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 1000 })]);
+
+          // SubagentStart or a tool hook names the agent again.
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_update",
+            taskInfo: { taskId: "a448e42d3ccb6c397", toolUseId: "a448e42d3ccb6c397", status: "running", description: "Review" },
+          });
+          // The replayed old notice is still at the watermark and is ignored.
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 1000 })]);
+          expect(s.backgroundTasks[0].status).toBe("running");
+
+          // A genuinely newer notice completes the resumed run.
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 3000, summary: "second run" })]);
+          expect(s.backgroundTasks[0]).toMatchObject({ status: "completed", summary: "second run" });
+        });
+
+        it("keeps a terminal row and its usage across a sync that omits or regresses it", () => {
+          const { s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+            summary: "done",
+            tokens: 500,
+            toolUses: 2,
+            durationMs: 1000,
+          });
+
+          (manager as any).rememberBackgroundTasks(s, { type: "task_sync", tasks: [] });
+          expect(s.backgroundTasks[0]).toMatchObject({ status: "completed", summary: "done", tokens: 500 });
+
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_sync",
+            tasks: [{ taskId: "a448e42d3ccb6c397", toolUseId: "a448e42d3ccb6c397", status: "running", description: "Review" }],
+          });
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({ status: "completed", tokens: 500, durationMs: 1000 });
+
+          // Another agent still running is added, and the terminal row stays.
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_sync",
+            tasks: [{ taskId: "live-agent", toolUseId: "live-agent", status: "running", description: "Other" }],
+          });
+          expect(s.backgroundTasks.map((t: { taskId: string; status: string }) => [t.taskId, t.status])).toEqual([
+            ["live-agent", "running"],
+            ["a448e42d3ccb6c397", "completed"],
+          ]);
+        });
+
+        it("ignores a notice older than the latest user turn, even with no watermark", () => {
+          // A server restart loses the watermark; a notice from before the
+          // user's latest message belongs to a cleared turn and must not
+          // resurrect the row from the transcript tail.
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 1000 })], 5000);
+
+          expect(s.backgroundTasks).toEqual([]);
+          expect(s.taskNotificationAt.size).toBe(0);
+        });
+
+        it("keeps the launch tool use id when a later notice carries none", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+          });
+
+          // The parser falls back to the task id when <tool-use-id> is absent.
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 2000, toolUseId: "a448e42d3ccb6c397" })]);
+
+          expect(s.backgroundTasks[0].toolUseId).toBe("call_f61e50ab6aee48babfa60d47");
+        });
+
+        it("keeps a blocked row across a sync", () => {
+          const { s } = sessionWith({ taskId: "waiting", toolUseId: "waiting", status: "blocked", description: "waiting" });
+
+          (manager as any).rememberBackgroundTasks(s, { type: "task_sync", tasks: [] });
+          expect(s.backgroundTasks[0].status).toBe("blocked");
+
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_sync",
+            tasks: [{ taskId: "waiting", toolUseId: "waiting", status: "running", description: "waiting" }],
+          });
+          expect(s.backgroundTasks[0].status).toBe("blocked");
+        });
+
+        it("caps the remembered watermarks at 256, evicting the oldest at", () => {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+          const notices = Array.from({ length: 300 }, (_, i) => note({ taskId: `agent-${i}`, toolUseId: `tool-${i}`, at: i + 1 }));
+
+          (manager as any).applyTaskNotifications(s, session.id, notices);
+
+          expect(s.taskNotificationAt.size).toBe(256);
+          expect(s.taskNotificationAt.has("agent-0")).toBe(false);
+          expect(s.taskNotificationAt.has("agent-299")).toBe(true);
+          // The remembered rows are capped too: a job session that never sees
+          // a user turn must not grow a task_sync payload without bound.
+          expect(s.backgroundTasks.length).toBe(256);
+          expect(s.backgroundTasks.some((t: { taskId: string }) => t.taskId === "agent-299")).toBe(true);
+        });
+
+        it("clears terminal rows only when the client sends a real user turn", () => {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+          s.info.status = "running";
+          s.harnessProcess = null;
+          s.backgroundTasks = [
+            { taskId: "done", toolUseId: "done", status: "completed", description: "done" },
+            { taskId: "gone", toolUseId: "gone", status: "killed", description: "gone" },
+            { taskId: "live", toolUseId: "live", status: "running", description: "live" },
+          ];
+          const syncs: ParsedEvent[] = [];
+          manager.subscribe(session.id, (event) => {
+            if (event.type === "task_sync") syncs.push(event);
+          });
+
+          // An engine continuation or queue flush does not pass userTurn.
+          manager.sendMessage(session.id, "continue");
+          expect(s.backgroundTasks.map((t: { taskId: string }) => t.taskId)).toEqual(["done", "gone", "live"]);
+          expect(syncs).toHaveLength(0);
+
+          manager.sendMessage(session.id, "next turn", undefined, undefined, { userTurn: true });
+          expect(s.backgroundTasks.map((t: { taskId: string }) => t.taskId)).toEqual(["live"]);
+          expect(syncs).toHaveLength(1);
+          expect(syncs[0].clearFinished).toBe(true);
+          expect(syncs[0].tasks?.map((t) => t.taskId)).toEqual(["live"]);
+        });
       });
     });
 
