@@ -66,9 +66,9 @@ export interface ParsedEvent {
   taskInfo?: {
     taskId: string;
     toolUseId: string;
-    /** "failed" is the launch-never-started row; the rest of the terminal
-     *  states arrive with the task notification in Phase 3. */
-    status: "running" | "progress" | "completed" | "failed";
+    /** "progress" is an activity line on a running task; the terminal states
+     *  arrive from the CLI's task notification. */
+    status: "running" | "progress" | "blocked" | "completed" | "failed" | "killed" | "stopped";
     title?: string;
     description: string;
     summary?: string;
@@ -76,16 +76,29 @@ export interface ParsedEvent {
     activity?: string;
     startedAt?: number;
     lastActivityAt?: number;
+    tokens?: number;
+    toolUses?: number;
+    durationMs?: number;
   };
   /** Full replacement list for task_sync: the CLI's own view of what is
    *  running, including after the turn that launched it has ended. */
   tasks?: Array<{
     taskId: string;
     toolUseId: string;
-    status: "running" | "completed";
+    status: "running" | "progress" | "blocked" | "completed" | "failed" | "killed" | "stopped";
     title?: string;
     description: string;
+    activity?: string;
+    summary?: string;
+    startedAt?: number;
+    lastActivityAt?: number;
+    tokens?: number;
+    toolUses?: number;
+    durationMs?: number;
   }>;
+  /** Set only by the user-turn clear, so every open page drops its terminal
+   *  rows. */
+  clearFinished?: boolean;
   initData?: InitData;
   isMainThread?: boolean;
   tokens?: number;

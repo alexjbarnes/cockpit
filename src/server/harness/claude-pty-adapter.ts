@@ -263,8 +263,8 @@ export class ClaudePtyAdapter implements HarnessAdapter {
       },
     });
 
-    const watcher = new TranscriptWatcher(config.cliSessionId, config.cwd, (messages, lastUsage) => {
-      config.callbacks.onTranscriptUpdate?.(messages, lastUsage);
+    const watcher = new TranscriptWatcher(config.cliSessionId, config.cwd, (messages, lastUsage, taskNotifications, agentsKilledAt) => {
+      config.callbacks.onTranscriptUpdate?.(messages, lastUsage, taskNotifications, agentsKilledAt);
     });
 
     const ready = runtime

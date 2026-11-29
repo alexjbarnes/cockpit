@@ -657,7 +657,7 @@ describe("ClaudePtyAdapter", () => {
       const config = baseConfig();
       adapter.spawn(config);
       mockWatcherInstances[0].onUpdate([{ id: "m1" }], { used: 100 });
-      expect(config.callbacks.onTranscriptUpdate).toHaveBeenCalledWith([{ id: "m1" }], { used: 100 });
+      expect(config.callbacks.onTranscriptUpdate).toHaveBeenCalledWith([{ id: "m1" }], { used: 100 }, undefined, undefined);
     });
   });
 });

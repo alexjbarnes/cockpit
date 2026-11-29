@@ -116,13 +116,17 @@ export interface ContextUsage {
 export interface BackgroundTask {
   taskId: string;
   toolUseId: string;
-  status: "running" | "completed" | "failed";
+  status: "running" | "blocked" | "completed" | "failed" | "killed" | "stopped";
   title?: string;
   description: string;
   activity?: string;
   summary?: string;
   startedAt?: number;
   lastActivityAt?: number;
+  /** Usage the CLI reported for a finished task. */
+  tokens?: number;
+  toolUses?: number;
+  durationMs?: number;
 }
 
 export interface ModelInfo {
@@ -796,6 +800,10 @@ export interface WorkflowRun {
 export interface SendOptions {
   /** Hold it in cockpit's queue until the turn ends, instead of handing it to Claude mid-turn. */
   afterTurn?: boolean;
+  /** The user sent this from a page, so it opens a real user turn: finished
+   *  task rows from the previous turn clear. Engine nudges and queue flushes
+   *  leave it unset. */
+  userTurn?: boolean;
 }
 
 // Client -> Server messages
@@ -913,7 +921,7 @@ export type ServerMessage =
   | { type: "session:rate_limit"; sessionId: string; status: string; retryAfterMs?: number }
   | { type: "session:suggestions"; sessionId: string; suggestions: string[] }
   | { type: "session:task_update"; sessionId: string; task: BackgroundTask }
-  | { type: "session:task_sync"; sessionId: string; tasks: BackgroundTask[] }
+  | { type: "session:task_sync"; sessionId: string; tasks: BackgroundTask[]; clearFinished?: boolean }
   | { type: "session:init"; sessionId: string; data: InitData }
   | {
       type: "history";

@@ -5,8 +5,10 @@
 import { describe, expect, it } from "vitest";
 import {
   agentIdFromOutput,
+  capBackgroundTasks,
   deriveAgentTasks,
   isAsyncLaunchOutput,
+  isTerminalTaskStatus,
   reconcileBackgroundTasks,
   withoutEmptyBackgroundTasks,
 } from "@/lib/agent-tasks";
@@ -21,6 +23,10 @@ function tool(partial: Partial<ToolUse> & { id: string }): ToolUse {
 
 function msg(tools: ToolUse[]): ChatMessage {
   return { id: `m-${tools.map((t) => t.id).join("-")}`, role: "assistant", content: "", toolUses: tools, blocks: [], timestamp: 0 };
+}
+
+function userMsg(id: string, extra: Partial<ChatMessage> = {}): ChatMessage {
+  return { id, role: "user", content: id, toolUses: [], blocks: [], timestamp: 0, ...extra };
 }
 
 describe("launch output helpers", () => {
@@ -236,6 +242,128 @@ describe("deriveAgentTasks", () => {
     expect(task.description).toHaveLength(201);
     expect(task.description.endsWith("…")).toBe(true);
   });
+
+  it("copies the terminal summary and usage from the notification row", () => {
+    // A foreground Agent's tool result is its report, not the async metadata,
+    // so the row joins the tool use by the launching id the notification
+    // carries. The completion's summary and usage must reach the card.
+    const messages = [msg([tool({ id: "call_123", output: "The permitted report.", input: JSON.stringify({ description: "Review" }) })])];
+    const hooks: BackgroundTask[] = [
+      {
+        taskId: "a448e42d3ccb6c397",
+        toolUseId: "call_123",
+        status: "completed",
+        title: "Explore",
+        description: "Review",
+        summary: 'Agent "Review" finished',
+        tokens: 138002,
+        toolUses: 95,
+        durationMs: 312503,
+        startedAt: 1000,
+        lastActivityAt: 2000,
+      },
+    ];
+
+    const tasks = deriveAgentTasks(messages, hooks, false);
+
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({
+      status: "completed",
+      summary: 'Agent "Review" finished',
+      tokens: 138002,
+      toolUses: 95,
+      durationMs: 312503,
+      startedAt: 1000,
+      lastActivityAt: 2000,
+    });
+  });
+
+  it("preserves killed and stopped hook statuses instead of collapsing them", () => {
+    for (const status of ["killed", "stopped"] as const) {
+      const hooks: BackgroundTask[] = [{ taskId: "a1", toolUseId: "t1", status, description: "d" }];
+      const messages = [msg([tool({ id: "t1", status: "done", output: "report", input: "{}" })])];
+      expect(deriveAgentTasks(messages, hooks, false)[0].status).toBe(status);
+    }
+  });
+});
+
+describe("deriveAgentTasks across user turns", () => {
+  it("derives only launches since the latest user turn, clearing the previous turn's finished agents", () => {
+    // The user-turn clear drops the terminal row; derivation must not rebuild
+    // it from the transcript's Agent tool use, or the row never leaves.
+    const messages = [
+      userMsg("u1"),
+      msg([tool({ id: "old", status: "done", output: "report", input: JSON.stringify({ description: "old" }) })]),
+      userMsg("u2"),
+      msg([tool({ id: "new", status: "running", input: JSON.stringify({ description: "new" }) })]),
+    ];
+
+    expect(deriveAgentTasks(messages, [], true).map((task) => task.taskId)).toEqual(["new"]);
+  });
+
+  it("keeps an earlier turn's still-running agent through its hook row", () => {
+    // Running rows are not cleared on a user turn, so an agent from the
+    // previous turn that still works stays visible.
+    const messages = [
+      userMsg("u1"),
+      msg([tool({ id: "t1", output: ASYNC_OUTPUT, input: JSON.stringify({ description: "old" }) })]),
+      userMsg("u2"),
+    ];
+    const hooks: BackgroundTask[] = [
+      { taskId: "ac6a880af087a5341", toolUseId: "ac6a880af087a5341", status: "running", description: "old" },
+    ];
+
+    expect(deriveAgentTasks(messages, hooks, true).map((task) => task.taskId)).toEqual(["ac6a880af087a5341"]);
+  });
+
+  it("does not rebuild a launch whose row the user-turn clear removed", () => {
+    // The sending page and other open pages drop the terminal row before the
+    // echoed user prompt reaches their message list; the cleared ids bridge
+    // that gap.
+    const messages = [userMsg("u1"), msg([tool({ id: "t1", status: "done", output: "report", input: "{}" })])];
+
+    expect(deriveAgentTasks(messages, [], false, new Set(["t1"]))).toEqual([]);
+  });
+
+  it("does not treat a compaction summary as a new user turn", () => {
+    const messages = [
+      userMsg("u1"),
+      msg([tool({ id: "t1", status: "running", input: "{}" })]),
+      userMsg("compacted", { isCompactSummary: true }),
+    ];
+
+    expect(deriveAgentTasks(messages, [], true).map((task) => task.taskId)).toEqual(["t1"]);
+  });
+});
+
+describe("isTerminalTaskStatus", () => {
+  it("is true only for the settled outcomes", () => {
+    expect(isTerminalTaskStatus("completed")).toBe(true);
+    expect(isTerminalTaskStatus("failed")).toBe(true);
+    expect(isTerminalTaskStatus("killed")).toBe(true);
+    expect(isTerminalTaskStatus("stopped")).toBe(true);
+    expect(isTerminalTaskStatus("running")).toBe(false);
+    expect(isTerminalTaskStatus("blocked")).toBe(false);
+  });
+});
+
+describe("capBackgroundTasks", () => {
+  it("keeps the newest 256 terminal rows and never drops a running one", () => {
+    const running: BackgroundTask = { taskId: "live", toolUseId: "live", status: "running", description: "d" };
+    const terminal: BackgroundTask[] = Array.from({ length: 300 }, (_, i) => ({
+      taskId: `t${i}`,
+      toolUseId: `t${i}`,
+      status: "completed",
+      description: "d",
+    }));
+
+    const out = capBackgroundTasks([running, ...terminal]);
+
+    expect(out).toHaveLength(256);
+    expect(out.some((task) => task.taskId === "live")).toBe(true);
+    expect(out.some((task) => task.taskId === "t0")).toBe(false);
+    expect(out.some((task) => task.taskId === "t299")).toBe(true);
+  });
 });
 
 describe("reconcileBackgroundTasks", () => {
@@ -247,9 +375,14 @@ describe("reconcileBackgroundTasks", () => {
     description: "d",
   });
 
-  it("turns a remembered completion back to running when the runtime says it runs", () => {
-    const [out] = reconcileBackgroundTasks([task("a", "completed")], ["a"]);
-    expect(out.status).toBe("running");
+  it("never resurrects a terminal row the runtime still names", () => {
+    // The runtime's running set can lag a completion until the next Stop or
+    // SubagentStop. A reconnect during that window must not turn the finished
+    // row back into a spinner.
+    for (const status of ["completed", "failed", "killed", "stopped"] as const) {
+      const [out] = reconcileBackgroundTasks([{ ...task("a", "completed"), status }], ["a"]);
+      expect(out.status).toBe(status);
+    }
   });
 
   it("adds an agent the remembered list never had", () => {
@@ -263,12 +396,17 @@ describe("reconcileBackgroundTasks", () => {
   });
 
   it("keeps the remembered task's own description when it has one", () => {
-    const remembered = { ...task("a", "completed"), title: "general-purpose", description: "Review the README" };
+    const remembered = { ...task("a", "running"), title: "general-purpose", description: "Review the README" };
     expect(reconcileBackgroundTasks([remembered], ["a"])[0]).toMatchObject({
       title: "general-purpose",
       description: "Review the README",
       status: "running",
     });
+  });
+
+  it("does not turn a blocked row into a running one", () => {
+    const blocked = { ...task("a", "running"), status: "blocked" as const };
+    expect(reconcileBackgroundTasks([blocked], ["a"])[0].status).toBe("blocked");
   });
 
   it("changes nothing without a running id", () => {
@@ -278,7 +416,7 @@ describe("reconcileBackgroundTasks", () => {
 
   it("matches on either id, since a completion can be reported under the tool use id", () => {
     const remembered = { taskId: "agent-1", toolUseId: "tool-1", status: "completed" as const, title: "Agent", description: "d" };
-    expect(reconcileBackgroundTasks([remembered], ["tool-1"])[0].status).toBe("running");
+    expect(reconcileBackgroundTasks([remembered], ["tool-1"])[0].status).toBe("completed");
     expect(reconcileBackgroundTasks([remembered], ["tool-1"])).toHaveLength(1);
   });
 });

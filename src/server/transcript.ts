@@ -76,6 +76,136 @@ interface QueuedCommandAttachment {
   prompt?: unknown;
   commandMode?: string;
   origin?: { kind?: string };
+  /** The CLI's own summary of a finished background task. */
+  usage?: { totalTokens?: number; toolUses?: number; durationMs?: number };
+  timestamp?: string;
+}
+
+/** A background-task notice the CLI writes into the transcript. The same
+ *  attachment type carries the user's mid-turn messages; only this commandMode
+ *  is the CLI reporting that a task finished. */
+export interface TaskNotification {
+  taskId: string;
+  toolUseId: string;
+  status: "completed" | "failed" | "stopped" | "killed";
+  summary?: string;
+  result?: string;
+  tokens?: number;
+  toolUses?: number;
+  durationMs?: number;
+  /** When the CLI wrote the notice, from the entry's timestamp. */
+  at: number;
+}
+
+const TASK_NOTIFICATION_STATUSES = new Set<TaskNotification["status"]>(["completed", "failed", "stopped", "killed"]);
+
+/** The CLI writes XML-escaped text: an agent summary with "&" arrives as
+ *  `&amp;`, and a background command's "2>&1" as `2&gt;&amp;1`. */
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&#x([0-9a-f]+);/gi, (whole, hex: string) => codepointToString(Number.parseInt(hex, 16), whole))
+    .replace(/&#(\d+);/g, (whole, dec: string) => codepointToString(Number(dec), whole))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function codepointToString(codepoint: number, fallback: string): string {
+  if (!Number.isFinite(codepoint) || codepoint < 0 || codepoint > 0x10ffff) return fallback;
+  try {
+    return String.fromCodePoint(codepoint);
+  } catch {
+    return fallback;
+  }
+}
+
+function xmlTag(xml: string, tag: string): string | undefined {
+  const match = xml.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
+  const value = match?.[1].trim();
+  return value ? decodeXmlEntities(value) : undefined;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function countFrom(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** A timestamp as milliseconds, or 0 for a missing or malformed one. Zero is
+ *  stable across the watcher's repeated tail reads; "now" would beat the
+ *  watermark on every read and could resurrect a cleared row. */
+function parseTimestamp(value: string | undefined): number {
+  const parsed = value ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * The notification a `task-notification` entry carries, or null for any other
+ * entry or an unreadable block.
+ *
+ * The CLI writes the notice in one of three shapes. Mid-turn it is a queued
+ * command attachment (commandMode "task-notification") whose prompt is an XML
+ * block, with the same usage numbers beside it. When it arrives after the
+ * turn ended, it is the user entry that re-enters the turn, with the XML as
+ * its string content and the usage only inside the block. A notice the CLI
+ * queued but never delivered (the user interrupted the turn) remains as a
+ * queue-operation enqueue. All are read here; the attachment's usage wins when
+ * more than one form is present, and the watermark dedupes them.
+ */
+export function parseTaskNotification(entry: TranscriptEntry): TaskNotification | null {
+  let prompt: string;
+  let attachmentUsage: QueuedCommandAttachment["usage"];
+  let at: number;
+  const attachment = entry.attachment;
+  const queued =
+    entry.type === "queue-operation" && entry.operation === "enqueue" && typeof entry.content === "string" ? entry.content : null;
+  if (attachment?.commandMode === "task-notification" && typeof attachment.prompt === "string") {
+    prompt = attachment.prompt;
+    attachmentUsage = attachment.usage;
+    at = parseTimestamp(entry.timestamp ?? attachment.timestamp);
+  } else if (
+    entry.type === "user" &&
+    !entry.isMeta &&
+    typeof entry.message?.content === "string" &&
+    entry.message.content.trimStart().startsWith("<task-notification>")
+  ) {
+    prompt = entry.message.content;
+    at = parseTimestamp(entry.timestamp);
+  } else if (queued?.trimStart().startsWith("<task-notification>")) {
+    prompt = queued;
+    at = parseTimestamp(entry.timestamp);
+  } else {
+    return null;
+  }
+  const taskId = xmlTag(prompt, "task-id");
+  if (!taskId) return null;
+  const status = xmlTag(prompt, "status");
+  if (!status || !TASK_NOTIFICATION_STATUSES.has(status as TaskNotification["status"])) return null;
+
+  // The real <usage> comes after <result>, which is arbitrary agent text: take
+  // the last block so a report that quotes a usage block cannot spoof it.
+  const usageXml = [...prompt.matchAll(/<usage>([\s\S]*?)<\/usage>/g)].at(-1)?.[1];
+  const tokens = finiteNumber(attachmentUsage?.totalTokens) ?? (usageXml ? countFrom(xmlTag(usageXml, "subagent_tokens")) : undefined);
+  const toolUses = finiteNumber(attachmentUsage?.toolUses) ?? (usageXml ? countFrom(xmlTag(usageXml, "tool_uses")) : undefined);
+  const durationMs = finiteNumber(attachmentUsage?.durationMs) ?? (usageXml ? countFrom(xmlTag(usageXml, "duration_ms")) : undefined);
+
+  return {
+    taskId,
+    toolUseId: xmlTag(prompt, "tool-use-id") ?? taskId,
+    status: status as TaskNotification["status"],
+    summary: xmlTag(prompt, "summary"),
+    result: xmlTag(prompt, "result"),
+    tokens,
+    toolUses,
+    durationMs,
+    at,
+  };
 }
 
 /**
@@ -321,8 +451,10 @@ function stripCliXml(text: string): string {
 const INITIAL_CHUNK_SIZE = 64 * 1024; // 64KB
 const MAX_CHUNK_SIZE = 4 * 1024 * 1024;
 
-/** Entry types parseLines builds the chat from. */
-const CHAT_ENTRY_TYPES = new Set(["user", "assistant", "attachment", "system", "progress", "result"]);
+/** Entry types parseLines builds the chat from. A queue-operation line can
+ *  hold a task notification the CLI queued but never delivered; it produces no
+ *  message of its own. */
+const CHAT_ENTRY_TYPES = new Set(["user", "assistant", "attachment", "system", "progress", "result", "queue-operation"]);
 const LEADING_TYPE_RE = /^\{"type":"([^"]*)"/;
 
 /**
@@ -416,7 +548,14 @@ async function parsePage(
   lines: string[],
   byteOffset: number,
   pageLines: number,
-): Promise<{ messages: ChatMessage[]; lastUsage: { used: number; total: number } | null; lines: string[]; byteOffset: number }> {
+): Promise<{
+  messages: ChatMessage[];
+  lastUsage: { used: number; total: number } | null;
+  taskNotifications: TaskNotification[];
+  agentsKilledAt?: number;
+  lines: string[];
+  byteOffset: number;
+}> {
   let parsed = parseLines(lines);
   while (parsed.messages.length === 0 && byteOffset > 0) {
     const more = await readMoreLines(filePath, byteOffset, pageLines);
@@ -525,6 +664,11 @@ export interface TranscriptResult {
   byteOffset: number;
   totalSize: number;
   lastUsage: { used: number; total: number } | null;
+  /** Completed, failed, stopped or killed background tasks the CLI reported in
+   *  the parsed window. */
+  taskNotifications: TaskNotification[];
+  /** The newest `system/agents_killed` marker, if the window holds one. */
+  agentsKilledAt?: number;
 }
 
 // CLI local commands (e.g. /context) emit ANSI-colored output. Strip escape
@@ -565,7 +709,12 @@ function effortOf(entry: TranscriptEntry): ThinkingLevel | undefined {
   return typeof value === "string" && THINKING_LEVELS.includes(value as ThinkingLevel) ? (value as ThinkingLevel) : undefined;
 }
 
-function parseLines(lines: string[]): { messages: ChatMessage[]; lastUsage: { used: number; total: number } | null } {
+function parseLines(lines: string[]): {
+  messages: ChatMessage[];
+  lastUsage: { used: number; total: number } | null;
+  taskNotifications: TaskNotification[];
+  agentsKilledAt?: number;
+} {
   const messages: ChatMessage[] = [];
   const messageById = new Map<string, ChatMessage>();
   const toolUseMap = new Map<string, ToolUse>();
@@ -573,6 +722,8 @@ function parseLines(lines: string[]): { messages: ChatMessage[]; lastUsage: { us
   // turns under the SAME entry uuid; without this they would render as duplicate
   // bubbles (the id falls back to entry.uuid, so the re-log collides and is skipped).
   const seenUserIds = new Set<string>();
+  const taskNotifications: TaskNotification[] = [];
+  let agentsKilledAt: number | undefined;
   let lastUserOrToolResultTs = 0;
   let lastUsage: { used: number; total: number } | null = null;
   let contextWindowSize = 200_000;
@@ -584,6 +735,12 @@ function parseLines(lines: string[]): { messages: ChatMessage[]; lastUsage: { us
     } catch {
       continue;
     }
+
+    // The CLI reports a finished task either as an attachment or as the user
+    // entry that re-enters an idle turn; collect it before either is handled
+    // as conversation content.
+    const notification = parseTaskNotification(entry);
+    if (notification) taskNotifications.push(notification);
 
     // Extract usage data as we parse
     if (entry.type === "result") {
@@ -686,6 +843,13 @@ function parseLines(lines: string[]): { messages: ChatMessage[]; lastUsage: { us
           timestamp: entry.timestamp ? new Date(entry.timestamp).getTime() : Date.now(),
         });
       }
+      continue;
+    }
+
+    if (entry.type === "system" && entry.subtype === "agents_killed") {
+      // CLI 2.1.326 names no ids here, so this is "every running agent is
+      // gone". Phase 5 applies it; collecting the newest marker is enough now.
+      agentsKilledAt = parseTimestamp(entry.timestamp);
       continue;
     }
 
@@ -872,7 +1036,7 @@ function parseLines(lines: string[]): { messages: ChatMessage[]; lastUsage: { us
     }
   }
 
-  return { messages, lastUsage };
+  return { messages, lastUsage, taskNotifications, agentsKilledAt };
 }
 
 const TAIL_LINES = 150;
@@ -880,7 +1044,9 @@ const _PAGE_SIZE = 50;
 
 export async function loadTranscript(sessionId: string, cwd: string, options?: { tailLines?: number }): Promise<TranscriptResult> {
   const fp = getTranscriptPath(sessionId, cwd);
-  if (!existsSync(fp)) return { messages: [], byteOffset: 0, totalSize: 0, lastUsage: null };
+  if (!existsSync(fp)) {
+    return { messages: [], byteOffset: 0, totalSize: 0, lastUsage: null, taskNotifications: [], agentsKilledAt: undefined };
+  }
 
   const t0 = performance.now();
   const tailCount = options?.tailLines;
@@ -906,7 +1072,7 @@ export async function loadTranscript(sessionId: string, cwd: string, options?: {
   const tRead = performance.now();
 
   const page = await parsePage(fp, lines, byteOffset, tailCount ?? TAIL_LINES);
-  const { messages, lastUsage } = page;
+  const { messages, lastUsage, taskNotifications, agentsKilledAt } = page;
   const tParse = performance.now();
 
   const sid = sessionId.slice(0, 8);
@@ -914,7 +1080,7 @@ export async function loadTranscript(sessionId: string, cwd: string, options?: {
     `[transcript:${sid}] ${readLabel}: ${page.lines.length} lines, ${messages.length} msgs | read=${(tRead - t0).toFixed(0)}ms parse=${(tParse - tRead).toFixed(0)}ms total=${(tParse - t0).toFixed(0)}ms`,
   );
 
-  return { messages, byteOffset: page.byteOffset, totalSize, lastUsage };
+  return { messages, byteOffset: page.byteOffset, totalSize, lastUsage, taskNotifications, agentsKilledAt };
 }
 
 /**

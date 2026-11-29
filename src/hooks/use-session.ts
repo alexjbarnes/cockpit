@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { deriveAgentTasks } from "@/lib/agent-tasks";
+import { capBackgroundTasks, deriveAgentTasks, isTerminalTaskStatus } from "@/lib/agent-tasks";
 import { type ContextSize, DEFAULT_CONTEXT_SIZE, resolveModel } from "@/lib/models";
 import type { PlanAnswerExtras } from "@/lib/plan-review/approval";
 import type { ProgramStatusSnapshot } from "@/lib/program-status";
@@ -161,6 +161,36 @@ interface UseSessionReturn {
   cancelThinkingCheck: () => void;
 }
 
+/** Cleared agent ids remembered per page: 256 rows, two ids each. */
+const CLEARED_TASK_ID_CAP = 512;
+
+/** Rows that survive a task_sync: a settled outcome, or a row waiting on the
+ *  user (blocked). */
+function survivesTaskSync(task: BackgroundTask): boolean {
+  return isTerminalTaskStatus(task.status) || task.status === "blocked";
+}
+
+/** Drop terminal rows and remember their ids, so derivation cannot rebuild one
+ *  before the echoed user prompt reaches this page (or during a mid-turn send,
+ *  where no new user prompt will be written at all). */
+function clearTerminalTasks(tasks: BackgroundTask[], cleared: Set<string>): BackgroundTask[] {
+  const kept: BackgroundTask[] = [];
+  for (const task of tasks) {
+    if (!isTerminalTaskStatus(task.status)) {
+      kept.push(task);
+      continue;
+    }
+    cleared.add(task.taskId);
+    cleared.add(task.toolUseId);
+  }
+  while (cleared.size > CLEARED_TASK_ID_CAP) {
+    const oldest = cleared.values().next().value;
+    if (oldest === undefined) break;
+    cleared.delete(oldest);
+  }
+  return kept;
+}
+
 export function useSession(sessionId: string, cwd?: string, historyView?: boolean): UseSessionReturn {
   const { send, subscribe, connected } = useWebSocket();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -194,6 +224,10 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   const [initData, setInitData] = useState<InitData | null>(null);
   const [activeModelId, setActiveModelId] = useState<string | null>(null);
   const [hookTasks, setHookTasks] = useState<BackgroundTask[]>([]);
+  // Agent ids whose terminal row a user turn cleared. Derivation must not
+  // rebuild them from the transcript's Agent tool use; a resumed agent appears
+  // through its hook row instead.
+  const clearedTaskIdsRef = useRef<Set<string>>(new Set());
   const [programStatus, setProgramStatus] = useState<ProgramStatusSnapshot>({ root: null, children: [] });
   const [btw, setBtw] = useState<BtwState | null>(null);
   const [promptHistory, setPromptHistory] = useState<string[]>([]);
@@ -380,12 +414,9 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
               setMessages((prev) => prev.filter((m) => m.id !== "streaming"));
               setPendingQuestions([]);
               setRateLimitStatus(null);
-              setHookTasks((prev) => {
-                if (prev.some((t) => t.status === "running")) {
-                  return prev.filter((t) => t.status !== "running");
-                }
-                return prev;
-              });
+              // Running tasks are not cleared here: the server replays its own
+              // authoritative list (session:task_sync) just before history, and
+              // an agent that is still working outlives the turn that started it.
             }
           }
 
@@ -781,60 +812,79 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           setHookTasks((prev) => {
             const existing = prev.find((t) => t.taskId === msg.task.taskId);
             if (existing) {
-              return prev.map((t) =>
-                t.taskId === msg.task.taskId
-                  ? {
-                      ...t,
-                      status: msg.task.status,
-                      title: t.title || msg.task.title,
-                      description: msg.task.description || t.description,
-                      // Presence, not truthiness: "" is the current tool
-                      // clearing, while an absent field says nothing.
-                      activity: "activity" in msg.task ? msg.task.activity || undefined : t.activity,
-                      summary: msg.task.summary !== undefined ? msg.task.summary : t.summary,
-                      startedAt: msg.task.startedAt ?? t.startedAt,
-                      lastActivityAt: msg.task.lastActivityAt ?? t.lastActivityAt,
-                    }
-                  : t,
+              return capBackgroundTasks(
+                prev.map((t) =>
+                  t.taskId === msg.task.taskId
+                    ? {
+                        ...t,
+                        // The notification names the launching tool use, which is
+                        // how the row joins the transcript's Agent card. A plain
+                        // hook update names only the agent id and must not undo
+                        // that join.
+                        toolUseId: t.toolUseId === t.taskId && msg.task.toolUseId ? msg.task.toolUseId : t.toolUseId,
+                        status: msg.task.status,
+                        title: t.title || msg.task.title,
+                        description: msg.task.description || t.description,
+                        // Presence, not truthiness: "" is the current tool
+                        // clearing, while an absent field says nothing.
+                        activity: "activity" in msg.task ? msg.task.activity || undefined : t.activity,
+                        summary: msg.task.summary !== undefined ? msg.task.summary : t.summary,
+                        startedAt: msg.task.startedAt ?? t.startedAt,
+                        lastActivityAt: msg.task.lastActivityAt ?? t.lastActivityAt,
+                        tokens: msg.task.tokens !== undefined ? msg.task.tokens : t.tokens,
+                        toolUses: msg.task.toolUses !== undefined ? msg.task.toolUses : t.toolUses,
+                        durationMs: msg.task.durationMs !== undefined ? msg.task.durationMs : t.durationMs,
+                      }
+                    : t,
+                ),
               );
             }
-            return [...prev, msg.task];
+            return capBackgroundTasks([...prev, msg.task]);
           });
-          if (msg.task.status === "completed") {
-            setTimeout(() => {
-              setHookTasks((prev) => prev.filter((t) => t.taskId !== msg.task.taskId));
-            }, 5000);
-          }
+          // Terminal rows now survive until the next user turn, so the result,
+          // summary and usage stay readable; that clear is the only removal.
           break;
         }
 
         case "session:task_sync": {
           // The CLI's own view of what is in flight, so it replaces the list
           // rather than merging: an id it omits is genuinely finished. Recent
-          // completions are kept so a result does not vanish mid-read. The
-          // sync carries no activity or timing, so those are carried over from
-          // the row it replaces: otherwise every Stop (which carries a sync)
-          // would blank the tool an agent is in the middle of running.
+          // terminal rows are kept so a result does not vanish mid-read. The
+          // sync carries no activity, timing or usage, so those are carried
+          // over from the row it replaces: otherwise every Stop (which carries
+          // a sync) would blank the tool an agent is in the middle of running.
           setHookTasks((prev) => {
-            const synced = new Set(msg.tasks.map((t) => t.taskId));
+            // A user turn sends the whole list with this flag: the rows the
+            // previous turn finished are no longer the current picture, in
+            // this tab and every other one.
+            const clearFinished = msg.clearFinished === true;
+            const base = clearFinished ? clearTerminalTasks(prev, clearedTaskIdsRef.current) : prev;
+            const tasks = clearFinished ? clearTerminalTasks(msg.tasks, clearedTaskIdsRef.current) : msg.tasks;
+            const synced = new Set(tasks.map((t) => t.taskId));
             // A sync is authoritative for what is running, never for an
-            // outcome: a completed or failed row is kept even when the sync
+            // outcome: a terminal or blocked row is kept even when the sync
             // omits it or still lists it running.
-            const terminal = (t: BackgroundTask) => t.status === "completed" || t.status === "failed";
-            const keptFinished = prev.filter((t) => terminal(t) && !synced.has(t.taskId));
-            const merged = msg.tasks.map((task) => {
-              const held = prev.find((t) => t.taskId === task.taskId);
+            const keptFinished = base.filter((t) => survivesTaskSync(t) && !synced.has(t.taskId));
+            const merged = tasks.map((task) => {
+              const held = base.find((t) => t.taskId === task.taskId);
               if (!held) return task;
+              const heldSettled = survivesTaskSync(held);
               return {
                 ...task,
-                status: terminal(held) ? held.status : task.status,
+                // A settled row keeps the launching tool use id the
+                // notification supplied; the sync only knows the agent id.
+                toolUseId: heldSettled ? held.toolUseId : task.toolUseId,
+                status: heldSettled ? held.status : task.status,
                 activity: task.activity ?? held.activity,
                 summary: task.summary ?? held.summary,
                 startedAt: task.startedAt ?? held.startedAt,
                 lastActivityAt: task.lastActivityAt ?? held.lastActivityAt,
+                tokens: task.tokens ?? held.tokens,
+                toolUses: task.toolUses ?? held.toolUses,
+                durationMs: task.durationMs ?? held.durationMs,
               };
             });
-            return [...merged, ...keptFinished];
+            return capBackgroundTasks([...merged, ...keptFinished]);
           });
           break;
         }
@@ -1284,6 +1334,15 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
         return;
       }
 
+      // A message opens a new user turn, so this tab drops the previous turn's
+      // terminal rows at once and remembers their ids so derivation cannot
+      // rebuild them before the echoed prompt arrives. Slash commands are
+      // handled by the server, which sends its own clear when the command
+      // actually resets the conversation.
+      if (!text.trim().startsWith("/")) {
+        setHookTasks((prev) => clearTerminalTasks(prev, clearedTaskIdsRef.current));
+      }
+
       // Queue message server-side when responding
       if (isRespondingRef.current) {
         queuedTextsRef.current.push({ text, apiText, images, documents, textFiles });
@@ -1566,7 +1625,10 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   // Agents come from the message stream, not from hooks: the CLI reports a
   // subagent's completion but never its start, so a hook-only list stayed
   // empty for exactly as long as an agent was actually running.
-  const backgroundTasks = useMemo(() => deriveAgentTasks(messages, hookTasks, isResponding), [messages, hookTasks, isResponding]);
+  const backgroundTasks = useMemo(
+    () => deriveAgentTasks(messages, hookTasks, isResponding, clearedTaskIdsRef.current),
+    [messages, hookTasks, isResponding],
+  );
 
   return {
     messages,

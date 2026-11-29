@@ -101,7 +101,14 @@ describe("TranscriptWatcher", () => {
     });
     const onUpdate = vi.fn();
     const messages = [{ id: "1", role: "user" }];
-    mockLoadTranscript.mockResolvedValue({ messages, totalSize: 500, lastUsage: { used: 10, total: 100 } });
+    const notifications = [{ taskId: "a1", toolUseId: "call_1", status: "completed", at: 5 }];
+    mockLoadTranscript.mockResolvedValue({
+      messages,
+      totalSize: 500,
+      lastUsage: { used: 10, total: 100 },
+      taskNotifications: notifications,
+      agentsKilledAt: 123,
+    });
     const { TranscriptWatcher } = await import("@/server/transcript-watcher");
     const watcher = new TranscriptWatcher("sess-1", "/tmp", onUpdate);
     watcher.start();
@@ -109,7 +116,9 @@ describe("TranscriptWatcher", () => {
     changeCallback!();
     await vi.advanceTimersByTimeAsync(300);
 
-    expect(onUpdate).toHaveBeenCalledWith(messages, { used: 10, total: 100 });
+    // The notifications and the killed marker ride along with the messages:
+    // the session manager applies the first and collects the second.
+    expect(onUpdate).toHaveBeenCalledWith(messages, { used: 10, total: 100 }, notifications, 123);
     await watcher.stop();
   });
 

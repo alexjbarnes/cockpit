@@ -1,14 +1,54 @@
 "use client";
 
-import { Activity, CheckCircle2, ChevronRight, Loader2, X, XCircle } from "lucide-react";
+import { Activity, Ban, CheckCircle2, ChevronRight, Loader2, Pause, Square, X, XCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { isTerminalTaskStatus } from "@/lib/agent-tasks";
 import { agentFromTask } from "@/lib/agent-transcript";
 import type { BackgroundTask } from "@/types";
 import { useAgentTranscripts } from "./agent-transcript-modal";
 
 interface BackgroundTasksButtonProps {
   tasks: BackgroundTask[];
+}
+
+function formatTokens(tokens: number): string {
+  return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : String(tokens);
+}
+
+function formatDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds === 0) return ms > 0 ? "<1s" : "0s";
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return minutes > 0 ? `${minutes}m ${String(seconds).padStart(2, "0")}s` : `${seconds}s`;
+}
+
+/** The usage the CLI reported for a finished task, or undefined when it
+ *  reported none of it. An absent count is left off rather than shown as 0. */
+function taskUsage(task: BackgroundTask): string | undefined {
+  const parts: string[] = [];
+  if (task.toolUses !== undefined) parts.push(`${task.toolUses} tool${task.toolUses === 1 ? "" : "s"}`);
+  if (task.tokens !== undefined) parts.push(`${formatTokens(task.tokens)} tokens`);
+  if (task.durationMs !== undefined) parts.push(formatDuration(task.durationMs));
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function TaskStatusIcon({ status }: { status: BackgroundTask["status"] }) {
+  switch (status) {
+    case "completed":
+      return <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-green-500" />;
+    case "failed":
+      return <XCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-500" />;
+    case "killed":
+      return <Ban className="h-4 w-4 shrink-0 mt-0.5 text-muted-foreground" />;
+    case "stopped":
+      return <Square className="h-4 w-4 shrink-0 mt-0.5 text-muted-foreground" />;
+    case "blocked":
+      return <Pause className="h-4 w-4 shrink-0 mt-0.5 text-amber-500" />;
+    default:
+      return <Loader2 className="h-4 w-4 shrink-0 mt-0.5 animate-spin text-muted-foreground" />;
+  }
 }
 
 export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
@@ -60,43 +100,41 @@ export function BackgroundTasksButton({ tasks }: BackgroundTasksButtonProps) {
               <p className="text-sm text-muted-foreground py-4 text-center">No background tasks</p>
             ) : (
               <div className="space-y-2 max-h-64 overflow-y-auto">
-                {tasks.map((task) => (
-                  <button
-                    type="button"
-                    key={task.taskId}
-                    disabled={!agentTranscripts}
-                    onClick={() => {
-                      // The list closes behind it, so closing the transcript
-                      // goes straight back to the chat.
-                      setOpen(false);
-                      agentTranscripts?.openAgent(agentFromTask(task));
-                    }}
-                    className="flex w-full items-start gap-3 rounded-md border border-border px-3 py-2.5 text-left enabled:hover:bg-muted/50"
-                    data-testid="background-task"
-                    data-status={task.status}
-                  >
-                    {task.status === "completed" ? (
-                      <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-green-500" />
-                    ) : task.status === "failed" ? (
-                      <XCircle className="h-4 w-4 shrink-0 mt-0.5 text-red-500" />
-                    ) : (
-                      <Loader2 className="h-4 w-4 shrink-0 mt-0.5 animate-spin text-muted-foreground" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="text-sm truncate">{task.title || task.description}</div>
-                      {task.title && task.description && task.description !== task.title && (
-                        <div className="text-xs text-muted-foreground truncate mt-0.5">{task.description}</div>
-                      )}
-                      {task.activity && task.activity !== (task.title || task.description) && (
-                        <div className="text-xs text-muted-foreground truncate mt-0.5">{task.activity}</div>
-                      )}
-                      {(task.status === "completed" || task.status === "failed") && task.summary && (
-                        <div className="text-xs text-muted-foreground truncate mt-0.5">{task.summary}</div>
-                      )}
-                    </div>
-                    {agentTranscripts && <ChevronRight className="h-4 w-4 shrink-0 mt-0.5 text-muted-foreground" />}
-                  </button>
-                ))}
+                {tasks.map((task) => {
+                  const usage = taskUsage(task);
+                  return (
+                    <button
+                      type="button"
+                      key={task.taskId}
+                      disabled={!agentTranscripts}
+                      onClick={() => {
+                        // The list closes behind it, so closing the transcript
+                        // goes straight back to the chat.
+                        setOpen(false);
+                        agentTranscripts?.openAgent(agentFromTask(task));
+                      }}
+                      className="flex w-full items-start gap-3 rounded-md border border-border px-3 py-2.5 text-left enabled:hover:bg-muted/50"
+                      data-testid="background-task"
+                      data-status={task.status}
+                    >
+                      <TaskStatusIcon status={task.status} />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm truncate">{task.title || task.description}</div>
+                        {task.title && task.description && task.description !== task.title && (
+                          <div className="text-xs text-muted-foreground truncate mt-0.5">{task.description}</div>
+                        )}
+                        {task.activity && task.activity !== (task.title || task.description) && (
+                          <div className="text-xs text-muted-foreground truncate mt-0.5">{task.activity}</div>
+                        )}
+                        {isTerminalTaskStatus(task.status) && task.summary && task.summary !== task.description && (
+                          <div className="text-xs text-muted-foreground truncate mt-0.5">{task.summary}</div>
+                        )}
+                        {usage && <div className="text-xs text-muted-foreground truncate mt-0.5">{usage}</div>}
+                      </div>
+                      {agentTranscripts && <ChevronRight className="h-4 w-4 shrink-0 mt-0.5 text-muted-foreground" />}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
