@@ -49,13 +49,7 @@ function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessi
   const containerRef = useRef<HTMLDivElement>(null);
   const [splitRatio, setSplitRatio] = useState(0.5);
   // Files & changes rail: open state and width are remembered per session.
-  const {
-    open: rightOpen,
-    width: rightWidth,
-    setOpen: setRightOpen,
-    setWidth: setRightWidth,
-    toggle: toggleRight,
-  } = useSessionRightPanel(sessionId);
+  const { open: rightOpen, width: rightWidth, setWidth: setRightWidth, toggle: toggleRight } = useSessionRightPanel(sessionId);
   // Where the CLI is actually working. EnterWorktree moves a session into a
   // git worktree; the file tree, diffs, changes and new terminals follow it,
   // and the tag above the tabs says which worktree it is.
@@ -349,7 +343,7 @@ function TabbedContent({ sessionId, cwd, initialName, historyView }: TabbedSessi
             onResize={(delta) => setRightWidth((prev) => Math.max(RIGHT_PANEL_MIN_WIDTH, prev + delta))}
             testId="session-right-panel-resize"
           />
-          <SessionRightPanel cwd={liveCwd} width={rightWidth} onClose={() => setRightOpen(false)} />
+          <SessionRightPanel cwd={liveCwd} width={rightWidth} />
         </>
       )}
     </div>

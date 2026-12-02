@@ -1,6 +1,6 @@
 "use client";
 
-import { ClipboardList, Columns2, FileDiff, FileText, GitBranch, MessageSquare, PanelRight, Terminal, X } from "lucide-react";
+import { ClipboardList, Columns2, FileDiff, FileText, GitBranch, MessageSquare, Terminal, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { usePlanBridge } from "@/contexts/plan-bridge";
 import type { Tab } from "@/contexts/tab-context";
@@ -23,6 +23,17 @@ function tabIcon(tab: Tab) {
     case "plan":
       return <ClipboardList className="h-3 w-3 md:h-3.5 md:w-3.5 shrink-0" />;
   }
+}
+
+/** Orca's panel glyph: a rounded outline with the right column filled, so it
+ *  reads as "the right panel" rather than another split-view control. */
+function RightPanelIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden className={className}>
+      <rect x="1.5" y="3.5" width="13" height="9" rx="2.2" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M12.3 3.5H10V12.5H12.3A2.2 2.2 0 0 0 14.5 10.3V5.7A2.2 2.2 0 0 0 12.3 3.5Z" fill="currentColor" />
+    </svg>
+  );
 }
 
 function tabLabel(tab: Tab): string {
@@ -232,7 +243,7 @@ export function TabBar({ splitRatio, canShowRightPanel = false, rightPanelOpen =
           rightPanelOpen && "text-primary",
         )}
       >
-        <PanelRight className="h-3.5 w-3.5 md:h-4 md:w-4" />
+        <RightPanelIcon className="h-3.5 w-3.5 md:h-4 md:w-4" />
       </button>
     ) : null;
 

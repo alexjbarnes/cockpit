@@ -226,11 +226,9 @@ test("at 1280px the panel is a right rail, and its toggle works with only the Ch
     await toggle.click();
     await expect(rail).toBeVisible();
 
-    // The close button in the rail's own header does the same.
-    await rail.getByRole("button", { name: "Close files & changes" }).click();
-    await expect(rail).toHaveCount(0);
-    await toggle.click();
-    await expect(rail).toBeVisible();
+    // The tab bar's toggle is the only way in and out: no second close button
+    // in the rail's header to mistake for another split-view control.
+    await expect(rail.getByRole("button", { name: "Close files & changes" })).toHaveCount(0);
 
     // The main column keeps room even with the rail at its widest.
     const railWidth = (await rail.boundingBox())?.width ?? 0;
