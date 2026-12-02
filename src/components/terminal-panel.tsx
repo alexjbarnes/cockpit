@@ -53,6 +53,39 @@ export function disposeTerminalInstance(terminalId: string): void {
   }
 }
 
+/**
+ * ghostty-web repaints every open terminal on every animation frame, even when
+ * its tab is hidden or its wrapper was detached by the tab cache, and at a
+ * fractional devicePixelRatio it resizes and repaints the whole canvas each
+ * frame (coder/ghostty-web#198, #208). A few cached terminals are enough to
+ * saturate the renderer and lock the whole page, which is what a Mac browser
+ * at 100% CPU on the Claude TUI tab was doing. Skip the draw while the wrapper
+ * is off screen, and pin the DPR to a whole number so the renderer's size
+ * check converges instead of resizing on every frame.
+ */
+function guardGhosttyRendering(term: GhosttyTerminal): void {
+  const renderer = term.renderer as
+    | {
+        render?: (...args: unknown[]) => void;
+        devicePixelRatio?: number;
+        __cockpitGuarded?: boolean;
+      }
+    | undefined;
+  if (!renderer) return;
+  if (!renderer.__cockpitGuarded) {
+    renderer.__cockpitGuarded = true;
+    const original = renderer.render?.bind(renderer);
+    if (original) {
+      renderer.render = (...args: unknown[]) => {
+        const el = term.element;
+        if (!el || !el.isConnected || el.clientWidth === 0 || el.clientHeight === 0) return;
+        original(...args);
+      };
+    }
+  }
+  renderer.devicePixelRatio = Math.ceil(window.devicePixelRatio || 1);
+}
+
 interface TerminalPanelProps {
   terminalId: string;
   cwd: string;
@@ -440,6 +473,15 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active 
           theme: initial.terminalTheme,
           scrollback: initial.terminalScrollback,
         });
+      }
+
+      if (term) {
+        guardGhosttyRendering(term);
+        const onWindowResize = () => {
+          if (term) guardGhosttyRendering(term);
+        };
+        window.addEventListener("resize", onWindowResize);
+        disposables.push({ dispose: () => window.removeEventListener("resize", onWindowResize) });
       }
 
       // Ghostty blinks its canvas cursor whether or not the terminal has
