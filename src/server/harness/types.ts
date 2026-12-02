@@ -81,6 +81,11 @@ export interface HarnessSpawnConfig {
    *  when it differs from the main model. Maps to ANTHROPIC_SMALL_FAST_MODEL. */
   subagentModel?: string;
   contextSize: ContextSize;
+  /** The CLI's auto-compact window in tokens: the session's resolved context
+   *  window, so its "auto" tuning (400k for Opus 5.5 even at 1M) does not
+   *  compact at a third of the window cockpit shows. Omitted outside the
+   *  CLI's accepted 100k–1M range. */
+  autoCompactWindow?: number;
   thinkingLevel: ThinkingLevel;
   supportsEffort: boolean;
   planMode: boolean;

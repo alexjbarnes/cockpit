@@ -190,6 +190,11 @@ export class ClaudeStreamAdapter implements HarnessAdapter {
     delete env.CLAUDE_CODE_ENTRYPOINT;
 
     if (config.providerEnvVars) Object.assign(env, config.providerEnvVars);
+    if (config.autoCompactWindow) {
+      // Align the CLI's auto-compact with the window cockpit resolved: its own
+      // "auto" tuning is below some models' windows (400k for Opus 5.5 at 1M).
+      env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(config.autoCompactWindow);
+    }
 
     // CLAUDE_CODE_DISABLE_1M_CONTEXT is the only switch that forces a model
     // back to 200K regardless of its capability.

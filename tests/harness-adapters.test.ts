@@ -210,6 +210,17 @@ describe("ClaudeStreamAdapter", () => {
     expect(env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
   });
 
+  it("sets CLAUDE_CODE_AUTO_COMPACT_WINDOW from the session's window", () => {
+    spawnHandle({ autoCompactWindow: 1000000 });
+    let env = vi.mocked(spawn).mock.calls[0][2]!.env as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
+
+    vi.clearAllMocks();
+    spawnHandle();
+    env = vi.mocked(spawn).mock.calls[0][2]!.env as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined();
+  });
+
   it("sets ANTHROPIC_SMALL_FAST_MODEL from subagentModel", () => {
     spawnHandle({ subagentModel: "claude-haiku-4-5-20251001" });
     const env = vi.mocked(spawn).mock.calls[0][2]!.env as Record<string, string>;
@@ -431,6 +442,16 @@ describe("ClaudePtyAdapter", () => {
   it("hands the runtime the provider serving the session, for its telemetry", () => {
     adapter.spawn({ ...baseConfig(), providerId: "zen-go" });
     expect(mockPtyInstances[0].opts.providerId).toBe("zen-go");
+  });
+
+  it("sets CLAUDE_CODE_AUTO_COMPACT_WINDOW from the session's window", () => {
+    adapter.spawn(baseConfig({ autoCompactWindow: 1000000 }));
+    let env = mockPtyInstances[0].opts.extraEnv as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
+
+    adapter.spawn(baseConfig());
+    env = mockPtyInstances[1].opts.extraEnv as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined();
   });
 
   describe("permission mode", () => {

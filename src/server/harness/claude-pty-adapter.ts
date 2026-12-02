@@ -250,6 +250,12 @@ export class ClaudePtyAdapter implements HarnessAdapter {
 
     const extraEnv: Record<string, string> = {};
     if (config.providerEnvVars) Object.assign(extraEnv, config.providerEnvVars);
+    if (config.autoCompactWindow) {
+      // The CLI's own "auto" tuning can sit well below the model's window
+      // (400k for Opus 5.5 at 1M); the explicit window makes its auto-compact
+      // agree with the window cockpit shows.
+      extraEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(config.autoCompactWindow);
+    }
     const sizeKey = config.contextSize ?? DEFAULT_CONTEXT_SIZE;
     if (CONTEXT_SIZES[sizeKey].disableEnv) {
       extraEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT = "1";

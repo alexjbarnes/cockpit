@@ -3478,6 +3478,18 @@ Additional Cockpit rules beyond the CLI's defaults:
       session.info.contextSize === "1m" && !allowSonnet1m && modelOneMRequiresCredits(baseCliModel)
         ? "200k"
         : (session.info.contextSize ?? DEFAULT_CONTEXT_SIZE);
+    // The CLI's "auto" auto-compact tuning sits below the model's window (400k
+    // for Opus 5.5 even at 1M), so a 1M session compacted at 36% while
+    // cockpit's gauge showed the full window. Align the CLI with the window
+    // cockpit resolved, within the CLI's accepted 100k–1M range.
+    const autoCompactWindow = (() => {
+      const window = resolved?.model.contextSizes?.includes(effectiveContextSize)
+        ? contextSizeToWindow(effectiveContextSize)
+        : resolved?.model.contextLength && resolved.model.contextLength > 0
+          ? resolved.model.contextLength
+          : contextSizeToWindow(effectiveContextSize);
+      return window >= 100_000 && window <= 1_000_000 ? window : undefined;
+    })();
     this.log(
       sessionId,
       `spawn: info.model=${session.info.model}, resolved=${resolved ? `${resolved.provider.id}:${resolved.model.modelId}` : "null"}, cliModel=${cliModel}`,
@@ -3573,6 +3585,7 @@ Additional Cockpit rules beyond the CLI's defaults:
       providerId: this.slotProviderId(session.info.model),
       subagentModel,
       contextSize: effectiveContextSize,
+      autoCompactWindow,
       thinkingLevel: session.thinkingLevel,
       supportsEffort: this.modelEffortLevels(session.info.model).length > 0,
       planMode: session.planMode,
