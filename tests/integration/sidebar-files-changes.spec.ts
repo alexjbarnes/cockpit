@@ -213,6 +213,8 @@ test("at 1280px the panel is a right rail, and its toggle works with only the Ch
     const rail = page.getByTestId("session-right-panel");
     await expect(rail).toBeVisible({ timeout: 20_000 });
     await expect(rail.getByTestId("files-changes-panel")).toBeVisible();
+    // The panel says which directory its relative paths are under.
+    await expect(rail.getByTestId("files-changes-cwd")).toHaveText(repo);
     await expect(page.getByTestId("sidebar-section-files-changes")).toHaveCount(0);
     const toggle = page.getByTestId("session-right-panel-toggle");
     await expect(toggle).toHaveAttribute("aria-expanded", "true");

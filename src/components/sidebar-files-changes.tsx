@@ -51,6 +51,13 @@ function isMobile(): boolean {
   return typeof window !== "undefined" && window.innerWidth < 768;
 }
 
+/** Home-relative display for the panel's cwd line; the full path stays in the
+ *  title and in the Open file picker. */
+function displayCwd(cwd: string): string {
+  const home = /^\/(?:home|Users)\/[^/]+/.exec(cwd)?.[0];
+  return home ? `~${cwd.slice(home.length)}` : cwd;
+}
+
 function Spinner() {
   return (
     <div className="flex items-center justify-center py-8">
@@ -158,6 +165,11 @@ export function FilesChangesPanel({
 
   return (
     <div data-testid="files-changes-panel" className={cn("flex min-h-0 flex-col", fill && "flex-1")}>
+      <div className="shrink-0 border-b px-3 py-1.5">
+        <p className="truncate font-mono text-xs text-muted-foreground" title={cwd} data-testid="files-changes-cwd">
+          {displayCwd(cwd)}
+        </p>
+      </div>
       <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
         <div className="min-w-0 flex-1">
           <Segmented
