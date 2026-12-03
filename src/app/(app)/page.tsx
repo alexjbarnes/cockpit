@@ -5,7 +5,7 @@ import { SessionList } from "@/components/session-list";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 
 export default function HomePage() {
-  usePageHeader("Cockpit", { usageOnly: true });
+  usePageHeader("Cockpit", { hideActions: true });
   const scrollRef = useScrollRestoration<HTMLDivElement>("sessions-scroll");
 
   return (

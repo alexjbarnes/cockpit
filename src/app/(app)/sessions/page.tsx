@@ -99,7 +99,7 @@ function SortablePinnedRow({
  * overview of every session is one button away.
  */
 export default function PinnedSessionsPage() {
-  usePageHeader("Sessions", { usageOnly: true });
+  usePageHeader("Sessions", { hideActions: true });
   const router = useRouter();
   const { connected } = useWebSocket();
   const [sessions, setSessions] = useState<SessionInfo[]>([]);

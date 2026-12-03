@@ -42,7 +42,6 @@ interface HeaderConfig {
   title: string;
   onRename?: (name: string) => void;
   hideActions?: boolean;
-  usageOnly?: boolean;
   /** A page's own control, shown at the right of the bar whatever the other actions do. */
   actions?: ReactNode;
 }
@@ -116,14 +115,13 @@ export function useShell() {
   return useContext(ShellContext);
 }
 
-export function usePageHeader(title: string, options?: { hideActions?: boolean; usageOnly?: boolean; actions?: ReactNode }) {
+export function usePageHeader(title: string, options?: { hideActions?: boolean; actions?: ReactNode }) {
   const { setHeader } = useShell();
   const hideActions = options?.hideActions;
-  const usageOnly = options?.usageOnly;
   const actions = options?.actions;
   useEffect(() => {
-    setHeader({ title, hideActions, usageOnly, actions });
-  }, [title, hideActions, usageOnly, actions, setHeader]);
+    setHeader({ title, hideActions, actions });
+  }, [title, hideActions, actions, setHeader]);
 }
 
 export function useShellCwd(cwd: string | undefined) {
