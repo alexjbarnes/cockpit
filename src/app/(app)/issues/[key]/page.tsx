@@ -18,6 +18,7 @@ import { useEmbedded } from "@/hooks/use-embedded";
 import { useSettings } from "@/hooks/use-settings";
 import { actorHref, actorLabel, describeActivityAction, issueReturnPath, resolveProjectStatuses, statusColor } from "@/lib/issue-display";
 import { attachmentHref, isImagePath } from "@/lib/markdown-images";
+import { toggleTaskItem } from "@/lib/markdown-tasks";
 import { isModalPath, pageModalMessage } from "@/lib/page-modal";
 import { cn } from "@/lib/utils";
 import type { Issue, IssueActor, IssueAttachment, Project } from "@/types";
@@ -232,6 +233,26 @@ export default function IssueDetailPage() {
       setDetailsError(result.error);
     }
     setSavingDetails(false);
+  }
+
+  /** Tick or untick a task in the rendered description, saving the markdown
+   *  immediately. The optimistic value is what the next click reads, so rapid
+   *  toggles accumulate instead of overwriting each other; a failed save puts
+   *  back the text only if no later toggle has replaced it. */
+  async function toggleDescriptionTask(index: number, checked: boolean) {
+    if (!issue) return;
+    const next = toggleTaskItem(issue.description, index, checked);
+    if (next === issue.description) return;
+    const previous = issue.description;
+    setDetailsError(null);
+    setIssue({ ...issue, description: next });
+    const result = await patchIssue(issue.key, { description: next });
+    if (!result.ok) {
+      setIssue((current) => (current && current.description === next ? { ...current, description: previous } : current));
+      setDetailsError(result.error);
+      return;
+    }
+    setIssue((current) => (current && current.description === next ? result.issue : current));
   }
 
   /** True when the move was saved. */
@@ -545,7 +566,7 @@ export default function IssueDetailPage() {
 
             {!editing ? (
               <div className="border-t pt-4">
-                <MarkdownRender content={issue.description || "*No description.*"} variant="full" />
+                <MarkdownRender content={issue.description || "*No description.*"} variant="full" onTaskToggle={toggleDescriptionTask} />
               </div>
             ) : (
               <div className="space-y-1.5">

@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import type { ComponentProps } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MarkdownCodeBlock } from "@/components/markdown-code-block";
@@ -26,25 +27,58 @@ const FULL_PROSE = "message-prose prose prose-sm max-w-none dark:prose-invert";
 // whatever holds it.
 const LITE_PROSE = "prose prose-sm max-w-none dark:prose-invert [overflow-wrap:anywhere]";
 
+type TaskToggle = (index: number, checked: boolean) => void;
+
+type InputProps = ComponentProps<"input"> & { node?: unknown };
+
+/**
+ * GFM task checkboxes are rendered disabled, so they read as decoration. With
+ * a toggle callback each one is enabled and reports its index among the
+ * document's task items; the counter runs in render order, the same order
+ * toggleTaskItem counts markers in the source.
+ */
+function taskInput(onTaskToggle: TaskToggle) {
+  let index = 0;
+  return ({ node: _node, checked, disabled: _disabled, ...props }: InputProps) => {
+    if (props.type !== "checkbox") return <input {...props} />;
+    const taskIndex = index++;
+    return (
+      <input
+        {...props}
+        type="checkbox"
+        checked={!!checked}
+        onChange={(event) => onTaskToggle(taskIndex, event.target.checked)}
+        className="cursor-pointer"
+        data-testid={`task-checkbox-${taskIndex}`}
+      />
+    );
+  };
+}
+
 interface MarkdownRenderProps {
   content: string;
   variant?: "full" | "lite";
   className?: string;
+  /** Makes GFM task-list checkboxes interactive. The index is the item's
+   *  position among the document's task items, in source order. */
+  onTaskToggle?: TaskToggle;
 }
 
-export function MarkdownRender({ content, variant = "full", className }: MarkdownRenderProps) {
+export function MarkdownRender({ content, variant = "full", className, onTaskToggle }: MarkdownRenderProps) {
   if (variant === "lite") {
+    const components = onTaskToggle ? { ...liteComponents, input: taskInput(onTaskToggle) } : liteComponents;
     return (
       <div className={cn(LITE_PROSE, className)}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={liteComponents}>
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
           {content}
         </ReactMarkdown>
       </div>
     );
   }
+  const components = onTaskToggle ? { ...fullComponents, input: taskInput(onTaskToggle) } : fullComponents;
   return (
     <div className={cn(FULL_PROSE, className)}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={fullComponents}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
         {content}
       </ReactMarkdown>
     </div>
