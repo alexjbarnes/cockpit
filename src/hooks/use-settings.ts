@@ -43,6 +43,8 @@ export interface Settings {
   sessionAlerts: boolean;
   streamRuntimeEnabled: boolean;
   ignoredSessionFolders: string[];
+  hibernateIdleSessions: boolean;
+  hibernateIdleMinutes: number;
   terminalFontSize: number;
   terminalTheme: TerminalTheme;
   terminalScrollback: number;
@@ -73,6 +75,8 @@ const defaultSettings: Settings = {
   sessionAlerts: false,
   streamRuntimeEnabled: false,
   ignoredSessionFolders: [],
+  hibernateIdleSessions: true,
+  hibernateIdleMinutes: 30,
   terminalFontSize: 14,
   terminalTheme: "dark" as TerminalTheme,
   terminalScrollback: 1000,

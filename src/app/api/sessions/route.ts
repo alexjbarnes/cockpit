@@ -58,14 +58,22 @@ export async function GET(req: NextRequest) {
         if (blocked) session.blocked = blocked;
         else delete session.blocked;
       }
+      const prefs = getSessionPrefs(session.id);
       const mem = knownMap.get(session.id);
       if (mem) {
         // The scan has the stored title (or the first prompt); the memory
         // entry is often still the folder's basename. A name the user set in
         // Cockpit's /rename is in prefs and wins over both.
         const folder = path.basename(session.cwd) || session.cwd;
-        const prefsName = getSessionPrefs(session.id)?.name;
+        const prefsName = prefs?.name;
         session.name = scannedSessionName(session.name, mem.name, isUserSetName(prefsName, folder) ? prefsName : null);
+        // A sleeping session has no process, so it is absent from the live
+        // merge above; the flag rides in prefs so the sidebar shows it after a
+        // reload (or a server restart) too.
+        if (mem.sleeping) session.sleeping = true;
+        else delete session.sleeping;
+      } else if (prefs?.sleeping) {
+        session.sleeping = true;
       }
     }
   }

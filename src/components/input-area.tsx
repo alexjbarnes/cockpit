@@ -11,6 +11,7 @@ import {
   Hammer,
   Loader2,
   MessageSquare,
+  Moon,
   Paperclip,
   Plug,
   RefreshCw,
@@ -411,6 +412,8 @@ export function InputArea({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [sleeping, setSleeping] = useState(false);
+  const [sleepError, setSleepError] = useState<string | null>(null);
   const [inputFocused, setInputFocused] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"model" | "runtime" | "notifications">("model");
   const [notifyProviders, setNotifyProviders] = useState<NotificationProviderEntry[]>([]);
@@ -423,6 +426,24 @@ export function InputArea({
       // corrupt or absent — start empty
     }
   }, []);
+
+  async function sleepSession() {
+    setSleeping(true);
+    setSleepError(null);
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/sleep`, { method: "POST" });
+      if (res.ok) {
+        setOptionsOpen(false);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setSleepError(data.error || "Could not sleep this session.");
+    } catch {
+      setSleepError("Could not connect.");
+    } finally {
+      setSleeping(false);
+    }
+  }
 
   // The provider list only matters for the Notifications tab, so it is fetched
   // when that tab is opened rather than on every composer mount.
@@ -1166,6 +1187,21 @@ export function InputArea({
                       <RefreshCw className="h-3.5 w-3.5" />
                       Restart agent harness
                     </button>
+
+                    <button
+                      onClick={sleepSession}
+                      disabled={sleeping}
+                      data-testid="sleep-session"
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-border px-4 py-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors disabled:opacity-60"
+                    >
+                      {sleeping ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Moon className="h-3.5 w-3.5" />}
+                      Sleep now
+                    </button>
+                    {sleepError && (
+                      <p className="text-[11px] text-destructive" role="alert">
+                        {sleepError}
+                      </p>
+                    )}
 
                     {isCockpitAgent ? (
                       // The assistant stays a two-state toggle: bypass here

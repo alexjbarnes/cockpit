@@ -47,6 +47,8 @@ describe("defaults", () => {
       sessionAlerts: false,
       streamRuntimeEnabled: false,
       ignoredSessionFolders: [],
+      hibernateIdleSessions: true,
+      hibernateIdleMinutes: 30,
     });
   });
 
@@ -87,6 +89,8 @@ describe("defaults", () => {
       sessionAlerts: false,
       streamRuntimeEnabled: false,
       ignoredSessionFolders: [],
+      hibernateIdleSessions: true,
+      hibernateIdleMinutes: 30,
     });
   });
 

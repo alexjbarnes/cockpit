@@ -50,13 +50,18 @@ export async function GET(req: NextRequest) {
       session.status = running.status;
       session.pendingRequestCount = running.pendingRequestCount;
     }
+    const prefs = getSessionPrefs(session.id);
     const mem = knownMap.get(session.id);
     if (mem) {
       // The scan has the stored title (or the first prompt); the memory entry
       // is often still the folder's basename. A user-set name wins over both.
       const folder = path.basename(session.cwd) || session.cwd;
-      const prefsName = getSessionPrefs(session.id)?.name;
+      const prefsName = prefs?.name;
       session.name = scannedSessionName(session.name, mem.name, isUserSetName(prefsName, folder) ? prefsName : null);
+      if (mem.sleeping) session.sleeping = true;
+      else delete session.sleeping;
+    } else if (prefs?.sleeping) {
+      session.sleeping = true;
     }
   }
 

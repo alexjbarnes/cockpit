@@ -26,6 +26,10 @@ export interface SessionInfo {
   /** The CLI process is up and ready to be attached to (the Claude TUI tab).
    *  Set when the spawn's ready promise resolves, cleared on exit and kill. */
   processAlive?: boolean;
+  /** Cockpit stopped the idle CLI to free its memory. The transcript, tabs and
+   *  scrollback remain; opening or sending to the session respawns it with
+   *  --resume. Status stays "idle" so jobs and workflows keep their meaning. */
+  sleeping?: boolean;
   /** What this session sends out when it finishes, asks, or waits for
    *  approval. Absent means silent, which is the default. */
   notifications?: SessionNotifications;
@@ -601,11 +605,34 @@ export type IssueActor =
   | { kind: "workflow"; workStatus: string; skill: string; runId: string; sessionId: string }
   | { kind: "user" };
 
+/** One option in an agent's question, in the same shape a session's
+ *  AskUserQuestion uses so the two render alike. */
+export interface IssueQuestionOption {
+  label: string;
+  description?: string;
+}
+
+/** A question an agent posted in an issue comment for a person to answer in
+ *  place. `question` is the key answers are stored under. */
+export interface IssueQuestion {
+  question: string;
+  header?: string;
+  options: IssueQuestionOption[];
+  multiSelect?: boolean;
+}
+
 export interface IssueComment {
   id: string;
   body: string; // markdown
   author: IssueActor;
   createdAt: number;
+  /** Present on a comment that asks questions rather than only saying
+   *  something: rendered as a question card the reader answers in place. */
+  questions?: IssueQuestion[];
+  /** The person's answers, keyed by question text. Set once the card has
+   *  been saved; its presence is what makes the card read only. */
+  answers?: Record<string, string>;
+  answeredAt?: number;
 }
 
 /** A file the ui-reviewer agent (or a human) attaches to an issue — a
@@ -638,7 +665,15 @@ export interface IssueActivity {
   id: string;
   createdAt: number;
   actor: IssueActor;
-  kind: "created" | "field_changed" | "commented" | "attachment_added" | "plan_written" | "plan_reviewed";
+  kind:
+    | "created"
+    | "field_changed"
+    | "commented"
+    | "attachment_added"
+    | "questions_asked"
+    | "questions_answered"
+    | "plan_written"
+    | "plan_reviewed";
   field?: IssueActivityField;
   from?: unknown;
   to?: unknown;

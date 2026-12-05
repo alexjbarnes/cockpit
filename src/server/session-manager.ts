@@ -69,6 +69,7 @@ import { UntrustedWorkspaceError } from "./pty-session";
 import { emitSessionQuestionAnswered, emitSessionRequestResolved } from "./session-attention";
 import { notifySessionEvent, type SessionNotifyContext } from "./session-notify";
 import { findChainForCliSession, getSessionPrefs, type SessionRuntime, setSessionPrefs } from "./session-prefs";
+import { isSessionViewed } from "./session-viewers";
 import { getCockpitMcp } from "./singleton";
 import { createStreamState, processEvents, type StreamState } from "./stream-processor";
 import {
@@ -186,6 +187,16 @@ interface Session {
    *  cleared at turn end, so a turn the CLI resumes on its own still counts
    *  from the user's message, as the live counter does. */
   turnStartedAt?: number;
+  /** In-memory activity clock for the idle hibernation sweep. Separate from
+   *  info.lastActiveAt (creation time; the sidebar reads the transcript's
+   *  mtime), so sleeping does not rewrite what the user sees as "last active". */
+  lastActivityAt: number;
+  /** Hibernated: the CLI process was stopped deliberately and the next message
+   *  resumes it. Kept in sync with info.sleeping and the session prefs. */
+  sleeping?: boolean;
+  /** The user stopped the latest turn. Persisted, so a later open after a
+   *  server restart spawns the CLI idle instead of auto-continuing the turn. */
+  manualStop?: boolean;
   /** The permission mode the CLI reports in its hook payloads; undefined until
    *  the running process reports one. Kept for a page that connects later. */
   cliPermissionMode?: string;
@@ -488,6 +499,9 @@ export class SessionManager {
         }
       }
     }, 15000);
+    // Idle hibernation sweep. A no-op while the setting is off; it re-reads
+    // that each minute, so toggling it needs no restart.
+    setInterval(() => this.sweepIdleSessions(), 60_000);
   }
 
   createSession(
@@ -589,6 +603,7 @@ export class SessionManager {
       runContext: options?.runContext,
       workflowContext: options?.workflowContext,
       runEnv: options?.runEnv,
+      lastActivityAt: now,
     });
 
     // Persist everything the session was born with, not just its runtime. These
@@ -720,6 +735,7 @@ export class SessionManager {
           pendingRequestCount: 0,
           notifications: prefs?.notifications,
           ...(prefs?.worktreeCwd && isWorktreeCwd(cwd, prefs.worktreeCwd) ? { worktreeCwd: prefs.worktreeCwd } : {}),
+          ...(prefs?.sleeping ? { sleeping: true } : {}),
         },
         harnessProcess: null,
         emitter: new EventEmitter(),
@@ -768,6 +784,9 @@ export class SessionManager {
         runtime: restoredRuntime,
         cockpitAgent: prefs?.cockpitAgent ?? false,
         cockpitAgentCleanups: [],
+        lastActivityAt: now,
+        sleeping: prefs?.sleeping === true,
+        manualStop: prefs?.manualStop === true,
       };
       this.sessions.set(id, session);
       if (prefs?.cockpitAgent) {
@@ -1198,6 +1217,84 @@ export class SessionManager {
     return !!session?.harnessProcess?.isAlive;
   }
 
+  /** Why this session cannot be hibernated right now, or null when it can. */
+  private hibernateBlock(session: Session, opts?: { manual?: boolean }): string | null {
+    if (session.sleeping) return "Session is already sleeping.";
+    if (!session.harnessProcess?.isAlive) return "Session is not running.";
+    if (session.spawning) return "Session is starting.";
+    if (session.info.status !== "idle") return "Session is still working.";
+    if (session.compacting) return "Session is compacting.";
+    if (session.pendingRequests.size > 0 || (session.info.pendingRequestCount ?? 0) > 0) return "Session is waiting for your answer.";
+    if (session.info.blocked) return "Session is waiting on a dialog.";
+    if (session.queuedMessages.length > 0) return "Session has queued messages.";
+    if ((session.info.agentCount ?? 0) > 0 || session.backgroundTasks.some((task) => task.status === "running")) {
+      return "Session has background work running.";
+    }
+    if ((session.harnessProcess.getRunningTaskIds?.().length ?? 0) > 0) return "Session has background work running.";
+    if (session.runContext || session.workflowContext) return "Session belongs to a running job or workflow.";
+    // The assistant has its own modal lifecycle and no transcript of its own to
+    // resume harmlessly; leave it out of hibernation entirely.
+    if (session.cockpitAgent) return "The Cockpit Assistant is not hibernated.";
+    // Automatic hibernation leaves the session the user is looking at alone;
+    // the manual Sleep action is explicit and may stop it.
+    if (!opts?.manual && isSessionViewed(session.info.id)) return "Session is open.";
+    return null;
+  }
+
+  /**
+   * Stop an idle session's CLI, keeping its record, transcript, tabs and
+   * scrollback. Opening the session or sending a message respawns it with
+   * --resume. Returns the reason when a guard says not now.
+   */
+  hibernateSession(sessionId: string, opts?: { manual?: boolean }): { ok: true } | { ok: false; reason: string } {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { ok: false, reason: "Session is not running." };
+    const blocked = this.hibernateBlock(session, opts);
+    if (blocked) {
+      logDiag(sessionId, "hibernate:blocked", { reason: blocked, manual: opts?.manual === true });
+      return { ok: false, reason: blocked };
+    }
+    logDiag(sessionId, "hibernate", { manual: opts?.manual === true });
+    this.killProcess(session);
+    session.sleeping = true;
+    session.info.sleeping = true;
+    session.info.status = "idle";
+    session.lastActivityAt = Date.now();
+    // Nothing is running (the guards prove it), so these are stale rows only.
+    session.backgroundTasks = [];
+    session.taskNotificationAt.clear();
+    this.notifyAgentsChanged(session, sessionId, 0);
+    setSessionPrefs(sessionId, { sleeping: true });
+    this.emitInfoUpdated(session, sessionId);
+    return { ok: true };
+  }
+
+  /** Clear the sleeping flag and persist it. The caller decides whether to
+   *  spawn; a message's spawn carries its own text, while an open spawns
+   *  without continuing an interrupted turn. */
+  private wakeSession(session: Session, sessionId: string): void {
+    if (!session.sleeping) return;
+    session.sleeping = false;
+    delete session.info.sleeping;
+    session.lastActivityAt = Date.now();
+    setSessionPrefs(sessionId, { sleeping: false });
+    this.emitInfoUpdated(session, sessionId);
+  }
+
+  /** Auto-hibernation sweep, run on a timer: stop sessions that have sat idle
+   *  past the configured window. Reads the setting each time, so toggling it
+   *  takes effect without a restart. */
+  sweepIdleSessions(now = Date.now()): void {
+    const defaults = getDefaults();
+    if (!defaults.hibernateIdleSessions) return;
+    const idleMs = Math.max(1, defaults.hibernateIdleMinutes) * 60_000;
+    for (const [id, session] of this.sessions) {
+      if (!session.harnessProcess?.isAlive || session.sleeping) continue;
+      if (now - session.lastActivityAt < idleMs) continue;
+      this.hibernateSession(id);
+    }
+  }
+
   fixStaleStatus(id: string): void {
     const session = this.sessions.get(id);
     if (session && session.info.status === "running" && !session.harnessProcess?.isAlive) {
@@ -1215,12 +1312,17 @@ export class SessionManager {
       return false;
     }
 
+    // Restarting a sleeping session is an explicit wake: it starts a process,
+    // so it is no longer asleep, and a sleeping session should not have CK-121
+    // type the continuation prompt just because its harness was restarted.
+    const waking = session.sleeping === true;
+    if (waking) this.wakeSession(session, sessionId);
     this.killProcess(session);
     this.dropAllPendingRequests(session, sessionId);
     session.streamingSnapshot = null;
     session.info.status = "idle";
     session.emitter.emit("status", sessionId, "idle");
-    this.spawnProcess(session, sessionId);
+    this.spawnProcess(session, sessionId, undefined, undefined, undefined, { waking });
     this.emitSystem(session, sessionId, "Session restarted — agents and commands reloaded");
     return true;
   }
@@ -1394,6 +1496,7 @@ export class SessionManager {
     // early idle-reset is harmless there — its own Stop event still lands.
     // Unless a message sent mid-turn is still in the CLI's queue: Esc makes the
     // CLI take it up at once as a new turn, whose Stop ends it.
+    let cliTakesQueued = false;
     if (session.runtime === "pty" && session.info.status === "running") {
       session.streamingSnapshot = null;
       if (session.streamState) {
@@ -1404,11 +1507,21 @@ export class SessionManager {
         session.streamState.flushedOnMessageDone = false;
       }
       if (session.harnessProcess.holdsMidTurnMessages?.()) {
+        cliTakesQueued = true;
         logDiag(id, "interrupt:cli-takes-up-queued");
       } else {
         session.info.status = "idle";
         session.emitter.emit("status", id, "idle");
       }
+    }
+    // A turn the user stopped is not a crash. Persist that so a later open
+    // after a server restart spawns the CLI idle instead of sending CK-121's
+    // continuation prompt and running the turn again. The next message clears
+    // it. When the CLI takes up a queued message instead, the turn is not
+    // stopped, so there is nothing to suppress.
+    if (!cliTakesQueued) {
+      session.manualStop = true;
+      setSessionPrefs(id, { manualStop: true });
     }
     this.dropAllPendingRequests(session, id);
     return true;
@@ -2580,6 +2693,7 @@ export class SessionManager {
   private notifyAgentsChanged(session: Session, sessionId: string, count: number): void {
     if (session.info.agentCount === count) return;
     session.info.agentCount = count;
+    this.touchSession(session);
     session.emitter.emit("agents", sessionId, count);
   }
 
@@ -2613,6 +2727,7 @@ export class SessionManager {
     const count = session.pendingRequests.size;
     if (session.info.pendingRequestCount === count) return;
     session.info.pendingRequestCount = count;
+    this.touchSession(session);
     session.emitter.emit("pending", sessionId, count);
   }
 
@@ -2908,6 +3023,7 @@ export class SessionManager {
       console.log(`[sm] turn ended, CLI taking up a queued message for ${sessionId.slice(0, 8)}; staying running`);
     } else if (result.statusChange === "idle") {
       session.info.status = "idle";
+      this.touchSession(session);
       // JOB-DEBUG: every idle emission with why + state, to catch a spurious idle
       // tearing down a job run mid-turn (this is what the scheduler ends a run on).
       const lastEmitEv = result.emit[result.emit.length - 1];
@@ -2942,6 +3058,12 @@ export class SessionManager {
 
   private emitInfoUpdated(session: Session, sessionId: string): void {
     session.emitter.emit("info_updated", sessionId, { ...session.info });
+  }
+
+  /** Mark activity on the hibernation clock. Anything the user or the CLI did
+   *  restarts the idle window. */
+  private touchSession(session: Session): void {
+    session.lastActivityAt = Date.now();
   }
 
   /** Keep the TUI button's enabled state in step with the process, without
@@ -3201,6 +3323,16 @@ Additional Cockpit rules beyond the CLI's defaults:
       logDiag(sessionId, "send:no-session");
       return false;
     }
+    // A sleeping session wakes on the message; the spawn below carries the
+    // text, so CK-121's continuation prompt is not involved.
+    if (session.sleeping) this.wakeSession(session, sessionId);
+    // A new message supersedes a turn the user stopped: clear the persisted
+    // flag so a later restart does not try to continue the old turn.
+    if (session.manualStop) {
+      session.manualStop = false;
+      setSessionPrefs(sessionId, { manualStop: false });
+    }
+    this.touchSession(session);
     // A prompt just went in; the cross-session suggestion list must be rebuilt
     // for the next session that connects rather than served from before it.
     invalidateGlobalPromptHistory();
@@ -3394,7 +3526,8 @@ Additional Cockpit rules beyond the CLI's defaults:
     // async start() resolves for pty), so a second ensureProcess (a WS
     // reconnect, or a startup race) would otherwise spawn a duplicate CLI for
     // the same session — two processes racing on the same --session-id.
-    if (!session || session.harnessProcess?.isAlive || session.spawning) return;
+    if (!session || session.sleeping) return;
+    if (session.harnessProcess?.isAlive || session.spawning) return;
     this.spawnProcess(session, sessionId);
   }
 
@@ -3426,6 +3559,7 @@ Additional Cockpit rules beyond the CLI's defaults:
     text?: string,
     images?: ImageAttachment[],
     documents?: DocumentAttachment[],
+    opts?: { waking?: boolean },
   ): void {
     const willResume = transcriptExists(session.cliSessionId, session.info.cwd);
     this.log(sessionId, `spawning CLI process (resume=${willResume}, model=${session.info.model || "sonnet"}, runtime=${session.runtime})`);
@@ -3437,7 +3571,13 @@ Additional Cockpit rules beyond the CLI's defaults:
     // by the user's next message (or a workflow's continuation prompt).
     let initialText = text;
     let continuing = false;
-    if (!text && willResume && turnState(session.cliSessionId, session.info.cwd) === "interrupted") {
+    if (
+      !text &&
+      !opts?.waking &&
+      !session.manualStop &&
+      willResume &&
+      turnState(session.cliSessionId, session.info.cwd) === "interrupted"
+    ) {
       initialText = CONTINUATION_PROMPT;
       continuing = true;
       this.log(sessionId, "restored session was mid-turn: continuing it");
@@ -3751,6 +3891,7 @@ Additional Cockpit rules beyond the CLI's defaults:
         }
         logDiag(sessionId, "idle:harness-exit", { code, signal: signal ?? null, flushedOnMessageDone: streamState.flushedOnMessageDone });
         session.info.status = "idle";
+        this.touchSession(session);
         session.emitter.emit("status", sessionId, "idle");
 
         if (session.compacting) {

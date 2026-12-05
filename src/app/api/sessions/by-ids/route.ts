@@ -95,6 +95,10 @@ export async function GET(req: NextRequest) {
     const folder = path.basename(hit.cwd) || hit.cwd;
     const userTitle = isUserSetName(prefs?.name, folder) ? prefs?.name : null;
     session.name = scannedSessionName(scanned?.name, mem?.name, userTitle);
+    // A sleeping session has no live process, so it is not in activeMap; the
+    // flag is carried in prefs and in the in-memory record.
+    if (mem?.sleeping || prefs?.sleeping) session.sleeping = true;
+    else delete session.sleeping;
     sessions.push(session);
   }
 

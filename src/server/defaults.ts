@@ -103,6 +103,16 @@ export interface AppDefaults {
    * ignored; opening its direct URL still works. Empty by default.
    */
   ignoredSessionFolders: string[];
+  /**
+   * Stop idle, finished PTY sessions after `hibernateIdleMinutes`, freeing the
+   * CLI process; the next open or message resumes the same transcript. On by
+   * default; the manual Sleep action works either way. See
+   * SessionManager.hibernateSession.
+   */
+  hibernateIdleSessions: boolean;
+  /** How long a session must be idle before the auto-hibernation sweep stops
+   *  it. One minute to a day. */
+  hibernateIdleMinutes: number;
 }
 
 function prefsDir(): string {
@@ -140,6 +150,8 @@ const fallback: AppDefaults = {
   allowSonnet1m: false,
   streamRuntimeEnabled: false,
   ignoredSessionFolders: [],
+  hibernateIdleSessions: true,
+  hibernateIdleMinutes: 30,
 };
 
 /**
@@ -276,6 +288,13 @@ export function setDefaults(partial: Partial<AppDefaults> & { bypassAllPermissio
   if (next.workflowMaxParallel !== undefined) {
     const n = next.workflowMaxParallel;
     if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > WORKFLOW_MAX_PARALLEL_LIMIT) delete next.workflowMaxParallel;
+  }
+  if (next.hibernateIdleSessions !== undefined && typeof next.hibernateIdleSessions !== "boolean") {
+    delete next.hibernateIdleSessions;
+  }
+  if (next.hibernateIdleMinutes !== undefined) {
+    const n = next.hibernateIdleMinutes;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 1440) delete next.hibernateIdleMinutes;
   }
   const updated = { ...current, ...next } as AppDefaults;
   try {

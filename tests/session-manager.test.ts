@@ -7,6 +7,9 @@ vi.mock("node:child_process", () => ({
   spawn: vi.fn(() => {
     const emitter = new EventEmitter();
     const stdin = new (require("node:stream").PassThrough)();
+    // Spy from creation so writes made during spawn() itself (the initialize
+    // control request and an initial user message) are captured.
+    vi.spyOn(stdin, "write");
     return Object.assign(emitter, {
       pid: 99999,
       stdin,
@@ -86,8 +89,8 @@ vi.mock("@/server/session-prefs", () => ({
   findChainForCliSession: vi.fn(() => null),
 }));
 
-vi.mock("@/server/defaults", () => ({
-  getDefaults: () => ({
+const { mockDefaults } = vi.hoisted(() => ({
+  mockDefaults: {
     thinkingLevel: "high",
     permissionMode: "manual",
     sandbox: { enabled: false },
@@ -95,8 +98,11 @@ vi.mock("@/server/defaults", () => ({
     dismissKeyboardOnSend: true,
     thinkingExpanded: false,
     modelSlots: { main: "sonnet" },
-  }),
+    hibernateIdleSessions: false,
+    hibernateIdleMinutes: 30,
+  } as Record<string, unknown>,
 }));
+vi.mock("@/server/defaults", () => ({ getDefaults: () => mockDefaults }));
 
 let capturedPtyOpts: Record<string, unknown> | null = null;
 vi.mock("@/server/pty-runtime", () => {
@@ -141,6 +147,8 @@ import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import { ONE_M_CREDITS_REQUIRED, type ParsedEvent, REQUEST_SETTLED } from "@/server/event-parser";
 import { buildContent } from "@/server/harness/claude-stream-adapter";
 import { SessionManager } from "@/server/session-manager";
+import { getSessionPrefs, setSessionPrefs } from "@/server/session-prefs";
+import { resetViewers, setViewer } from "@/server/session-viewers";
 import { createStreamState } from "@/server/stream-processor";
 
 describe("SessionManager", () => {
@@ -7255,5 +7263,188 @@ describe("SessionManager", () => {
       expect(updates.at(-1)).toEqual({ root: null, children: [] });
       expect(manager.getProgramStatus(session.id)).toEqual({ root: null, children: [] });
     });
+  });
+});
+
+describe("SessionManager hibernation", () => {
+  let manager: SessionManager;
+
+  beforeEach(() => {
+    manager = new SessionManager({ defaultRuntime: "stream" });
+    resetViewers();
+    Object.assign(mockDefaults, { hibernateIdleSessions: false, hibernateIdleMinutes: 30 });
+    vi.mocked(getSessionPrefs).mockReturnValue(undefined);
+    vi.mocked(setSessionPrefs).mockClear();
+  });
+
+  afterEach(() => {
+    resetViewers();
+  });
+
+  function idleSession() {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.info.status = "idle";
+    session.harnessProcess = { isAlive: true, kill: vi.fn(), getRunningTaskIds: () => [] };
+    return { info, session };
+  }
+
+  it("sleeps an idle session, frees the process and keeps the record", () => {
+    const { info, session } = idleSession();
+    const handle = session.harnessProcess;
+
+    expect(manager.hibernateSession(info.id, { manual: true })).toEqual({ ok: true });
+
+    expect(session.sleeping).toBe(true);
+    expect(session.info.sleeping).toBe(true);
+    // Absent and false are the same state here (setProcessAlive leaves the
+    // field unset when it was never true).
+    expect(session.info.processAlive ?? false).toBe(false);
+    expect(session.harnessProcess).toBeNull();
+    expect(handle.kill).toHaveBeenCalledWith("session_reset");
+    expect(setSessionPrefs).toHaveBeenCalledWith(info.id, { sleeping: true });
+  });
+
+  it.each([
+    ["still working", (s: any) => (s.info.status = "running")],
+    ["waiting for an answer", (s: any) => s.pendingRequests.set("req-1", {})],
+    ["background agents", (s: any) => (s.info.agentCount = 1)],
+    ["background tasks", (s: any) => s.backgroundTasks.push({ taskId: "a", status: "running" })],
+    ["queued messages", (s: any) => s.queuedMessages.push({ id: "q", text: "later" })],
+    ["a job or workflow", (s: any) => (s.workflowContext = {})],
+  ])("refuses while the session has %s", (_label, mutate) => {
+    const { info, session } = idleSession();
+    mutate(session);
+    const result = manager.hibernateSession(info.id, { manual: true });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBeTruthy();
+    expect(session.sleeping).toBeUndefined();
+    expect(session.harnessProcess).not.toBeNull();
+  });
+
+  it("refuses when there is no process, and when already asleep", () => {
+    const info = manager.createSession("/tmp");
+    expect(manager.hibernateSession(info.id)).toMatchObject({ ok: false });
+
+    const sleeping = idleSession();
+    sleeping.session.sleeping = true;
+    sleeping.session.info.sleeping = true;
+    expect(manager.hibernateSession(sleeping.info.id, { manual: true })).toMatchObject({
+      ok: false,
+      reason: "Session is already sleeping.",
+    });
+  });
+
+  it("leaves a viewed session alone when auto-swept, but the manual action may sleep it", () => {
+    const { info } = idleSession();
+    setViewer("ws-1", info.id, true);
+
+    expect(manager.hibernateSession(info.id)).toMatchObject({ ok: false, reason: "Session is open." });
+    expect(manager.hibernateSession(info.id, { manual: true })).toEqual({ ok: true });
+  });
+
+  it("sweeps only sessions idle past the configured window", () => {
+    mockDefaults.hibernateIdleSessions = true;
+    mockDefaults.hibernateIdleMinutes = 5;
+    const stale = idleSession();
+    const fresh = idleSession();
+    stale.session.lastActivityAt = Date.now() - 6 * 60_000;
+
+    manager.sweepIdleSessions();
+
+    expect(stale.session.sleeping).toBe(true);
+    expect(fresh.session.sleeping).toBeUndefined();
+  });
+
+  it("restores the sleeping flag from prefs", () => {
+    vi.mocked(getSessionPrefs).mockReturnValue({ sleeping: true, cliSessionId: "cli-1" } as any);
+    const restored = manager.ensureSession("restored-sleeping", "/tmp");
+    expect(restored.sleeping).toBe(true);
+    expect(restored.info.sleeping).toBe(true);
+  });
+
+  it("does not start the CLI when a sleeping session is opened", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.sleeping = true;
+    session.info.sleeping = true;
+    const before = vi.mocked(spawn).mock.calls.length;
+
+    manager.ensureProcess(info.id);
+
+    expect(vi.mocked(spawn).mock.calls.length).toBe(before);
+    expect(session.sleeping).toBe(true);
+    expect(session.info.sleeping).toBe(true);
+    expect(setSessionPrefs).not.toHaveBeenCalledWith(info.id, { sleeping: false });
+  });
+
+  it("wakes on a message and delivers it to the resumed process", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.sleeping = true;
+    session.info.sleeping = true;
+
+    manager.sendMessage(info.id, "hello after sleep");
+
+    expect(session.sleeping).toBe(false);
+    expect(session.info.sleeping).toBeUndefined();
+    const mockSpawn = vi.mocked(spawn);
+    const proc: any = mockSpawn.mock.results[mockSpawn.mock.results.length - 1].value;
+    const writes: string[] = (proc.stdin.write as any).mock.calls.map((call: any[]) => String(call[0]));
+    expect(writes.some((w) => w.includes("hello after sleep"))).toBe(true);
+  });
+});
+
+describe("SessionManager manual stop", () => {
+  let manager: SessionManager;
+
+  beforeEach(() => {
+    manager = new SessionManager({ defaultRuntime: "stream" });
+    vi.mocked(getSessionPrefs).mockReturnValue(undefined);
+    vi.mocked(setSessionPrefs).mockClear();
+  });
+
+  it("persists a manual stop and does not auto-continue the turn on the next spawn", async () => {
+    const transcript = await import("@/server/transcript");
+    vi.mocked(transcript.transcriptExists).mockReturnValue(true);
+    vi.mocked(transcript.turnState).mockReturnValue("interrupted");
+    try {
+      const info = manager.createSession("/tmp");
+      const session = (manager as any).sessions.get(info.id);
+      session.harnessProcess = { isAlive: true, interrupt: vi.fn() };
+
+      expect(manager.interrupt(info.id)).toBe(true);
+      expect(session.manualStop).toBe(true);
+      expect(setSessionPrefs).toHaveBeenCalledWith(info.id, { manualStop: true });
+
+      // A later open (or server restart) spawns the resumed CLI idle rather
+      // than typing the continuation prompt and running the stopped turn.
+      const mockSpawn = vi.mocked(spawn);
+      const before = mockSpawn.mock.calls.length;
+      (manager as any).spawnProcess(session, info.id);
+      expect(mockSpawn.mock.calls.length).toBe(before + 1);
+      const proc: any = mockSpawn.mock.results[mockSpawn.mock.results.length - 1].value;
+      const writes: string[] = (proc.stdin.write as any).mock.calls.map((call: any[]) => String(call[0]));
+      expect(writes.some((w) => w.includes("Continue from where you left off."))).toBe(false);
+      expect(writes.some((w) => w.includes('"type":"user"'))).toBe(false);
+    } finally {
+      vi.mocked(transcript.transcriptExists).mockReturnValue(false);
+      vi.mocked(transcript.turnState).mockReturnValue("none");
+    }
+  });
+
+  it("clears the manual stop when the user sends again", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.manualStop = true;
+
+    manager.sendMessage(info.id, "carry on");
+
+    expect(session.manualStop).toBe(false);
+    expect(setSessionPrefs).toHaveBeenCalledWith(info.id, { manualStop: false });
+    const mockSpawn = vi.mocked(spawn);
+    const proc: any = mockSpawn.mock.results[mockSpawn.mock.results.length - 1].value;
+    const writes: string[] = (proc.stdin.write as any).mock.calls.map((call: any[]) => String(call[0]));
+    expect(writes.some((w) => w.includes("carry on"))).toBe(true);
   });
 });

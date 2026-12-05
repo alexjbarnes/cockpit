@@ -39,6 +39,8 @@ const DOMAIN_LABELS: Record<string, Record<string, string>> = {
     telemetryEnabled: "Telemetry recorded",
     streamRuntimeEnabled: "Stream runtime offered",
     ignoredSessionFolders: "Ignored session folders",
+    hibernateIdleSessions: "Sleep idle sessions",
+    hibernateIdleMinutes: "Idle window (minutes)",
     bypassAllPermissions: "Bypass all permissions",
     permissionMode: "Default permission mode",
     sandbox: "Default sandbox",
