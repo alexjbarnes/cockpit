@@ -10,6 +10,7 @@ import { IssuePlanSection } from "@/components/issues/issue-plan";
 import { IssueWorkflowSection } from "@/components/issues/issue-workflow";
 import { MarkdownImage } from "@/components/markdown-image";
 import { MarkdownRender } from "@/components/markdown-render";
+import { QuestionPrompt, QuestionResult } from "@/components/question-card";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -159,6 +160,12 @@ export default function IssueDetailPage() {
 
   const [commentDraft, setCommentDraft] = useState("");
   const [savingComment, setSavingComment] = useState(false);
+  // A failed answer save remounts that question card (its retry count is part
+  // of its key), so the reader can try again rather than the card locking on
+  // its first failed submit.
+  const [answerErrors, setAnswerErrors] = useState<Record<string, string>>({});
+  const [answerAttempts, setAnswerAttempts] = useState<Record<string, number>>({});
+  const [answering, setAnswering] = useState<string | null>(null);
 
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -328,6 +335,31 @@ export default function IssueDetailPage() {
       setCommentError("Failed to connect");
     } finally {
       setSavingComment(false);
+    }
+  }
+
+  async function submitAnswers(commentId: string, answers: Record<string, string>) {
+    if (!issue) return;
+    setAnswering(commentId);
+    setAnswerErrors((prev) => ({ ...prev, [commentId]: "" }));
+    try {
+      const res = await fetch(`/api/issues/${encodeURIComponent(issue.key)}/comments/${commentId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answers }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAnswerErrors((prev) => ({ ...prev, [commentId]: data.error || "Failed to save answers" }));
+        setAnswerAttempts((prev) => ({ ...prev, [commentId]: (prev[commentId] ?? 0) + 1 }));
+        return;
+      }
+      setIssue(data.issue);
+    } catch {
+      setAnswerErrors((prev) => ({ ...prev, [commentId]: "Failed to connect" }));
+      setAnswerAttempts((prev) => ({ ...prev, [commentId]: (prev[commentId] ?? 0) + 1 }));
+    } finally {
+      setAnswering(null);
     }
   }
 
@@ -671,18 +703,35 @@ export default function IssueDetailPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             {issue.comments.length === 0 && <p className="text-sm text-muted-foreground">No comments yet.</p>}
-            {issue.comments.map((c) => (
-              <div key={c.id} className="border rounded-md p-3">
-                <div className="flex items-center gap-2 text-xs text-muted-foreground mb-1">
-                  <ActorName actor={c.author} className="font-medium text-foreground" />
-                  <span>{formatDate(c.createdAt)}</span>
+            {issue.comments.map((c) => {
+              const answered = c.questions?.length ? c.answers : undefined;
+              return (
+                <div key={`${c.id}-${answerAttempts[c.id] ?? 0}`} className="border rounded-md p-3" data-testid={`issue-comment-${c.id}`}>
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground mb-1">
+                    <ActorName actor={c.author} className="font-medium text-foreground" />
+                    <span>{formatDate(c.createdAt)}</span>
+                  </div>
+                  {/* The description's rendering, not the lite one: comments carry
+                      the same long paths and code, and lite has nothing to wrap
+                      them, so on a phone they ran off the card. */}
+                  {c.body && <MarkdownRender content={c.body} variant="full" />}
+                  {c.questions?.length ? (
+                    answered ? (
+                      <div className="mt-2 space-y-3 rounded-lg border border-border bg-background/50 p-3" data-testid="issue-answers">
+                        <QuestionResult questions={c.questions} answers={new Map(Object.entries(answered))} />
+                        {c.answeredAt && <div className="text-[11px] text-muted-foreground">Answered {formatDate(c.answeredAt)}</div>}
+                      </div>
+                    ) : (
+                      <div className="mt-2" data-testid="issue-question-prompt">
+                        <QuestionPrompt questions={c.questions} requestId={c.id} onSubmit={submitAnswers} submitLabel="Save answers" />
+                        {answering === c.id && <p className="mt-1 text-xs text-muted-foreground">Saving...</p>}
+                        {answerErrors[c.id] && <p className="mt-1 text-xs text-destructive">{answerErrors[c.id]}</p>}
+                      </div>
+                    )
+                  ) : null}
                 </div>
-                {/* The description's rendering, not the lite one: comments carry
-                    the same long paths and code, and lite has nothing to wrap
-                    them, so on a phone they ran off the card. */}
-                <MarkdownRender content={c.body} variant="full" />
-              </div>
-            ))}
+              );
+            })}
 
             <div className="space-y-2 pt-2 border-t">
               <textarea

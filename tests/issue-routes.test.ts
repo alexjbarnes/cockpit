@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildIssue, buildProject, getIssue, saveIssue, saveProject } from "@/server/issue-storage";
+import { addIssueComment, addIssueQuestions, buildIssue, buildProject, getIssue, saveIssue, saveProject } from "@/server/issue-storage";
 import type { Project } from "@/types";
 
 vi.mock("@/server/auth", () => ({
@@ -363,5 +363,85 @@ describe("PUT /api/issues/order", () => {
       }),
     );
     expect(res.status).toBe(401);
+  });
+});
+
+describe("PUT /api/issues/[key]/comments/[commentId]", () => {
+  const QUESTIONS = [
+    { question: "Which database?", options: [{ label: "SQLite" }, { label: "Postgres" }] },
+    { question: "Ship it now?", options: [{ label: "Yes" }, { label: "No" }] },
+  ];
+
+  function seedQuestions() {
+    const p = makeProject("CK");
+    const issue = buildIssue({ projectId: p.id, title: "Questions" }, { kind: "user" });
+    const asked = addIssueQuestions(issue, "Some decisions:", QUESTIONS, { kind: "assistant" });
+    saveIssue(asked);
+    return { issue: asked, commentId: asked.comments[0].id };
+  }
+
+  async function answer(key: string, commentId: string, body: unknown) {
+    const { PUT } = await import("@/app/api/issues/[key]/comments/[commentId]/route");
+    return PUT(authedReq(`http://localhost/api/issues/${key}/comments/${commentId}`, { method: "PUT", body }), {
+      params: Promise.resolve({ key, commentId }),
+    });
+  }
+
+  it("saves the answers on the comment as the user and persists them", async () => {
+    const { issue, commentId } = seedQuestions();
+
+    const res = await answer(issue.key, commentId, {
+      answers: { "Which database?": "SQLite", "Ship it now?": "Yes" },
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.issue.comments[0].answers).toEqual({ "Which database?": "SQLite", "Ship it now?": "Yes" });
+    expect(body.issue.activity.at(-1)).toMatchObject({ kind: "questions_answered", actor: { kind: "user" } });
+
+    const stored = getIssue(issue.key);
+    expect(stored?.comments[0].answers).toEqual({ "Which database?": "SQLite", "Ship it now?": "Yes" });
+  });
+
+  it("returns 409 for a second save rather than overwriting the first", async () => {
+    const { issue, commentId } = seedQuestions();
+    await answer(issue.key, commentId, { answers: { "Which database?": "SQLite", "Ship it now?": "Yes" } });
+
+    const res = await answer(issue.key, commentId, { answers: { "Which database?": "Postgres", "Ship it now?": "No" } });
+
+    expect(res.status).toBe(409);
+    expect(getIssue(issue.key)?.comments[0].answers?.["Which database?"]).toBe("SQLite");
+  });
+
+  it("returns 400 for a partial or blank answer set and persists nothing", async () => {
+    const { issue, commentId } = seedQuestions();
+
+    const partial = await answer(issue.key, commentId, { answers: { "Which database?": "SQLite" } });
+    expect(partial.status).toBe(400);
+    expect((await partial.json()).error).toMatch(/Ship it now/);
+
+    const blank = await answer(issue.key, commentId, { answers: { "Which database?": " ", "Ship it now?": "Yes" } });
+    expect(blank.status).toBe(400);
+    expect(getIssue(issue.key)?.comments[0].answers).toBeUndefined();
+  });
+
+  it("returns 400 when answers is missing or not an object", async () => {
+    const { issue, commentId } = seedQuestions();
+    for (const body of [{}, { answers: "yes" }, { answers: [] }]) {
+      const res = await answer(issue.key, commentId, body);
+      expect(res.status).toBe(400);
+    }
+  });
+
+  it("returns 404 for an unknown issue or comment, and 400 for a comment with no questions", async () => {
+    const { issue, commentId } = seedQuestions();
+    expect((await answer("CK-999", commentId, { answers: {} })).status).toBe(404);
+    expect((await answer(issue.key, "no-such-comment", { answers: {} })).status).toBe(404);
+
+    const plain = addIssueComment(issue, "just a note", { kind: "user" });
+    saveIssue(plain);
+    const res = await answer(issue.key, plain.comments.at(-1)?.id ?? "", { answers: {} });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/no questions/i);
   });
 });

@@ -16,6 +16,7 @@ import { readIssuePlan, writeIssuePlan } from "@/server/issue-plan";
 import {
   addIssueAttachments,
   addIssueComment,
+  addIssueQuestions,
   allowedStatusesFor,
   applyIssueUpdate,
   applyProjectUpdate,
@@ -55,6 +56,7 @@ import type {
   InboxPriority,
   Issue,
   IssueActor,
+  IssueQuestion,
   JobRun,
   NotificationProviderEntry,
   Project,
@@ -205,6 +207,7 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   reorder_issue: ["assistant", "job", "session"],
   reorder_issue_statuses: ["assistant", "job", "session"],
   add_issue_comment: ["assistant", "job", "session", "workflow"],
+  add_issue_questions: ["assistant", "job", "session", "workflow"],
   add_issue_attachment: ["assistant", "job", "session", "workflow"],
   set_issue_plan: ["assistant", "job", "session", "workflow"],
   get_issue_plan: ["assistant", "job", "session", "workflow"],
@@ -280,6 +283,7 @@ const ISSUE_TOOLS = new Set([
   "reorder_issue",
   "reorder_issue_statuses",
   "add_issue_comment",
+  "add_issue_questions",
   "add_issue_attachment",
   "set_issue_plan",
   "get_issue_plan",
@@ -1084,6 +1088,45 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "add_issue_questions",
+    description:
+      "Ask a person a set of questions on an issue, as a comment they answer in place. It renders like the questions a session asks: two to four options per question, each with an optional description, and the reader can write their own answer. Up to ten questions. The answers are saved on the comment, so read the issue again with get_issue to see them. `body` is the markdown lead-in above the card and may be empty.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
+        body: { type: "string", description: "Markdown shown above the questions. Optional." },
+        questions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          items: {
+            type: "object",
+            properties: {
+              question: { type: "string", description: "The question itself." },
+              header: { type: "string", description: "A short label shown above the question. Optional." },
+              options: {
+                type: "array",
+                minItems: 2,
+                maxItems: 4,
+                items: {
+                  type: "object",
+                  properties: {
+                    label: { type: "string", description: "The choice." },
+                    description: { type: "string", description: "A line explaining the choice. Optional." },
+                  },
+                  required: ["label"],
+                },
+              },
+            },
+            required: ["question", "options"],
+          },
+        },
+      },
+      required: ["key", "questions"],
+    },
+  },
+  {
     name: "add_issue_attachment",
     description:
       "Attach files to an issue, found by its key — the ui-reviewer agent's screenshots are the main use. Give one file as `url` and `title`, or several as `attachments`, which are recorded as one activity entry rather than one each. A url may be a remote URL or a local/cockpit-served path.",
@@ -1159,7 +1202,7 @@ const TOOL_DEFINITIONS = [
       'Two kinds of rule. {"kind":"agent","skill":"plan-issue","next":["Plan Review","Needs Detail"]}: while the issue is in this status an agent runs that skill and ends by moving the issue to one of `next`, the only statuses it may move it to. The status is also where its issues wait for an agent, so a stage is one status: there is no separate queue status, and an issue in it starts as soon as a slot is free. {"kind":"human","review":"plan","next":[{"status":"Implementation","label":"Approve","role":"approve"},{"status":"Refinement","label":"Send back","role":"sendBack"}]}: the issue waits for the user; with review "plan" they review the issue\'s plan and the two roles are required, without it each `next` entry is a button. ' +
       "An agent's `next` may not name its own status. Done and Cancelled cannot have an agent. " +
       "The skill must exist in the repo at .claude/skills/<skill>/SKILL.md, or in your user skills at ~/.claude/skills/<skill>/SKILL.md; the repo's copy wins. When the rule uses the issue's own worktree (the default is the project folder), a repo skill must be committed and on the project's base branch, since the worktree is cut from it; a user skill is always available. " +
-      "What such a skill must do, since it runs with nobody watching: it is told the issue's key; it reads the issue with get_issue (the description is the requirement, `plan` the approved plan with any review feedback, the comments what came before); it does its work in the directory it is given and makes no worktree or branch of its own; a planning skill writes the plan with set_issue_plan and leaves the description alone; it asks with AskUserQuestion only when the outcome depends on the answer, and its run waits for the person; and its last action is update_issue moving the issue to one of the statuses it is told it may use. " +
+      "What such a skill must do, since it runs with nobody watching: it is told the issue's key; it reads the issue with get_issue (the description is the requirement, `plan` the approved plan with any review feedback, the comments what came before); it does its work in the directory it is given and makes no worktree or branch of its own; a planning skill writes the plan with set_issue_plan and leaves the description alone; it asks with AskUserQuestion only when the outcome depends on the answer, and its run waits for the person (or, for an answer that can wait, leaves the questions on the issue with add_issue_questions); and its last action is update_issue moving the issue to one of the statuses it is told it may use. " +
       "Turning a workflow on lets agents start by themselves and widening an agent's permissions lets them do more unattended: both are the user's decision. Returns the saved workflow and any statuses added to the project.",
     inputSchema: {
       type: "object",
@@ -2533,6 +2576,41 @@ async function handleToolCall(
         const embedded = embedImages(issue, body);
         const updated = addIssueComment(embedded.issue, embedded.markdown, actor);
         saveIssue(updated);
+        const comment = updated.comments[updated.comments.length - 1];
+        return { content: [{ type: "text", text: JSON.stringify({ added: comment, issue: updated }, null, 2) }] };
+      }
+      case "add_issue_questions": {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        const body = typeof args.body === "string" ? args.body : "";
+        const questions = Array.isArray(args.questions) ? (args.questions as IssueQuestion[]) : [];
+        if (!key) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: "key is required" }) }], isError: true };
+        }
+        if (questions.length === 0) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ error: "questions must be a non-empty array" }) }],
+            isError: true,
+          };
+        }
+        const issue = getIssue(key);
+        if (!issue) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: `Issue not found: ${key}` }) }], isError: true };
+        }
+
+        const actor = actorFromCaller(caller);
+        // The body is a lead-in, so it goes through the same image embedding
+        // as a comment; storage validates the questions themselves.
+        const embedded = embedImages(issue, body);
+        let updated: Issue;
+        try {
+          updated = addIssueQuestions(embedded.issue, embedded.markdown, questions, actor);
+          saveIssue(updated);
+        } catch (err) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : "Failed to add questions" }) }],
+            isError: true,
+          };
+        }
         const comment = updated.comments[updated.comments.length - 1];
         return { content: [{ type: "text", text: JSON.stringify({ added: comment, issue: updated }, null, 2) }] };
       }

@@ -5,7 +5,7 @@ import { writeJsonAtomic } from "@/server/atomic-write";
 import { emitIssueStatusChange } from "@/server/issue-events";
 import { getCockpitDir, getIssueAttachmentsRoot } from "@/server/paths";
 import { deletePlanRecord } from "@/server/plan-review-storage";
-import type { CustomStatus, Issue, IssueActivity, IssueActor, IssueAttachment, IssueComment, Project } from "@/types";
+import type { CustomStatus, Issue, IssueActivity, IssueActor, IssueAttachment, IssueComment, IssueQuestion, Project } from "@/types";
 import { ISSUE_STATUSES } from "@/types";
 
 function cockpitDir(): string {
@@ -881,6 +881,101 @@ export function addIssueComment(issue: Issue, body: string, actor: IssueActor): 
     comments: [...issue.comments, comment],
     updatedAt: now,
     activity: [...issue.activity, { id: randomUUID(), createdAt: now, actor, kind: "commented" }],
+  };
+}
+
+/** The bounds a question card has to stay answerable in: enough choices to
+ *  be a real question, few enough to read in a comment. Mirrors the limits
+ *  AskUserQuestion puts on a session's questions. */
+export const MAX_ISSUE_QUESTIONS = 10;
+export const MAX_QUESTION_OPTIONS = 4;
+
+/** Throws for a question set that would render as an empty card or cannot be
+ *  answered. The MCP tool and the REST route both call this through
+ *  addIssueQuestions, so the stored shape is always one the page can draw. */
+function validateQuestions(questions: IssueQuestion[]): void {
+  if (questions.length === 0) throw new Error("questions must not be empty");
+  if (questions.length > MAX_ISSUE_QUESTIONS) {
+    throw new Error(`questions must be ${MAX_ISSUE_QUESTIONS} or fewer`);
+  }
+  const seen = new Set<string>();
+  for (const q of questions) {
+    if (!q || typeof q !== "object" || typeof q.question !== "string" || !q.question.trim()) {
+      throw new Error("each question needs text");
+    }
+    if (seen.has(q.question)) throw new Error(`question appears more than once: ${q.question}`);
+    seen.add(q.question);
+    if (!Array.isArray(q.options) || q.options.length < 2) {
+      throw new Error(`question "${q.question}" needs at least two options`);
+    }
+    if (q.options.length > MAX_QUESTION_OPTIONS) {
+      throw new Error(`question "${q.question}" has more than ${MAX_QUESTION_OPTIONS} options`);
+    }
+    for (const opt of q.options) {
+      if (!opt || typeof opt.label !== "string" || !opt.label.trim()) {
+        throw new Error(`question "${q.question}" has an option with no label`);
+      }
+    }
+  }
+}
+
+/**
+ * Append a comment that carries questions for the reader to answer in place.
+ * The body is the lead-in above the card and may be empty. Pure, like
+ * addIssueComment: the caller saves.
+ */
+export function addIssueQuestions(issue: Issue, body: string, questions: IssueQuestion[], actor: IssueActor): Issue {
+  validateQuestions(questions);
+  const now = Date.now();
+  const comment: IssueComment = {
+    id: randomUUID(),
+    body,
+    author: actor,
+    createdAt: now,
+    questions: questions.map((q) => ({
+      question: q.question.trim(),
+      ...(q.header?.trim() ? { header: q.header.trim() } : {}),
+      options: q.options.map((o) => ({
+        label: o.label.trim(),
+        ...(o.description?.trim() ? { description: o.description.trim() } : {}),
+      })),
+      ...(q.multiSelect ? { multiSelect: true } : {}),
+    })),
+  };
+  return {
+    ...issue,
+    comments: [...issue.comments, comment],
+    updatedAt: now,
+    activity: [...issue.activity, { id: randomUUID(), createdAt: now, actor, kind: "questions_asked" }],
+  };
+}
+
+/**
+ * Record a person's answers on a comment that asked questions. Every question
+ * must be answered; the answers are keyed by the question's text, the same
+ * shape a session's question uses. Throws for an unknown or already-answered
+ * comment, and for a partial or blank set, so the caller can answer 400/404.
+ */
+export function answerIssueQuestions(issue: Issue, commentId: string, answers: Record<string, unknown>, actor: IssueActor): Issue {
+  const comment = issue.comments.find((c) => c.id === commentId);
+  if (!comment?.questions?.length) throw new Error("Comment has no questions");
+  if (comment.answers) throw new Error("These questions have already been answered");
+
+  const normalized: Record<string, string> = {};
+  for (const q of comment.questions) {
+    const value = answers[q.question];
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error(`Answer required for: ${q.question}`);
+    }
+    normalized[q.question] = value.trim();
+  }
+
+  const now = Date.now();
+  return {
+    ...issue,
+    comments: issue.comments.map((c) => (c.id === commentId ? { ...c, answers: normalized, answeredAt: now } : c)),
+    updatedAt: now,
+    activity: [...issue.activity, { id: randomUUID(), createdAt: now, actor, kind: "questions_answered" }],
   };
 }
 

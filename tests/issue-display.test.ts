@@ -357,6 +357,13 @@ describe("describeActivity", () => {
     expect(describeActivity(entry)).toBe("You added an attachment");
   });
 
+  it("describes asking and answering questions", () => {
+    const asked: IssueActivity = { id: "1", createdAt: 1, actor: { kind: "assistant" }, kind: "questions_asked" };
+    const answered: IssueActivity = { id: "2", createdAt: 1, actor: user, kind: "questions_answered" };
+    expect(describeActivity(asked)).toBe("Cockpit Assistant asked questions");
+    expect(describeActivity(answered)).toBe("You answered the questions");
+  });
+
   it("describes a status change with from/to", () => {
     const entry: IssueActivity = {
       id: "1",

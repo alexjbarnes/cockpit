@@ -16,7 +16,7 @@ vi.mock("@/server/singleton", () => ({
 
 import { setDefaults } from "@/server/defaults";
 import { getInboxMessages } from "@/server/inbox";
-import { buildProject, getProject, loadProjects, saveProject } from "@/server/issue-storage";
+import { answerIssueQuestions, buildProject, getIssue, getProject, loadProjects, saveIssue, saveProject } from "@/server/issue-storage";
 import { saveRun } from "@/server/job-storage";
 import { CockpitMcpServer } from "@/server/mcp/cockpit-config-server";
 import { registerAuthToken, registerRunContext, registerSessionContext, registerWorkflowRunContext } from "@/server/mcp/run-context";
@@ -184,6 +184,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       "reorder_issue",
       "reorder_issue_statuses",
       "add_issue_comment",
+      "add_issue_questions",
       "add_issue_attachment",
       "set_issue_plan",
       "get_issue_plan",
@@ -745,6 +746,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         "reorder_issue",
         "reorder_issue_statuses",
         "add_issue_comment",
+        "add_issue_questions",
         "add_issue_attachment",
         "set_issue_plan",
         "get_issue_plan",
@@ -853,6 +855,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         "reorder_issue",
         "reorder_issue_statuses",
         "add_issue_comment",
+        "add_issue_questions",
         "add_issue_attachment",
         "set_issue_plan",
         "get_issue_plan",
@@ -2130,6 +2133,82 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       });
     });
 
+    describe("add_issue_questions", () => {
+      const QUESTIONS = [
+        {
+          question: "Which database?",
+          header: "Storage",
+          options: [
+            { label: "SQLite", description: "One file" },
+            { label: "Postgres", description: "A server" },
+          ],
+        },
+        { question: "Ship it now?", options: [{ label: "Yes" }, { label: "No" }] },
+      ];
+
+      it("stores the questions on a comment attributed to the token, and an agent reads the answers back", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Questions test" })) as {
+          created: { key: string };
+        };
+        const key = created.created.key;
+
+        const result = (await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_questions", {
+          key,
+          body: "Some decisions:",
+          questions: QUESTIONS,
+        })) as {
+          added: { body: string; questions: unknown[]; author: unknown };
+          issue: { comments: unknown[]; activity: Array<{ kind: string }> };
+        };
+        expect(result.added.body).toBe("Some decisions:");
+        expect(result.added.questions).toEqual(QUESTIONS);
+        expect(result.added.author).toEqual({ kind: "job", jobId: "job-issues-1", jobName: "Issue Job", runId: "run-issues-1" });
+        expect(result.issue.activity.map((a) => a.kind)).toEqual(["created", "questions_asked"]);
+
+        // The reader answers through the UI; the agent sees it with get_issue.
+        const asked = getIssue(key);
+        expect(asked).toBeDefined();
+        const commentId = asked?.comments[0].id as string;
+        saveIssue(
+          answerIssueQuestions(
+            asked as NonNullable<typeof asked>,
+            commentId,
+            { "Which database?": "SQLite", "Ship it now?": "Yes" },
+            { kind: "user" },
+          ),
+        );
+        const read = (await callToolParsed("get_issue", { key })) as {
+          comments: Array<{ answers?: Record<string, string>; answeredAt?: number }>;
+          activity: Array<{ kind: string }>;
+        };
+        expect(read.comments[0].answers).toEqual({ "Which database?": "SQLite", "Ship it now?": "Yes" });
+        expect(read.comments[0].answeredAt).toBeTypeOf("number");
+        expect(read.activity.map((a) => a.kind)).toEqual(["created", "questions_asked", "questions_answered"]);
+      });
+
+      it("requires a key and a non-empty question set", async () => {
+        const missingKey = (await callToolParsed("add_issue_questions", { questions: QUESTIONS })) as { error: string };
+        expect(missingKey.error).toContain("key is required");
+
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Bad questions test" })) as {
+          created: { key: string };
+        };
+        const empty = (await callToolParsed("add_issue_questions", { key: created.created.key, questions: [] })) as { error: string };
+        expect(empty.error).toContain("non-empty");
+
+        const oneOption = (await callToolParsed("add_issue_questions", {
+          key: created.created.key,
+          questions: [{ question: "Which?", options: [{ label: "Only" }] }],
+        })) as { error: string };
+        expect(oneOption.error).toContain("at least two options");
+      });
+
+      it("errors for an unknown key", async () => {
+        const result = (await callToolParsed("add_issue_questions", { key: "NOPE-1", questions: QUESTIONS })) as { error: string };
+        expect(result.error).toContain("not found");
+      });
+    });
+
     describe("a workflow's run", () => {
       const STAGE_TOKEN = "stage-token-for-issues";
       let own: string;
@@ -2172,6 +2251,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           "create_issue",
           "update_issue",
           "add_issue_comment",
+          "add_issue_questions",
           "add_issue_attachment",
           "set_issue_plan",
           "get_issue_plan",
@@ -2726,6 +2806,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       "reorder_issue",
       "reorder_issue_statuses",
       "add_issue_comment",
+      "add_issue_questions",
       "add_issue_attachment",
       "set_issue_plan",
       "get_issue_plan",

@@ -539,6 +539,10 @@ export function describeActivityAction(entry: IssueActivity): string {
       return "commented";
     case "attachment_added":
       return "added an attachment";
+    case "questions_asked":
+      return "asked questions";
+    case "questions_answered":
+      return "answered the questions";
     case "plan_written":
       return `wrote plan version ${entry.planVersion ?? "?"}`;
     case "plan_reviewed": {

@@ -14,7 +14,9 @@ import {
   addIssueAttachment,
   addIssueAttachments,
   addIssueComment,
+  addIssueQuestions,
   allowedStatusesFor,
+  answerIssueQuestions,
   applyIssueUpdate,
   applyProjectUpdate,
   buildIssue,
@@ -900,6 +902,107 @@ describe("addIssueComment / addIssueAttachment", () => {
     expect(updated.attachments).toHaveLength(1);
     expect(updated.attachments[0]).toMatchObject({ title: "Screenshot", url: "/attachments/1.png" });
     expect(updated.activity.at(-1)).toMatchObject({ kind: "attachment_added", actor });
+  });
+});
+
+describe("addIssueQuestions / answerIssueQuestions", () => {
+  const QUESTIONS = [
+    {
+      question: "Which database?",
+      header: "Storage",
+      options: [
+        { label: "SQLite", description: "One file" },
+        { label: "Postgres", description: "A server" },
+      ],
+    },
+    {
+      question: "Ship it now?",
+      options: [{ label: "Yes" }, { label: "No" }],
+    },
+  ];
+
+  function issueWithQuestions(actor: IssueActor = { kind: "assistant" }) {
+    const p = makeProject("CK");
+    const issue = buildIssue({ projectId: p.id, title: "t" }, USER);
+    return addIssueQuestions(issue, "Some decisions:", QUESTIONS, actor);
+  }
+
+  it("appends a question comment with a questions_asked activity entry, trimmed", () => {
+    const actor: IssueActor = { kind: "assistant" };
+    const updated = issueWithQuestions(actor);
+    const comment = updated.comments[0];
+    expect(comment).toMatchObject({ body: "Some decisions:", author: actor });
+    expect(comment.questions).toEqual([
+      {
+        question: "Which database?",
+        header: "Storage",
+        options: [
+          { label: "SQLite", description: "One file" },
+          { label: "Postgres", description: "A server" },
+        ],
+      },
+      { question: "Ship it now?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    expect(updated.activity.at(-1)).toMatchObject({ kind: "questions_asked", actor });
+    expect(updated.comments[0].answers).toBeUndefined();
+  });
+
+  it("leaves the original issue untouched", () => {
+    const p = makeProject("CK");
+    const issue = buildIssue({ projectId: p.id, title: "t" }, USER);
+    addIssueQuestions(issue, "", QUESTIONS, { kind: "user" });
+    expect(issue.comments).toHaveLength(0);
+  });
+
+  it("rejects a question set the card could not draw", () => {
+    const p = makeProject("CK");
+    const issue = buildIssue({ projectId: p.id, title: "t" }, USER);
+    const bad: Array<[string, unknown]> = [
+      ["no questions", []],
+      ["blank text", [{ question: "  ", options: [{ label: "a" }, { label: "b" }] }]],
+      ["one option", [{ question: "q", options: [{ label: "a" }] }]],
+      ["five options", [{ question: "q", options: ["a", "b", "c", "d", "e"].map((label) => ({ label })) }]],
+      ["blank label", [{ question: "q", options: [{ label: "a" }, { label: " " }] }]],
+      ["duplicate", [QUESTIONS[1], QUESTIONS[1]]],
+      ["null question", [null]],
+    ];
+    for (const [name, questions] of bad) {
+      expect(() => addIssueQuestions(issue, "", questions as never, { kind: "user" }), name).toThrow();
+    }
+  });
+
+  it("records every answer by question text and answers in a questions_answered activity entry", () => {
+    const answeredBy: IssueActor = { kind: "user" };
+    const asked = issueWithQuestions();
+    const commentId = asked.comments[0].id;
+
+    const answered = answerIssueQuestions(asked, commentId, { "Which database?": "SQLite", "Ship it now?": " Yes " }, answeredBy);
+
+    expect(answered.comments[0].answers).toEqual({ "Which database?": "SQLite", "Ship it now?": "Yes" });
+    expect(answered.comments[0].answeredAt).toBeTypeOf("number");
+    expect(answered.comments[0].questions).toHaveLength(2);
+    expect(answered.activity.at(-1)).toMatchObject({ kind: "questions_answered", actor: answeredBy });
+    expect(asked.comments[0].answers).toBeUndefined();
+  });
+
+  it("rejects an unknown comment, a plain comment, a partial set, a blank answer and a second save", () => {
+    const asked = issueWithQuestions();
+    const commentId = asked.comments[0].id;
+    const plain = addIssueComment(asked, "just a note", { kind: "user" });
+
+    expect(() => answerIssueQuestions(asked, "nope", { "Which database?": "SQLite" }, { kind: "user" })).toThrow(/no questions/i);
+    expect(() => answerIssueQuestions(plain, plain.comments.at(-1)?.id ?? "", {}, { kind: "user" })).toThrow(/no questions/i);
+    expect(() => answerIssueQuestions(asked, commentId, { "Which database?": "SQLite" }, { kind: "user" })).toThrow(
+      /Answer required for: Ship it now\?/,
+    );
+    expect(() => answerIssueQuestions(asked, commentId, { "Which database?": "   ", "Ship it now?": "Yes" }, { kind: "user" })).toThrow(
+      /Answer required for: Which database\?/,
+    );
+
+    const once = answerIssueQuestions(asked, commentId, { "Which database?": "SQLite", "Ship it now?": "Yes" }, { kind: "user" });
+    expect(() => answerIssueQuestions(once, commentId, { "Which database?": "Postgres", "Ship it now?": "No" }, { kind: "user" })).toThrow(
+      /already been answered/i,
+    );
   });
 });
 

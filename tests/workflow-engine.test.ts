@@ -374,6 +374,7 @@ describe("how an agent's session is allowed to work", () => {
     const prompt = buildRunPrompt(issue, project, agentWork(workflow)[0], repo);
     expect(prompt).toContain("Choose the cheapest route to the goal");
     expect(prompt).toContain("AskUserQuestion");
+    expect(prompt).toContain("mcp__cockpit-config__add_issue_questions");
     expect(prompt).toContain("a person must add detail");
     expect(prompt).not.toContain("do not ask questions");
     expect(prompt).not.toContain("no human operator");

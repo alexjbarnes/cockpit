@@ -34,15 +34,11 @@ function parseAnswer(output: string): Map<string, string> {
   return answers;
 }
 
-// Read-only questions in the message history
-export function QuestionCard({ tool }: { tool: ToolUse }) {
-  const questions = useMemo(() => parseQuestions(tool.input), [tool.input]);
-  const answers = useMemo(() => parseAnswer(tool.output || ""), [tool.output]);
-
-  if (questions.length === 0) return null;
-
+/** Questions with their chosen answers, read only. Shared by the message
+ *  history and an issue comment that has already been answered. */
+export function QuestionResult({ questions, answers }: { questions: Question[]; answers: Map<string, string> }) {
   return (
-    <div className="rounded-lg border border-border bg-background/50 p-3 space-y-3">
+    <>
       {questions.map((q, qi) => {
         const selected = answers.get(q.question);
         const isOther = selected && !q.options.some((o) => o.label === selected);
@@ -84,6 +80,20 @@ export function QuestionCard({ tool }: { tool: ToolUse }) {
           </div>
         );
       })}
+    </>
+  );
+}
+
+// Read-only questions in the message history
+export function QuestionCard({ tool }: { tool: ToolUse }) {
+  const questions = useMemo(() => parseQuestions(tool.input), [tool.input]);
+  const answers = useMemo(() => parseAnswer(tool.output || ""), [tool.output]);
+
+  if (questions.length === 0) return null;
+
+  return (
+    <div className="rounded-lg border border-border bg-background/50 p-3 space-y-3">
+      <QuestionResult questions={questions} answers={answers} />
     </div>
   );
 }
@@ -95,11 +105,13 @@ interface QuestionPromptProps {
   onSubmit: (requestId: string, answers: Record<string, string>) => void;
   /** The subagent that asked, when a child did. */
   agent?: RequestAgent;
+  /** The submit button's text; session questions keep the default. */
+  submitLabel?: string;
 }
 
 const OTHER_LABEL = "__other__";
 
-export function QuestionPrompt({ questions, requestId, onSubmit, agent }: QuestionPromptProps) {
+export function QuestionPrompt({ questions, requestId, onSubmit, agent, submitLabel = "Submit" }: QuestionPromptProps) {
   const [selections, setSelections] = useState<Record<string, string>>({});
   const [otherTexts, setOtherTexts] = useState<Record<string, string>>({});
   const [submitted, setSubmitted] = useState(false);
@@ -254,7 +266,7 @@ export function QuestionPrompt({ questions, requestId, onSubmit, agent }: Questi
                 allAnswered ? "bg-primary text-primary-foreground hover:bg-primary/90" : "bg-muted text-muted-foreground cursor-not-allowed"
               }`}
             >
-              Submit
+              {submitLabel}
             </button>
           </div>
         )}
