@@ -188,6 +188,10 @@ export class ClaudeStreamAdapter implements HarnessAdapter {
     const env: Record<string, string | undefined> = userEnv();
     delete env.CLAUDECODE;
     delete env.CLAUDE_CODE_ENTRYPOINT;
+    // Cockpit decides each session's window from its own context setting. An
+    // inherited value (a shell export, or the environment cockpit itself was
+    // started with) must not pin every session to one window.
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
 
     if (config.providerEnvVars) Object.assign(env, config.providerEnvVars);
     if (config.autoCompactWindow) {

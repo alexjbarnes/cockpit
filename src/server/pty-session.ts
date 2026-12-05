@@ -110,6 +110,9 @@ export class PtySession {
     // every session to 200k and defeat a 1m pick. The caller sets it per-session
     // via opts.env (200k → "1"; 1m → absent), which is applied on top here.
     delete env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+    // Same for the auto-compact window: the session's context size decides it,
+    // so an inherited value cannot pin every session to one window.
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     // The interactive CLI interposes a resume picker ("❯ Resume from summary
     // (recommended)" / "Resume full session as-is") when the transcript is older
     // than 70 minutes and estimated above 100k tokens. Cockpit types keystrokes
