@@ -22,6 +22,7 @@ import {
   FormatProxy,
   openAIToAnthropicResponse,
   StreamTranslator,
+  upstreamSilenceFor,
 } from "@/server/format-proxy";
 
 describe("anthropicToOpenAIRequest", () => {
@@ -45,6 +46,28 @@ describe("anthropicToOpenAIRequest", () => {
     expect(out.stream).toBe(true);
     expect(out.stream_options).toEqual({ include_usage: true });
     expect(out.max_tokens).toBe(300);
+  });
+
+  it("turns a mid-conversation system message into user context", () => {
+    // Claude Code's SDK wire carries system reminders as role "system" in the
+    // messages array. OpenAI-style providers accept one leading system message
+    // only; NVIDIA answers any later one with 400 "Invalid request", which is
+    // what broke every request after the first turn of a Mistral session.
+    const out = anthropicToOpenAIRequest({
+      model: "m",
+      system: "You are terse.",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "system", content: "<system-reminder>today</system-reminder>" },
+        { role: "user", content: "there" },
+      ],
+    });
+    expect(out.messages).toEqual([
+      { role: "system", content: "You are terse." },
+      { role: "user", content: "hi" },
+      { role: "user", content: "<system-reminder>today</system-reminder>" },
+      { role: "user", content: "there" },
+    ]);
   });
 
   it("maps assistant tool_use and user tool_result into tool_calls / tool messages", () => {
@@ -1960,5 +1983,18 @@ describe("reasoning effort mapping", () => {
       anthropicToOpenAIRequest({ ...base, thinking: { type: "enabled", budget_tokens: 4000 } }, { effortLevels: ["bogus"] }),
     ).not.toHaveProperty("reasoning_effort");
     expect(anthropicToOpenAIRequest(base, { effortLevels: ["high"] })).not.toHaveProperty("reasoning_effort");
+  });
+});
+
+describe("upstreamSilenceFor", () => {
+  it("gives NVIDIA a longer stream silence budget than the default", () => {
+    // A Mistral Large 4 turn went silent for 2m 8s after its thinking block;
+    // the 2-minute default aborted it and the CLI called it a server error.
+    expect(upstreamSilenceFor("nvidia", 120_000)).toBe(300_000);
+  });
+
+  it("keeps the default for every other provider", () => {
+    expect(upstreamSilenceFor("openrouter", 120_000)).toBe(120_000);
+    expect(upstreamSilenceFor("zen-go", 80)).toBe(80);
   });
 });
