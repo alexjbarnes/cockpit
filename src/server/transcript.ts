@@ -51,6 +51,9 @@ interface TranscriptEntry {
   /** Set on the user message Claude Code writes when it compacts a previous
    *  context: the summary is not a prompt the user typed. */
   isCompactSummary?: boolean;
+  /** Set on the record carrying the CLI's compaction command output: also not
+   *  a prompt, and it can follow the summary as a separate user entry. */
+  repeatsCompactSummary?: boolean;
   uuid?: string;
   message?: {
     id?: string;
@@ -263,14 +266,30 @@ function scanRawLinesBackwards(filePath: string, visit: (line: string) => boolea
 }
 
 /**
+ * A slash command the CLI ran locally (`/compact`, `/context`, `/clear`), or
+ * its output. The CLI records these as user entries, but they do not open a
+ * model turn, so a restart must not read one as an interrupted turn.
+ */
+function isLocalCommandEntry(entry: TranscriptEntry): boolean {
+  const text = (userEntryText(entry.message?.content) ?? "").trimStart();
+  return (
+    text.startsWith("<command-name>") ||
+    text.startsWith("<command-message>") ||
+    text.startsWith("<command-args>") ||
+    text.startsWith("<local-command-stdout>") ||
+    text.startsWith("<local-command-caveat>")
+  );
+}
+
+/**
  * Whether a restart left the session mid-turn, and how it should be brought
  * back. Read from the raw transcript, in file order, newest first:
  *
  * - A conversation line newer than the newest `turn_duration` means a user
  *   turn was under way when the process went: `interrupted`. A task
- *   notification is background evidence, not a user turn, and assistant,
- *   progress and sidechain entries belong to background agents, so none of
- *   them count as that line.
+ *   notification is background evidence, not a user turn, a local slash
+ *   command is not a prompt, and assistant, progress and sidechain entries
+ *   belong to background agents, so none of them count as that line.
  * - Otherwise the newest turn ended. If it ended with a background agent
  *   still running, or a task notification arrived after it, the result is
  *   waiting to be collected: `waiting`.
@@ -304,8 +323,17 @@ export function turnState(cliSessionId: string, cwd: string): TurnState {
         return false;
       }
       // Tool results are user entries too. The compact summary is CLI-written,
-      // and a sidechain or meta entry is not a prompt anyone sent.
-      if (entry.type === "user" && entry.message && !entry.isSidechain && !entry.isMeta && !entry.isCompactSummary) {
+      // a sidechain or meta entry is not a prompt anyone sent, and a local slash
+      // command is a command, not a turn.
+      if (
+        entry.type === "user" &&
+        entry.message &&
+        !entry.isSidechain &&
+        !entry.isMeta &&
+        !entry.isCompactSummary &&
+        !entry.repeatsCompactSummary &&
+        !isLocalCommandEntry(entry)
+      ) {
         sawConversation = true;
         state = "interrupted";
         return true;
