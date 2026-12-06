@@ -28,6 +28,12 @@ export interface SessionNotifyContext {
    *  Without this, every job finishing raised "… finished a turn" over
    *  whatever the user was actually doing. */
   isJobRun?: boolean;
+  /** A workflow stage's own run. Its turn ending is engine business: the stage
+   *  moves the issue on, nudges itself or raises the issue's attention, and
+   *  the workflow's own Notify setting is how that reaches the user. A
+   *  permission or question it waits on still surfaces, because the run is
+   *  stuck until it is answered. */
+  isWorkflowRun?: boolean;
 }
 
 /** The same "finished" push is not worth repeating within a few seconds — a
@@ -131,6 +137,7 @@ export function notifySessionEvent(
   detail?: { requestId?: string; toolName?: string; input?: string; summary?: string; agent?: RequestAgent },
 ): void {
   if (ctx.isJobRun) return;
+  if (ctx.isWorkflowRun && kind === "finished") return;
   // Someone is already looking at this session: they can see it end, and the
   // noise is worth less than nothing. A tab in the background does not count
   // as looking (see session-viewers).

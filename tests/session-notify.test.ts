@@ -99,6 +99,28 @@ describe("a scheduled job's own session", () => {
   });
 });
 
+describe("a workflow stage's own run", () => {
+  it("does not announce that its turn finished", () => {
+    h.defaults = { sessionAlerts: true };
+
+    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "finished");
+    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "finished");
+
+    expect(attention).toEqual([]);
+    expect(h.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("still tells the user about a permission it is waiting on", () => {
+    h.defaults = { sessionAlerts: true };
+
+    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "permission", { requestId: "req-1", toolName: "Bash", input: "{}" });
+
+    expect(attention).toHaveLength(1);
+    expect(attention[0]).toMatchObject({ kind: "permission", requestId: "req-1" });
+    expect(h.dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("a session someone is already watching", () => {
   it("raises nothing, push or banner", () => {
     h.defaults = { sessionAlerts: true };

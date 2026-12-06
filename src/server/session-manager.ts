@@ -1854,6 +1854,7 @@ export class SessionManager {
       cwd: session.info.cwd,
       notifications: session.notifications,
       isJobRun: getJobSessionIds().has(sessionId),
+      isWorkflowRun: !!session.workflowContext,
     };
   }
 
