@@ -28,7 +28,6 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ key:
   if (!workflow) return NextResponse.json({ workflow: null });
   const engine = getWorkflowEngine();
   const liveRunId = engine?.liveRun(issue.key)?.id ?? null;
-  const asked = engine?.question(issue.key);
   const hasRepo = !!project?.repoPath && existsSync(project.repoPath);
   // The tool calls of every run are not for a status strip; the run's page has them.
   const runs = loadWorkflowRuns(issue.key).map(({ toolsUsed, ...run }) => ({ ...run, toolCount: toolsUsed.length }));
@@ -39,7 +38,6 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ key:
     liveRunId,
     paused: getDefaults().workflowsPaused,
     tellable: engine?.tellable(issue.key) ?? false,
-    question: asked ? { requestId: asked.requestId, input: asked.input, at: asked.at } : null,
     attention: issue.attention ?? null,
     // Agents that cannot start because their skill is not in the repo.
     missingSkills: hasRepo

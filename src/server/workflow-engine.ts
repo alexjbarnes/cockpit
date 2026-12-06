@@ -14,8 +14,7 @@
 import { existsSync } from "node:fs";
 import { v4 as uuidv4 } from "uuid";
 import { CONTEXT_SIZES, type ContextSize } from "@/lib/models";
-import { questionTexts } from "@/lib/workflow-display";
-import type { Issue, IssueActor, IssueWorkspace, Project, Workflow, WorkflowAgentRule, WorkflowRun } from "@/types";
+import type { Issue, IssueActor, IssueAttention, IssueWorkspace, Project, Workflow, WorkflowAgentRule, WorkflowRun } from "@/types";
 import { type IdleVerdict, startAgentRun } from "./agent-run";
 import { logDiag } from "./debug-logger";
 import { getDefaults } from "./defaults";
@@ -25,7 +24,6 @@ import { addIssueComment, getIssue, loadIssues, loadProjects, saveIssue } from "
 import { ensureWorkspace, removeWorkspace } from "./issue-workspace";
 import { checkJobModel } from "./provider-catalog";
 import { releaseRunPorts, reserveRunPort } from "./run-ports";
-import type { SessionQuestionAnswer } from "./session-attention";
 import type { SessionManager } from "./session-manager";
 import { getSessionPrefs } from "./session-prefs";
 import { hasWorkflowSkill, repoSkillPath, userSkillPath, workflowSkillPath } from "./skills";
@@ -70,8 +68,6 @@ interface Live {
   left?: string;
   /** The run was told once that it stopped without moving the issue. */
   nudged: boolean;
-  /** Open AskUserQuestion requests by id. The run is asking while any is open. */
-  asking: Map<string, { input: string; at: number }>;
   /** The session's runtime, once it exists. */
   runtime?: string;
 }
@@ -118,8 +114,6 @@ export interface WorkflowActivity {
   /** Statuses whose agent cannot start because its skill is missing. */
   blocked: { projectId: string; status: string; skill: string }[];
   attention: (WorkflowActivityRow & { reason: string; at: number })[];
-  /** Runs waiting on a person's answer, oldest question first. */
-  asking: (WorkflowActivityRow & { runId: string; sessionId: string; question: string; at: number })[];
 }
 
 /** Urgent first, unranked last; then the board's own order; then oldest. */
@@ -220,19 +214,17 @@ export function buildRunPrompt(issue: Issue, project: Project, work: AgentWork, 
     "Its comments carry what earlier agents found and anything a person has asked for since.",
     "",
     "Choose the cheapest route to the goal: reuse what exists rather than add new, and do only what the issue asks.",
-    "If something that changes the outcome is unclear (what is wanted, which of several designs, whether to touch something risky), ask before building on a guess:",
-    "call the AskUserQuestion tool. The question is shown on the issue and sent to the user's phone, and this run waits for the answer without using up its time.",
+    "If something that changes the outcome is unclear (what is wanted, which of several designs, whether to touch something risky), gather every question and post them with mcp__cockpit-config__add_issue_questions, then stop without moving the issue.",
+    "They render on the issue as a card the user answers in place. The issue is held out of the queue until they do, and this stage starts again when there is a slot.",
     "Ask everything you need in one call, each question with two to four concrete options, and ask early: a guess that has to be undone is the most expensive route.",
     "A skill that says to ask no questions was written before this was possible. Asking this way is allowed.",
-    "For choices that can wait until later, post the questions on the issue instead with mcp__cockpit-config__add_issue_questions:",
-    "they render on the issue as a card the user answers in place, and the answers stay there for the next run. Use AskUserQuestion when this run needs the answer to carry on.",
     "If the issue says too little even to ask about, put what is missing in a comment and move it to the status that means a person must add detail, when one of yours is for that.",
     "For a detail that does not change the outcome, do not ask: make the smallest assumption and record it in a comment.",
     "",
     `When the work is done, move the issue on with mcp__cockpit-config__update_issue (key "${issue.key}") to one of these statuses:`,
     ...next.map((status) => `- "${status}"`),
     "The skill says which of them fits. That move is how your work ends, and those are the only statuses you can move the issue to.",
-    "Make it your last action. A run that stops without making it counts as stalled.",
+    "Make it your last action. A run that stops without making it counts as stalled, unless it has just posted questions with add_issue_questions: that is the hand-off, not a stall.",
     "",
     "Subagents: the Agent tool runs asynchronously. Launching one does not end this run: when your turn ends while it works,",
     "the run stays open and the CLI wakes you with a task notification when the agent reports. Do not poll or sleep waiting for it.",
@@ -257,6 +249,18 @@ function nudge(issue: Issue, work: AgentWork): string {
 /** Whether an issue in `status` is one this work has yet to finish with. */
 function holds(work: AgentWork, status: string): boolean {
   return status === work.workStatus;
+}
+
+/** A question card on the issue that nobody has answered yet. The issue stays
+ *  out of the queue until it is, whatever the last run's outcome. */
+function hasOpenQuestions(issue: Issue): boolean {
+  return issue.comments.some((c) => c.questions?.length && !c.answers);
+}
+
+/** The same, but only for questions this run posted, which is how a run that
+ *  stopped on purpose is told from one that stalled. */
+function askedByRun(issue: Issue, runId: string): boolean {
+  return issue.comments.some((c) => c.questions?.length && !c.answers && c.author.kind === "workflow" && c.author.runId === runId);
 }
 
 export class WorkflowEngine {
@@ -324,7 +328,7 @@ export class WorkflowEngine {
       const { ready } = this.workOf(project, workflow);
       if (ready.length === 0) continue;
       for (const issue of loadIssues(project.id)) {
-        if (issue.attention || this.live.has(issue.key.toUpperCase())) continue;
+        if (issue.attention || this.live.has(issue.key.toUpperCase()) || hasOpenQuestions(issue)) continue;
         const work = ready.find((w) => w.workStatus === issue.status);
         if (work) out.push({ project, workflow, work, issue });
       }
@@ -337,17 +341,15 @@ export class WorkflowEngine {
     let inWork = 0;
     for (const run of this.live.values()) {
       if (run.projectId !== c.project.id) continue;
-      if (run.asking.size === 0) inProject++;
+      inProject++;
       if (run.work.workStatus === c.work.workStatus) inWork++;
     }
     return inProject < c.workflow.maxParallel && inWork < (c.work.rule.maxParallel ?? Number.MAX_SAFE_INTEGER);
   }
 
-  /** Live runs that are not waiting on an answer: the ones that count against the global limit. */
+  /** Live runs: the ones that count against the global limit. */
   private running(): number {
-    let n = 0;
-    for (const run of this.live.values()) if (run.asking.size === 0) n++;
-    return n;
+    return this.live.size;
   }
 
   /** Start as many waiting issues as the limits allow. Safe to call at any time. */
@@ -388,10 +390,19 @@ export class WorkflowEngine {
    * Hold the issue where it is and tell the user why. Holding stops anything
    * starting on it until they retry it or move it themselves.
    */
-  private flag(key: string, work: AgentWork, reason: string, by?: { actor: IssueActor; runId: string }): void {
+  private flag(
+    key: string,
+    work: AgentWork,
+    reason: string,
+    by?: { actor: IssueActor; runId: string },
+    kind?: IssueAttention["kind"],
+  ): void {
     const issue = getIssue(key);
     if (!issue) return;
-    saveIssue({ ...issue, attention: { workStatus: work.workStatus, ...(by ? { runId: by.runId } : {}), reason, at: Date.now() } });
+    saveIssue({
+      ...issue,
+      attention: { workStatus: work.workStatus, ...(by ? { runId: by.runId } : {}), reason, at: Date.now(), ...(kind ? { kind } : {}) },
+    });
     logDiag(key, "workflow:attention", { workStatus: work.workStatus, reason });
     addInboxMessage({
       title: `${issue.key} needs you: ${work.workStatus}`,
@@ -437,7 +448,7 @@ export class WorkflowEngine {
     }
 
     const runId = uuidv4();
-    const live: Live = { issueKey: issue.key, projectId: project.id, work, runId, nudged: false, asking: new Map() };
+    const live: Live = { issueKey: issue.key, projectId: project.id, work, runId, nudged: false };
     // Held before the session exists, so nothing else can claim the issue
     // while it is being started.
     this.live.set(key, live);
@@ -579,11 +590,6 @@ export class WorkflowEngine {
           live.settle = settle;
           saveWorkflowRun(run);
         },
-        questions: {
-          asked: (_run, q) => this.onAsked(live, q),
-          closed: (_run, requestId) => live.asking.delete(requestId),
-          answered: (_run, answer) => this.onAnswered(live, answer),
-        },
         idle: () => this.onIdle(live),
         ended: (run) => this.onEnded(live, run),
         released: () => this.release(key),
@@ -670,11 +676,6 @@ export class WorkflowEngine {
           live.settle = settle;
           saveWorkflowRun(resumed);
         },
-        questions: {
-          asked: (_run, q) => this.onAsked(live, q),
-          closed: (_run, requestId) => live.asking.delete(requestId),
-          answered: (_run, answer) => this.onAnswered(live, answer),
-        },
         idle: () => this.onIdle(live),
         ended: (ended) => this.onEnded(live, ended),
         released: () => this.release(key),
@@ -694,56 +695,10 @@ export class WorkflowEngine {
     }
   }
 
-  private onAsked(live: Live, q: { requestId: string; input: string }): void {
-    live.asking.set(q.requestId, { input: q.input, at: Date.now() });
-    const issue = getIssue(live.issueKey);
-    logDiag(live.issueKey, "workflow:question", { runId: live.runId, requestId: q.requestId });
-    if (issue) {
-      addInboxMessage({
-        title: `${issue.key} has a question for you`,
-        body: `**${issue.title}**\n\n${questionTexts(q.input)[0] ?? ""}\n\n[Answer on ${issue.key}](/issues/${issue.key})`,
-        priority: "warning",
-        url: `/issues/${issue.key}`,
-        ...(live.record ? { sessionId: live.record.sessionId, sessionName: `${issue.key} ${live.work.rule.skill}` } : {}),
-        notifyProviders: live.work.rule.notifyProviders,
-      });
-    }
-    // An asking run frees its slot.
-    this.kick();
-  }
-
-  private onAnswered(live: Live, answer: SessionQuestionAnswer): void {
-    const issue = getIssue(live.issueKey);
-    if (!issue) return;
-    const lines = Object.entries(answer.answers)
-      .filter(([, value]) => typeof value === "string" && value !== "")
-      .map(([question, value]) => `**\`${live.work.rule.skill}\` asked:** ${question}\n**Answer:** ${value}`);
-    if (lines.length === 0) return;
-    saveIssue(addIssueComment(issue, lines.join("\n\n"), { kind: "user" }));
-  }
-
-  /** The oldest question the run on this issue is waiting on. */
-  question(issueKey: string): { sessionId: string; requestId: string; input: string; at: number } | undefined {
-    const live = this.live.get(issueKey.toUpperCase());
-    if (!live?.record) return undefined;
-    let oldest: { requestId: string; input: string; at: number } | undefined;
-    for (const [requestId, q] of live.asking) if (!oldest || q.at < oldest.at) oldest = { requestId, ...q };
-    return oldest && { sessionId: live.record.sessionId, ...oldest };
-  }
-
-  answer(issueKey: string, requestId: string, answers: Record<string, string>): void {
-    const live = this.live.get(issueKey.toUpperCase());
-    if (!live?.record || live.asking.size === 0) throw new Error(`No question is waiting on ${issueKey}`);
-    if (!live.asking.has(requestId)) throw new Error("That question is no longer open");
-    if (!this.sessionManager.answerQuestion(live.record.sessionId, requestId, answers)) {
-      throw new Error("The agent's session has gone, so it cannot be answered");
-    }
-  }
-
   /** Whether the run on this issue can be sent a message now. */
   tellable(issueKey: string): boolean {
     const live = this.live.get(issueKey.toUpperCase());
-    return !!live?.record && live.asking.size === 0 && !live.left && live.runtime !== "stream";
+    return !!live?.record && !live.left && live.runtime !== "stream";
   }
 
   async tell(issueKey: string, message: string): Promise<void> {
@@ -752,7 +707,6 @@ export class WorkflowEngine {
     if (text.length > 4000) throw new Error("Keep it under 4,000 characters");
     const live = this.live.get(issueKey.toUpperCase());
     if (!live?.record) throw new Error(`No agent is working on ${issueKey}`);
-    if (live.asking.size > 0) throw new Error("Answer its question first");
     if (live.left) throw new Error(`The agent has finished its work on ${issueKey}`);
     if (live.runtime === "stream") throw new Error("This agent cannot take a message while it works");
     const sent = await this.sessionManager.sendDuringTurn(
@@ -771,6 +725,9 @@ export class WorkflowEngine {
     const issue = getIssue(live.issueKey);
     if (!issue) return { status: "failure", error: "The issue no longer exists" };
     if (live.left || !holds(live.work, issue.status)) return { status: "success" };
+    // The run posted questions and stopped on purpose. End it here rather than
+    // nudging it back: the unanswered card is the hand-off.
+    if (askedByRun(issue, live.runId)) return { status: "failure", error: "Waiting for your answers." };
     const sessionId = live.record?.sessionId;
     if (!live.nudged && sessionId) {
       live.nudged = true;
@@ -793,6 +750,21 @@ export class WorkflowEngine {
       return;
     }
     const by = { actor: this.actor(live, run.sessionId), runId: run.id };
+    // It asked and stopped. That is a hand-off, not a stalled run: hold the
+    // issue until the card is answered, then the stage queues again.
+    if (askedByRun(issue, live.runId)) {
+      run.status = "stopped";
+      run.error = "Waiting for your answers.";
+      saveWorkflowRun(run);
+      this.flag(
+        live.issueKey,
+        work,
+        "Waiting for your answers to the questions on this issue. Answer them and this stage will run again.",
+        by,
+        "answers",
+      );
+      return;
+    }
     const reason = run.error || "The run failed without saying why.";
     // A failure gets another go, up to the rule's limit; a run that used up
     // its whole time allowance does not, since the next would do the same.
@@ -937,6 +909,7 @@ export class WorkflowEngine {
   retry(issueKey: string): Issue {
     const issue = getIssue(issueKey);
     if (!issue) throw new Error(`Issue not found: ${issueKey}`);
+    if (hasOpenQuestions(issue)) throw new Error(`Answer the questions on ${issue.key} first`);
     const project = loadProjects().find((p) => p.id === issue.projectId);
     const workflow = workflowForProject(project);
     const work = workflow ? workAt(workflow, issue.status) : undefined;
@@ -945,6 +918,30 @@ export class WorkflowEngine {
     resetWorkRuns(issue.key, work.workStatus, work.rule.skill);
     const { attention: _cleared, ...rest } = issue;
     saveIssue(rest);
+    this.kick();
+    return rest;
+  }
+
+  /**
+   * A person saved the answers on an issue's question card. When no question
+   * is left open, a hold that was waiting for them is released, the work
+   * count starts over, and the stage queues again for the next free slot.
+   * Returns the issue as it now stands.
+   */
+  answersReceived(issueKey: string): Issue | undefined {
+    const issue = getIssue(issueKey);
+    if (!issue || hasOpenQuestions(issue)) return issue;
+    if (issue.attention?.kind !== "answers") {
+      this.kick();
+      return issue;
+    }
+    const project = loadProjects().find((p) => p.id === issue.projectId);
+    const workflow = workflowForProject(project);
+    const work = workflow ? workAt(workflow, issue.attention.workStatus) : undefined;
+    if (work) resetWorkRuns(issue.key, work.workStatus, work.rule.skill);
+    const { attention: _cleared, ...rest } = issue;
+    saveIssue(rest);
+    logDiag(issue.key, "workflow:answers-received", { workStatus: issue.attention.workStatus });
     this.kick();
     return rest;
   }
@@ -1003,7 +1000,6 @@ export class WorkflowEngine {
           runId: run.id,
           record: run,
           nudged: false,
-          asking: new Map(),
         };
         this.live.set(issue.key.toUpperCase(), live);
         this.resume(live, run, issue, project, run.cwd);
@@ -1058,7 +1054,6 @@ export class WorkflowEngine {
       ...(skill ? { skill } : {}),
     });
     const running: WorkflowActivity["running"] = [];
-    const asking: WorkflowActivity["asking"] = [];
     const preparing: WorkflowActivityRow[] = [];
     for (const live of this.live.values()) {
       const issue = getIssue(live.issueKey);
@@ -1066,19 +1061,6 @@ export class WorkflowEngine {
       if (!live.record) {
         preparing.push(row(issue, live.work.rule.skill));
         continue;
-      }
-      if (live.asking.size > 0) {
-        const q = this.question(live.issueKey);
-        if (q) {
-          asking.push({
-            ...row(issue, live.work.rule.skill),
-            runId: live.runId,
-            sessionId: q.sessionId,
-            question: questionTexts(q.input)[0] ?? "",
-            at: q.at,
-          });
-          continue;
-        }
       }
       running.push({
         ...row(issue, live.work.rule.skill),
@@ -1125,7 +1107,6 @@ export class WorkflowEngine {
       statuses,
       blocked,
       attention: attention.sort((a, b) => b.at - a.at),
-      asking: asking.sort((a, b) => a.at - b.at),
     };
   }
 }

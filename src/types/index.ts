@@ -729,6 +729,9 @@ export interface IssueAttention {
   runId?: string;
   reason: string;
   at: number;
+  /** The hold is waiting for a person to answer questions posted on the
+   *  issue. Saving the answers releases it and starts the stage again. */
+  kind?: "answers";
 }
 
 // Workflows: what happens to a project's issues at each of its statuses.

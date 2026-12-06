@@ -36,8 +36,17 @@ vi.mock("@/server/workspace-trust", () => ({
 
 import { setDefaults } from "@/server/defaults";
 import { addInboxMessage } from "@/server/inbox";
-import { applyIssueUpdate, applyProjectUpdate, buildIssue, buildProject, getIssue, saveIssue, saveProject } from "@/server/issue-storage";
-import { emitSessionQuestionAnswered } from "@/server/session-attention";
+import {
+  addIssueQuestions,
+  answerIssueQuestions,
+  applyIssueUpdate,
+  applyProjectUpdate,
+  buildIssue,
+  buildProject,
+  getIssue,
+  saveIssue,
+  saveProject,
+} from "@/server/issue-storage";
 import { setSessionPrefs } from "@/server/session-prefs";
 import { turnState } from "@/server/transcript";
 import { buildRunPrompt, WORKFLOW_MAX_WORK_RUNS, WorkflowEngine } from "@/server/workflow-engine";
@@ -368,13 +377,13 @@ describe("how an agent's session is allowed to work", () => {
     expect(prompt).not.toContain("Allowed tools:");
   });
 
-  it("tells the agent it may ask with AskUserQuestion, and to take the cheapest route", () => {
+  it("tells the agent it may ask with add_issue_questions, and to take the cheapest route", () => {
     setup(plan({}));
     const issue = makeIssue("Refining");
     const prompt = buildRunPrompt(issue, project, agentWork(workflow)[0], repo);
     expect(prompt).toContain("Choose the cheapest route to the goal");
-    expect(prompt).toContain("AskUserQuestion");
     expect(prompt).toContain("mcp__cockpit-config__add_issue_questions");
+    expect(prompt).not.toContain("AskUserQuestion");
     expect(prompt).toContain("a person must add detail");
     expect(prompt).not.toContain("do not ask questions");
     expect(prompt).not.toContain("no human operator");
@@ -442,6 +451,75 @@ describe("how an agent's work ends", () => {
     expect(sm.sessions[0].destroyed).toBe(true);
     engine.fill();
     expect(sm.sessions).toHaveLength(1);
+  });
+
+  it("holds a run that posted questions and stopped, then starts it again when they are answered", () => {
+    setup(plan({ maxRetries: 3 }));
+    const issue = makeIssue("Refining");
+    engine.fill();
+    const actor = runActor(issue.key);
+    saveIssue(
+      addIssueQuestions(
+        getIssue(issue.key) as Issue,
+        "One decision before I go on:",
+        [{ question: "Which one?", options: [{ label: "A" }, { label: "B" }] }],
+        actor,
+      ),
+    );
+
+    sm.endTurn("s1", "Over to you.");
+
+    // No nudge: the question card is the hand-off, and the run is stopped, not failed.
+    expect(sm.sessions[0].messages).toHaveLength(1);
+    expect(loadWorkflowRuns(issue.key)[0]).toMatchObject({ status: "stopped", error: "Waiting for your answers." });
+    const held = getIssue(issue.key) as Issue;
+    expect(held.attention).toMatchObject({ kind: "answers", workStatus: "Refining" });
+    expect(sm.sessions[0].destroyed).toBe(true);
+    expect(() => engine.retry(issue.key)).toThrow(/Answer the questions/);
+
+    // An unanswered card keeps the issue out of the queue.
+    engine.fill();
+    expect(sm.sessions).toHaveLength(1);
+
+    // Saving the answer releases the hold and the stage is queued again.
+    const commentId = held.comments.find((c) => c.questions?.length)?.id as string;
+    saveIssue(answerIssueQuestions(held, commentId, { "Which one?": "A" }, USER));
+    const released = engine.answersReceived(issue.key);
+    expect(released?.attention).toBeUndefined();
+    engine.fill();
+    expect(sm.sessions).toHaveLength(2);
+  });
+
+  it("keeps the hold while another question card is still unanswered", () => {
+    setup(plan({ maxRetries: 3 }));
+    const issue = makeIssue("Refining");
+    engine.fill();
+    const actor = runActor(issue.key);
+    const withFirst = addIssueQuestions(
+      getIssue(issue.key) as Issue,
+      "First:",
+      [{ question: "First question?", options: [{ label: "A" }, { label: "B" }] }],
+      actor,
+    );
+    saveIssue(
+      addIssueQuestions(withFirst, "Second:", [{ question: "Second question?", options: [{ label: "A" }, { label: "B" }] }], actor),
+    );
+    sm.endTurn("s1", "Over to you.");
+
+    let held = getIssue(issue.key) as Issue;
+    const first = held.comments.find((c) => c.questions?.[0]?.question === "First question?")?.id as string;
+    saveIssue(answerIssueQuestions(held, first, { "First question?": "A" }, USER));
+
+    held = getIssue(issue.key) as Issue;
+    expect(engine.answersReceived(issue.key)?.attention).toMatchObject({ kind: "answers" });
+    engine.fill();
+    expect(sm.sessions).toHaveLength(1);
+
+    const second = held.comments.find((c) => c.questions?.[0]?.question === "Second question?")?.id as string;
+    saveIssue(answerIssueQuestions(held, second, { "Second question?": "B" }, USER));
+    expect(engine.answersReceived(issue.key)?.attention).toBeUndefined();
+    engine.fill();
+    expect(sm.sessions).toHaveLength(2);
   });
 
   it("takes the nudge: a session that then moves the issue has finished", () => {
@@ -1071,7 +1149,6 @@ describe("the activity view", () => {
       statuses: {},
       blocked: [],
       attention: [],
-      asking: [],
     });
   });
 
@@ -1147,122 +1224,6 @@ describe("a project using a reusable workflow", () => {
   });
 });
 
-describe("a run that asks a question", () => {
-  const input = (...texts: string[]) =>
-    JSON.stringify({
-      questions: texts.map((question) => ({ question, header: "Q", options: [{ label: "A", description: "a" }], multiSelect: false })),
-    });
-
-  function startAsking(rules: Record<string, unknown> = RULES, over: Record<string, unknown> = {}): Issue {
-    setup(rules, over);
-    const issue = makeIssue("Refining");
-    engine.fill();
-    return issue;
-  }
-
-  it("is left for a person, listed as asking and not running, and announced in the inbox", () => {
-    const issue = startAsking();
-    sm.ask("s1", "q-list", input("Which widget?"));
-
-    expect(sm.respondToPermission).not.toHaveBeenCalled();
-    const activity = engine.activity();
-    expect(activity.asking).toMatchObject([{ issueKey: issue.key, sessionId: "s1", question: "Which widget?", skill: "plan-issue" }]);
-    expect(activity.running).toEqual([]);
-    expect(activity.slots.used).toBe(0);
-    expect(engine.question(issue.key)).toMatchObject({ sessionId: "s1", requestId: "q-list" });
-    expect(addInboxMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        title: `${issue.key} has a question for you`,
-        body: expect.stringContaining("Which widget?"),
-        url: `/issues/${issue.key}`,
-        sessionId: "s1",
-        priority: "warning",
-      }),
-    );
-  });
-
-  it("frees the global and project slot, but not the status's own", () => {
-    setDefaults({ workflowMaxParallel: 1 });
-    startAsking(RULES, { maxParallel: 1 });
-    const second = makeIssue("Refining", { createdAt: Date.now() + 10 });
-    engine.fill();
-    expect(sm.sessions.length).toBe(1);
-    sm.ask("s1", "q-slot", input("Which?"));
-    engine.fill();
-    expect(sm.sessions.map((s) => s.name)).toContain(`[${second.key}] plan-issue`);
-  });
-
-  it("keeps the status's own limit while asking", () => {
-    setDefaults({ workflowMaxParallel: 5 });
-    startAsking(plan({ maxParallel: 1 }));
-    makeIssue("Refining", { createdAt: Date.now() + 10 });
-    sm.ask("s1", "q-own", input("Which?"));
-    engine.fill();
-    expect(sm.sessions.length).toBe(1);
-  });
-
-  it("passes an answer on, and refuses with each of its messages", () => {
-    const issue = startAsking();
-    expect(() => engine.answer("CK-99", "x", {})).toThrow("No question is waiting on CK-99");
-    expect(() => engine.answer(issue.key, "x", {})).toThrow(`No question is waiting on ${issue.key}`);
-    sm.ask("s1", "q-ans", input("Which?"));
-    expect(() => engine.answer(issue.key, "other", {})).toThrow("That question is no longer open");
-    engine.answer(issue.key, "q-ans", { "Which?": "A" });
-    expect(sm.answerQuestion).toHaveBeenCalledWith("s1", "q-ans", { "Which?": "A" });
-
-    sm.ask("s1", "q-gone", input("Again?"));
-    sm.sessions[0].destroyed = true;
-    expect(() => engine.answer(issue.key, "q-gone", {})).toThrow("The agent's session has gone, so it cannot be answered");
-  });
-
-  it("records an answer as one comment, and ignores another run's and non-string values", () => {
-    const issue = startAsking();
-    sm.ask("s1", "q-com", input("Which?", "How many?"));
-    sm.answerQuestion("s1", "q-com", { "Which?": "A", "How many?": "", extra: 3 as unknown as string });
-    const comments = getIssue(issue.key)?.comments ?? [];
-    expect(comments).toHaveLength(1);
-    expect(comments[0].author).toEqual({ kind: "user" });
-    expect(comments[0].body).toBe("**`plan-issue` asked:** Which?\n**Answer:** A");
-
-    emitSessionQuestionAnswered({ sessionId: "s1", requestId: "never-asked", answers: { Q: "x" } });
-    emitSessionQuestionAnswered({ sessionId: "s9", requestId: "q-com", answers: { Q: "x" } });
-    expect(getIssue(issue.key)?.comments).toHaveLength(1);
-  });
-
-  it("adds no comment for an answer with nothing in it", () => {
-    const issue = startAsking();
-    sm.ask("s1", "q-empty", input("Which?"));
-    sm.answerQuestion("s1", "q-empty", {});
-    expect(getIssue(issue.key)?.comments ?? []).toHaveLength(0);
-  });
-
-  it("keeps each of two open questions, and asks until the last closes", () => {
-    const issue = startAsking();
-    sm.ask("s1", "q-one", input("First?"));
-    sm.ask("s1", "q-two", input("Second?"));
-    expect(engine.question(issue.key)?.requestId).toBe("q-one");
-    sm.answerQuestion("s1", "q-one", { "First?": "A" });
-    expect(engine.question(issue.key)?.requestId).toBe("q-two");
-    expect(engine.activity().asking).toHaveLength(1);
-    sm.answerQuestion("s1", "q-two", { "Second?": "A" });
-    expect(engine.question(issue.key)).toBeUndefined();
-    expect(engine.activity().asking).toEqual([]);
-    expect(engine.activity().running).toHaveLength(1);
-  });
-
-  it("is stopped with its question, leaving the issue held and nothing to answer", async () => {
-    const issue = startAsking();
-    sm.ask("s1", "q-stop", input("Which?"));
-    engine.stopRun(issue.key);
-    await settle();
-    expect(sm.sessions[0].destroyed).toBe(true);
-    expect(getIssue(issue.key)?.attention).toBeDefined();
-    expect(engine.activity().asking).toEqual([]);
-    emitSessionQuestionAnswered({ sessionId: "s1", requestId: "q-stop", answers: { "Which?": "A" } });
-    expect(getIssue(issue.key)?.comments ?? []).toHaveLength(0);
-  });
-});
-
 describe("telling a running agent something", () => {
   function startRunning(rules: Record<string, unknown> = RULES): Issue {
     setup(rules);
@@ -1292,10 +1253,6 @@ describe("telling a running agent something", () => {
     await expect(engine.tell(issue.key, "   ")).rejects.toThrow("Say something first");
     await expect(engine.tell(issue.key, "x".repeat(4001))).rejects.toThrow("Keep it under 4,000 characters");
     await expect(engine.tell("CK-99", "hi")).rejects.toThrow("No agent is working on CK-99");
-    sm.ask("s1", "q-tell", JSON.stringify({ questions: [] }));
-    expect(engine.tellable(issue.key)).toBe(false);
-    await expect(engine.tell(issue.key, "hi")).rejects.toThrow("Answer its question first");
-    sm.answerQuestion("s1", "q-tell", {});
     moveAs(issue.key, "Plan Review", runActor(issue.key));
     expect(engine.tellable(issue.key)).toBe(false);
     await expect(engine.tell(issue.key, "hi")).rejects.toThrow(`The agent has finished its work on ${issue.key}`);

@@ -140,6 +140,26 @@ describe("turnState", () => {
     expect(turnState(SESSION, cwd)).toBe("none");
   });
 
+  it("ignores a local slash command and its output after the turn ended", () => {
+    writeTranscript([
+      user("Go"),
+      assistant("Done."),
+      turn(),
+      { type: "system", subtype: "compact_boundary" },
+      { ...user("The summary"), isCompactSummary: true },
+      { ...user("<local-command-caveat>run locally</local-command-caveat>"), isMeta: true },
+      user("<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
+      user("<local-command-stdout>Compacted</local-command-stdout>", { repeatsCompactSummary: true }),
+      { type: "attachment", attachment: { type: "date" } },
+    ]);
+    expect(turnState(SESSION, cwd)).toBe("none");
+  });
+
+  it("still sees a real prompt after a local command", () => {
+    writeTranscript([user("Go"), assistant("Done."), turn(), user("<command-name>/context</command-name>"), user("Now do this")]);
+    expect(turnState(SESSION, cwd)).toBe("interrupted");
+  });
+
   it("tolerates a partial last line", () => {
     writeTranscript([user("Go"), turn()]);
     appendRaw('{"type":"user","message":{"role":"user","content":"half');

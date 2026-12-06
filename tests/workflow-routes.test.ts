@@ -40,8 +40,6 @@ function fakeEngine() {
     liveRun: vi.fn((_key: string): { id: string } | undefined => undefined),
     retry: vi.fn((key: string) => ({ key, status: "Refining" })),
     stopRun: vi.fn((key: string) => ({ id: "run-1", issueKey: key, status: "stopped" })),
-    question: vi.fn((_key: string): { sessionId: string; requestId: string; input: string; at: number } | undefined => undefined),
-    answer: vi.fn((_key: string, _requestId: string, _answers: Record<string, string>) => {}),
     tellable: vi.fn((_key: string) => false),
     tell: vi.fn((_key: string, _text: string) => Promise.resolve()),
     activity: vi.fn(() => ({ enabled: true, paused: false, slots: { used: 0, max: 2 }, running: [], queued: [], attention: [] })),
@@ -297,62 +295,28 @@ describe("/api/issues/[key]/workflow", () => {
   });
 });
 
-describe("/api/issues/[key]/workflow, for a run that is asking or an engine that is paused", () => {
-  it("carries the open question, whether a message can be sent, and whether the engine is paused", async () => {
+describe("/api/issues/[key]/workflow, for an engine that is paused", () => {
+  it("says whether a message can be sent and whether the engine is paused", async () => {
     const { GET } = await import("@/app/api/issues/[key]/workflow/route");
     const project = makeProject();
     setProjectWorkflow(project, { statuses: RULES });
     const issue = makeIssue(project, "Refining");
     const read = async () => (await GET(req(`/api/issues/${issue.key}/workflow`), key(issue.key))).json();
 
-    expect(await read()).toMatchObject({ paused: false, tellable: false, question: null });
+    expect(await read()).toMatchObject({ paused: false, tellable: false });
 
     setDefaults({ workflowsPaused: true });
     engine.tellable.mockReturnValue(true);
-    engine.question.mockReturnValue({ sessionId: "s1", requestId: "q1", input: "{}", at: 7 });
-    expect(await read()).toMatchObject({ paused: true, tellable: true, question: { requestId: "q1", input: "{}", at: 7 } });
+    expect(await read()).toMatchObject({ paused: true, tellable: true });
     setDefaults({ workflowsPaused: false });
   });
 });
 
-describe("/api/issues/[key]/run, answering and telling", () => {
+describe("/api/issues/[key]/run, telling", () => {
   const post = async (body: unknown, auth = true) => {
     const { POST } = await import("@/app/api/issues/[key]/run/route");
     return POST(req("/api/issues/CK-1/run", { method: "POST", body, auth }), key("CK-1"));
   };
-
-  it("answers a question through the engine", async () => {
-    const res = await post({ action: "answer", requestId: "q1", answers: { "Which?": "A" } });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true });
-    expect(engine.answer).toHaveBeenCalledWith("CK-1", "q1", { "Which?": "A" });
-  });
-
-  it("refuses an answer of the wrong shape before the engine is asked", async () => {
-    for (const body of [
-      { action: "answer" },
-      { action: "answer", requestId: 1, answers: {} },
-      { action: "answer", requestId: "q1" },
-      { action: "answer", requestId: "q1", answers: null },
-      { action: "answer", requestId: "q1", answers: ["A"] },
-      { action: "answer", requestId: "q1", answers: { "Which?": 3 } },
-    ]) {
-      const res = await post(body);
-      expect(res.status).toBe(400);
-      expect((await res.json()).error).toBe("requestId and answers are required");
-    }
-    expect(engine.answer).not.toHaveBeenCalled();
-  });
-
-  it("passes on the engine's refusal of an answer, and needs a login", async () => {
-    engine.answer.mockImplementationOnce(() => {
-      throw new Error("That question is no longer open");
-    });
-    const res = await post({ action: "answer", requestId: "q1", answers: {} });
-    expect(res.status).toBe(409);
-    expect((await res.json()).error).toBe("That question is no longer open");
-    expect((await post({ action: "answer", requestId: "q1", answers: {} }, false)).status).toBe(401);
-  });
 
   it("sends a message through the engine, waiting for it", async () => {
     const res = await post({ action: "tell", text: "hello" });
@@ -368,16 +332,16 @@ describe("/api/issues/[key]/run, answering and telling", () => {
       expect((await res.json()).error).toBe("text is required");
     }
     expect(engine.tell).not.toHaveBeenCalled();
-    engine.tell.mockRejectedValueOnce(new Error("Answer its question first"));
+    engine.tell.mockRejectedValueOnce(new Error("The agent cannot take a message right now. Try again in a moment."));
     const refused = await post({ action: "tell", text: "hi" });
     expect(refused.status).toBe(409);
-    expect((await refused.json()).error).toBe("Answer its question first");
+    expect((await refused.json()).error).toBe("The agent cannot take a message right now. Try again in a moment.");
     expect((await post({ action: "tell", text: "hi" }, false)).status).toBe(401);
   });
 
   it("names every action in its refusal of an unknown one", async () => {
     const res = await post({ action: "dance" });
-    expect((await res.json()).error).toBe('action must be "retry", "stop", "answer" or "tell"');
+    expect((await res.json()).error).toBe('action must be "retry", "stop" or "tell"');
   });
 });
 

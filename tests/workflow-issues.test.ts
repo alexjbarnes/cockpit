@@ -6,7 +6,7 @@ import type { Issue } from "@/types";
 const issue = (key: string, projectId = "p1"): Issue => ({ key, projectId, title: `Issue ${key}` }) as Issue;
 const row = (issueKey: string) => ({ issueKey, title: `Issue ${issueKey}`, projectId: "p1", status: "Refining" });
 
-const view = (lists: Partial<Record<"running" | "queued" | "waiting" | "attention" | "asking", { issueKey: string }[]>>) =>
+const view = (lists: Partial<Record<"running" | "queued" | "waiting" | "attention", { issueKey: string }[]>>) =>
   ({
     enabled: true,
     paused: false,
@@ -28,15 +28,6 @@ describe("activityIssues", () => {
     );
     expect(waiting.map((i) => i.key)).toEqual(["CK-1", "CK-2"]);
     expect(active.map((i) => i.key)).toEqual(["CK-3", "CK-4"]);
-  });
-
-  it("puts an issue that is asking after held ones and before ones that are yours", () => {
-    const { waiting, active } = activityIssues(
-      view({ waiting: [row("CK-1")], asking: [row("CK-2")], attention: [row("CK-3")], running: [row("CK-2")] }),
-      issues,
-    );
-    expect(waiting.map((i) => i.key)).toEqual(["CK-3", "CK-2", "CK-1"]);
-    expect(active).toEqual([]);
   });
 
   it("keeps each list's order", () => {

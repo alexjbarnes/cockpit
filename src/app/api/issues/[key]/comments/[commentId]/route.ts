@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/server/auth";
 import { answerIssueQuestions, getIssue, saveIssue } from "@/server/issue-storage";
+import { getWorkflowEngine } from "@/server/singleton";
 
 function authenticate(req: NextRequest): boolean {
   const token = req.cookies.get("cockpit_session")?.value || req.headers.get("authorization")?.replace("Bearer ", "");
@@ -50,6 +51,12 @@ export function PUT(req: NextRequest, { params }: { params: Promise<{ key: strin
       return NextResponse.json({ error: err instanceof Error ? err.message : "Failed to save answers" }, { status: 400 });
     }
 
-    return NextResponse.json({ issue: updated });
+    // A workflow run that stopped on these questions is held out of the
+    // queue. Saving the last answer releases it; the engine starts the stage
+    // again when a slot is free. No engine means the workflow is off, and the
+    // issue simply keeps its answers.
+    const engine = getWorkflowEngine();
+    const issue = engine?.answersReceived(updated.key) ?? updated;
+    return NextResponse.json({ issue });
   });
 }

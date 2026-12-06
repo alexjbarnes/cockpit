@@ -1,7 +1,7 @@
 // A stand-in session manager for the runner and the workflow engine: sessions
 // are records, and the tests drive their events by hand.
 import { vi } from "vitest";
-import { emitSessionQuestionAnswered, emitSessionRequestResolved } from "@/server/session-attention";
+import { emitSessionRequestResolved } from "@/server/session-attention";
 
 export interface FakeSession {
   id: string;
@@ -58,25 +58,6 @@ export function makeSessions() {
     setModel: vi.fn(),
     setThinkingLevel: vi.fn(),
     respondToPermission: vi.fn(),
-    /** The session asks an AskUserQuestion and the request stays open. */
-    ask(id: string, requestId: string, input: string) {
-      get(id).open.add(requestId);
-      get(id).event?.({
-        type: "permission_request",
-        requestId,
-        toolName: "AskUserQuestion",
-        toolInput: input,
-        rawToolInput: JSON.parse(input),
-      });
-    },
-    answerQuestion: vi.fn((id: string, requestId: string, answers: Record<string, string>) => {
-      const session = get(id);
-      if (session.destroyed) return false;
-      session.open.delete(requestId);
-      emitSessionRequestResolved(id, requestId);
-      emitSessionQuestionAnswered({ sessionId: id, requestId, answers });
-      return true;
-    }),
     sendDuringTurn: vi.fn((_id: string, _text: string) => Promise.resolve(true)),
     mcpToggle: vi.fn((_id: string, _name: string, _on: boolean) => Promise.resolve()),
     hasRunningProcess: vi.fn(() => true),

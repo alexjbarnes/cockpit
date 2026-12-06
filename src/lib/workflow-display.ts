@@ -4,7 +4,7 @@
 import type { WorkflowAgentRule, WorkflowRun, WorkflowStatusRule } from "@/types";
 
 /** What the workflow is doing with an issue right now, in the order a person cares. */
-export type FlowState = "attention" | "yours" | "asking" | "running" | "queued";
+export type FlowState = "attention" | "yours" | "running" | "queued";
 
 export interface IssueFlow {
   state: FlowState;
@@ -17,8 +17,6 @@ export interface IssueFlow {
   /** The session to watch, for "running". */
   sessionId?: string;
   startedAt?: number;
-  /** The first question, for "asking". */
-  question?: string;
   /** Queued while the engine is paused, so nothing will take it yet. */
   paused?: boolean;
 }
@@ -51,7 +49,6 @@ export interface WorkflowActivityView {
   queued: ActivityRow[];
   waiting: ActivityRow[];
   attention: (ActivityRow & { reason: string; at: number })[];
-  asking?: (ActivityRow & { runId: string; sessionId: string; question: string; at: number })[];
   statuses?: Record<string, StatusInfo[]>;
   blocked?: { projectId: string; status: string; skill: string }[];
 }
@@ -104,8 +101,6 @@ export function issueFlows(activity: WorkflowActivityView | null | undefined): M
     flows.set(q.issueKey, { state: "queued", status: q.status, skill: q.skill, ...(activity.paused ? { paused: true } : {}) });
   for (const r of activity.running)
     flows.set(r.issueKey, { state: "running", status: r.status, skill: r.skill, sessionId: r.sessionId, startedAt: r.startedAt });
-  for (const a of activity.asking ?? [])
-    flows.set(a.issueKey, { state: "asking", status: a.status, skill: a.skill, sessionId: a.sessionId, question: a.question });
   for (const w of activity.waiting) flows.set(w.issueKey, { state: "yours", status: w.status });
   for (const a of activity.attention) flows.set(a.issueKey, { state: "attention", status: a.status, skill: a.skill, reason: a.reason });
   return flows;
@@ -114,25 +109,9 @@ export function issueFlows(activity: WorkflowActivityView | null | undefined): M
 export const FLOW_LABEL: Record<FlowState, string> = {
   attention: "Held",
   yours: "Yours",
-  asking: "Asking you",
   running: "Running",
   queued: "Queued",
 };
-
-/** The question texts out of an AskUserQuestion input, `[]` for anything else. */
-export function questionTexts(input: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(input);
-    const questions = (parsed as { questions?: unknown } | null)?.questions;
-    if (!Array.isArray(questions)) return [];
-    return questions.flatMap((q) => {
-      const text = (q as { question?: unknown } | null)?.question;
-      return typeof text === "string" ? [text] : [];
-    });
-  } catch {
-    return [];
-  }
-}
 
 /** One line on what the workflows are doing, for the bar above the issue list. */
 /** How long something took or has been going: "45s", "4m 12s", "2h 05m". */

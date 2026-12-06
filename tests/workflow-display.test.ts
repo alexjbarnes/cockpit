@@ -9,7 +9,6 @@ import {
   issueFlows,
   newRule,
   orderByWorkflow,
-  questionTexts,
   ruleProblem,
   type StatusInfo,
   statusRows,
@@ -71,28 +70,7 @@ describe("an issue's state", () => {
   });
 });
 
-describe("an issue that is asking, or queued while paused", () => {
-  const asking = { ...row("CK-2", "Refining", "plan-issue"), runId: "r", sessionId: "s2", question: "Which one?", at: 3 };
-
-  it("reads asking over running, and holds it below attention", () => {
-    const running = { ...row("CK-2", "Refining", "plan-issue"), runId: "r", sessionId: "s2", startedAt: 5 };
-    const flows = issueFlows(
-      activity({
-        running: [running],
-        asking: [asking, { ...asking, issueKey: "CK-3" }],
-        attention: [{ ...row("CK-3", "Refining", "plan-issue"), reason: "It broke", at: 9 }],
-      }),
-    );
-    expect(flows.get("CK-2")).toEqual({
-      state: "asking",
-      status: "Refining",
-      skill: "plan-issue",
-      sessionId: "s2",
-      question: "Which one?",
-    });
-    expect(flows.get("CK-3")?.state).toBe("attention");
-  });
-
+describe("an issue queued while paused", () => {
   it("marks a queued issue as paused only when the engine is", () => {
     const queued = [row("CK-1", "Refining", "plan-issue")];
     expect(issueFlows(activity({ queued, paused: true })).get("CK-1")).toEqual({
@@ -102,20 +80,6 @@ describe("an issue that is asking, or queued while paused", () => {
       paused: true,
     });
     expect(issueFlows(activity({ queued })).get("CK-1")).not.toHaveProperty("paused");
-  });
-});
-
-describe("the questions in an AskUserQuestion input", () => {
-  it("lists their texts, and is empty for anything else", () => {
-    expect(questionTexts(JSON.stringify({ questions: [{ question: "One?" }, { question: "Two?" }, { header: "x" }, null] }))).toEqual([
-      "One?",
-      "Two?",
-    ]);
-    expect(questionTexts("{}")).toEqual([]);
-    expect(questionTexts('{"questions":"no"}')).toEqual([]);
-    expect(questionTexts("null")).toEqual([]);
-    expect(questionTexts("not json")).toEqual([]);
-    expect(questionTexts("")).toEqual([]);
   });
 });
 

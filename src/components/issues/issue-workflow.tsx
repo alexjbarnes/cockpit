@@ -16,7 +16,6 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { parseQuestionsFromInput, QuestionPrompt } from "@/components/question-card";
 import { SessionPeekModal } from "@/components/session-peek-modal";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -43,8 +42,6 @@ interface IssueWorkflowData {
   paused?: boolean;
   /** The running agent can be sent a message now. */
   tellable?: boolean;
-  /** The oldest question the run is waiting on. */
-  question?: { requestId: string; input: string; at: number } | null;
 }
 
 function when(ms: number): string {
@@ -99,8 +96,6 @@ export function IssueWorkflowSection({
   const [note, setNote] = useState("");
   // The note as it was posted, so a move that failed afterwards does not post it twice.
   const [postedNote, setPostedNote] = useState<string | null>(null);
-  // Counts failed answers, so a failed one gives a fresh form.
-  const [answerFails, setAnswerFails] = useState(0);
   // The session behind "Peek": its latest messages, over the issue.
   const [peek, setPeek] = useState<{ sessionId: string; cwd: string; label: string } | null>(null);
   const seen = useRef("");
@@ -115,7 +110,7 @@ export function IssueWorkflowSection({
       setData(next);
       // What a run starting, ending or being held changes. When it differs
       // from the last look, the issue itself has moved too.
-      const mark = `${next.liveRunId ?? ""}|${next.runs?.length ?? 0}|${next.attention?.at ?? ""}|${next.question?.requestId ?? ""}|${next.runs?.at(-1)?.status ?? ""}`;
+      const mark = `${next.liveRunId ?? ""}|${next.runs?.length ?? 0}|${next.attention?.at ?? ""}|${next.runs?.at(-1)?.status ?? ""}`;
       if (seen.current && seen.current !== mark) changed.current();
       seen.current = mark;
     } catch {
@@ -143,7 +138,7 @@ export function IssueWorkflowSection({
   const waitingForAgent = rule?.kind === "agent";
   // Something is about to change without anyone touching the page: a run is
   // going, or the issue is waiting for one to start.
-  const moving = !!data?.active && (!!live || !!data.question || (waitingForAgent && !data.attention));
+  const moving = !!data?.active && (!!live || (waitingForAgent && !data.attention));
   useEffect(() => {
     if (!moving) return;
     const timer = setInterval(() => {
@@ -165,16 +160,6 @@ export function IssueWorkflowSection({
       setError("Could not reach Cockpit");
     }
     return false;
-  }
-
-  async function answer(requestId: string, answers: Record<string, string>) {
-    setError(null);
-    if (await post({ action: "answer", requestId, answers })) {
-      await load();
-      changed.current();
-    } else {
-      setAnswerFails((n) => n + 1);
-    }
   }
 
   async function tell() {
@@ -269,8 +254,8 @@ export function IssueWorkflowSection({
   const first = stops[0];
   const entry = first?.status;
   const shown = picked !== null && stops[picked] ? picked : null;
-  const asking = !!live && !!data.question;
-  const tone = data.attention ? "held" : asking || stops[at]?.kind === "human" ? "yours" : "agent";
+  const waitingAnswers = data.attention?.kind === "answers";
+  const tone = waitingAnswers ? "yours" : data.attention ? "held" : stops[at]?.kind === "human" ? "yours" : "agent";
 
   return (
     <>
@@ -289,16 +274,7 @@ export function IssueWorkflowSection({
                 {stops.map((stop, i) => {
                   const state = states[i];
                   const current = state === "current";
-                  const Icon =
-                    state === "done"
-                      ? Check
-                      : current && data.attention
-                        ? AlertTriangle
-                        : current && asking
-                          ? MessageCircleQuestion
-                          : stop.kind === "agent"
-                            ? Bot
-                            : User;
+                  const Icon = state === "done" ? Check : current && data.attention ? AlertTriangle : stop.kind === "agent" ? Bot : User;
                   return (
                     <li key={stop.status} className="min-w-0 flex-1">
                       <button
@@ -371,19 +347,38 @@ export function IssueWorkflowSection({
           )}
 
           {data.attention && (
-            <div className="space-y-2 rounded-md border border-red-500/40 bg-red-500/10 p-3" data-testid="workflow-attention">
+            <div
+              className={cn(
+                "space-y-2 rounded-md border p-3",
+                waitingAnswers ? "border-amber-500/40 bg-amber-500/10" : "border-red-500/40 bg-red-500/10",
+              )}
+              data-testid="workflow-attention"
+            >
               <div className="flex items-start gap-2 text-sm">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                {waitingAnswers ? (
+                  <MessageCircleQuestion className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                ) : (
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                )}
                 <div className="min-w-0 flex-1">
-                  <div className="font-medium">Held at {data.attention.workStatus ?? status}</div>
+                  <div className="font-medium">
+                    {waitingAnswers ? "Waiting for your answers" : `Held at ${data.attention.workStatus ?? status}`}
+                  </div>
                   <p className="mt-0.5 text-muted-foreground [overflow-wrap:anywhere]">{data.attention.reason}</p>
+                  {waitingAnswers && (
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Answer the question card in Comments below. This stage starts again when you save.
+                    </p>
+                  )}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" onClick={() => act("retry")} disabled={busy !== null} data-testid="workflow-retry">
-                  {busy === "retry" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="mr-1 h-3.5 w-3.5" />}
-                  Run it again
-                </Button>
+                {!waitingAnswers && (
+                  <Button size="sm" onClick={() => act("retry")} disabled={busy !== null} data-testid="workflow-retry">
+                    {busy === "retry" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="mr-1 h-3.5 w-3.5" />}
+                    Run it again
+                  </Button>
+                )}
                 {heldRun?.sessionId && (
                   <button
                     type="button"
@@ -398,39 +393,7 @@ export function IssueWorkflowSection({
             </div>
           )}
 
-          {live && data.question && (
-            <div className="space-y-3 rounded-md border border-amber-500/40 bg-amber-500/10 p-3" data-testid="workflow-question">
-              <div className="flex items-start gap-2 text-sm font-medium">
-                <MessageCircleQuestion className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" />
-                <span className="min-w-0 [overflow-wrap:anywhere]">
-                  The agent running <span className="font-mono text-[13px]">{live.skill}</span> has a question
-                </span>
-              </div>
-              <QuestionPrompt
-                key={`${data.question.requestId}-${answerFails}`}
-                questions={parseQuestionsFromInput(data.question.input)}
-                requestId={data.question.requestId}
-                onSubmit={answer}
-              />
-              <div className="flex shrink-0 items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPeek({ sessionId: live.sessionId, cwd: live.cwd, label: live.skill })}
-                  data-testid="workflow-peek"
-                >
-                  <Eye className="mr-1 h-3.5 w-3.5" />
-                  Peek
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => act("stop")} disabled={busy !== null} data-testid="workflow-stop">
-                  {busy === "stop" ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Square className="mr-1 h-3 w-3" />}
-                  Stop
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {live && !data.question && (
+          {live && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md border bg-muted/40 p-3" data-testid="workflow-running">
               {/* On a phone the text takes the row and the actions sit under it:
                   sharing the row left it one word wide beside two buttons. */}

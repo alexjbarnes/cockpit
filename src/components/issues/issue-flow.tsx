@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Bot, Clock, Hand, Loader2, MessageCircleQuestion, Pause, User } from "lucide-react";
+import { AlertTriangle, Bot, Clock, Hand, Loader2, Pause, User } from "lucide-react";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import {
@@ -65,14 +65,12 @@ export function useWorkflowFlows(): Flows {
 const TONE: Record<FlowState, string> = {
   attention: "bg-red-500/15 text-red-700 dark:text-red-300",
   yours: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
-  asking: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
   running: "bg-blue-500/15 text-blue-700 dark:text-blue-300",
   queued: "bg-muted text-muted-foreground",
 };
 
 function FlowIcon({ state, paused, className }: { state: FlowState; paused?: boolean; className?: string }) {
   if (state === "queued" && paused) return <Pause className={className} />;
-  if (state === "asking") return <MessageCircleQuestion className={className} />;
   if (state === "running") return <Loader2 className={cn("animate-spin", className)} />;
   if (state === "attention") return <AlertTriangle className={className} />;
   if (state === "yours") return <Hand className={className} />;
@@ -120,11 +118,9 @@ export function IssueFlowBadge({ issueKey, className }: { issueKey: string; clas
   const title =
     flow.state === "attention"
       ? `Held in ${flow.status}: ${flow.reason ?? ""}`
-      : flow.state === "asking"
-        ? `Asking you: ${flow.question ?? ""}`
-        : paused
-          ? `Paused: ${what}`
-          : `${FLOW_LABEL[flow.state]}: ${what}`;
+      : paused
+        ? `Paused: ${what}`
+        : `${FLOW_LABEL[flow.state]}: ${what}`;
   return (
     <span
       title={title}

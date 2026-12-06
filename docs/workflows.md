@@ -46,20 +46,20 @@ A skill a workflow runs has nobody watching it, so it must:
 - read the issue with `get_issue`: the description is the requirement, `plan` the plan with any review feedback, the comments what came before;
 - work in the directory it is given, and make no worktree or branch of its own;
 - write the plan with `set_issue_plan`, if planning is its job, and leave the description alone;
-- ask, with AskUserQuestion, only when the outcome depends on the answer;
+- ask, with `add_issue_questions`, only when the outcome depends on the answer, then stop without moving the issue;
 - finish by moving the issue with `update_issue` to one of the statuses it is told it may use, and say itself which of them fits which outcome.
 
 If the agent works in the issue's own worktree (see below), a repo skill must be committed and on the project's base branch, since the worktree is cut from it. A user skill is available in the worktree without being committed.
 
 ## Questions
 
-An agent that cannot settle something that changes the outcome asks you with AskUserQuestion. The question shows on the issue, as "Asking you" in the Workflows page and in Inbox under Waiting on you, and arrives as an inbox message and a push. With Session alerts on, the banner raises it too. Answer it on the issue, in the banner or in the session's own chat: the question and your answer are saved on the issue as a comment, whichever you use.
+An agent that cannot settle something that changes the outcome posts all its questions on the issue with `add_issue_questions` and stops. The card is in the issue's Comments, the run is saved as stopped rather than failed, and the issue is held out of the queue. Saving the answers releases the hold and the stage is queued again, starting a fresh run when there is a slot; the answers are in the issue's comments for it to read. The held issue arrives in Inbox under Waiting on you and with an inbox message and push.
 
-While a question is open the run's time limit stops. The run holds no slot towards the global or the project limit, but it keeps its status's own limit, so work such as merging still goes one at a time. A run waits for as long as it takes.
+A held issue takes no slot while it waits, and its stage starts again from the queue once you answer. The run does not wait itself: it has already ended, so the answer is not needed until the next run.
 
 ## Talking to a running agent
 
-The running card on the issue has a box to send the agent a message while it works. The message is kept as a comment, and only once the agent has taken it. It is refused when the agent cannot take one at that moment (it is asking a question, compacting, or has just finished), and the box is absent for a run that cannot take one at all. Try again in a moment.
+The running card on the issue has a box to send the agent a message while it works. The message is kept as a comment, and only once the agent has taken it. It is refused when the agent cannot take one at that moment (it is compacting or has just finished), and the box is absent for a run that cannot take one at all. Try again in a moment.
 
 ## Setting one up
 
