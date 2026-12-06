@@ -15,7 +15,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Segmented } from "@/components/ui/segmented";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 import { useSettings } from "@/hooks/use-settings";
-import type { IssueProjectGroup, QuickFilter } from "@/lib/issue-display";
+import type { IssuePlacement, IssueProjectGroup, QuickFilter } from "@/lib/issue-display";
 import {
   filterByQuickFilter,
   filterIssues,
@@ -24,9 +24,12 @@ import {
   ISSUE_STATUSES,
   labelColor,
   NO_LABEL_GROUP,
+  placementAt,
+  placeOptimistically,
   resolveProjectStatuses,
+  sortIssuesByOrder,
 } from "@/lib/issue-display";
-import { mergeIssueChanges, resolveIssueDrop, sendIssuePlacement } from "@/lib/issue-drag";
+import { mergeIssueChanges, sendIssuePlacement } from "@/lib/issue-drag";
 import { createStaleGuard } from "@/lib/stale-guard";
 import { cn } from "@/lib/utils";
 import type { Issue, IssueStatus, Project, Workflow } from "@/types";
@@ -246,11 +249,11 @@ export default function IssuesPage() {
   // it belongs (the rows either side of the drop), and its answer — the status
   // renumbered, which may include issues in another group — is merged in.
   const dropGuard = useRef(createStaleGuard()).current;
-  const handleDrop = useCallback(
-    async (activeKey: string, targetStatus: string, targetIndex: number) => {
+  const applyPlacement = useCallback(
+    async (placement: IssuePlacement) => {
       const stale = dropGuard.begin();
       const previous = issues;
-      const { placement, optimistic } = resolveIssueDrop(issues, activeKey, targetStatus, targetIndex);
+      const optimistic = placeOptimistically(issues, placement);
       setMoveError(null);
       setIssues(optimistic);
       try {
@@ -296,6 +299,19 @@ export default function IssuesPage() {
     });
     return filterByQuickFilter(byDropdowns, quickFilter, projects);
   }, [issues, projects, projectFilter, statusFilter, quickFilter, view]);
+
+  // The board reports an index in the column the user saw. Resolve it against
+  // the filtered issues, the same list the column was drawn from; the page's
+  // full issues can hold another project's rows at that index.
+  const handleBoardDrop = useCallback(
+    (key: string, targetStatus: string, targetIndex: number) => {
+      const group = sortIssuesByOrder(filtered.filter((issue) => issue.status === targetStatus && issue.key !== key)).map(
+        (issue) => issue.key,
+      );
+      void applyPlacement(placementAt(targetStatus, key, targetIndex, group));
+    },
+    [applyPlacement, filtered],
+  );
 
   // The board's columns are a single project's statuses; with All Projects it
   // falls back to the built-in lifecycle (selectedProject undefined).
@@ -463,7 +479,7 @@ export default function IssuesPage() {
             projectNames={projectNames}
             showProject={!projectFilter}
             onIssueClick={(issue) => router.push(`/issues/${encodeURIComponent(issue.key)}`)}
-            onDrop={handleDrop}
+            onDrop={handleBoardDrop}
           />
         ) : view === "status" ? (
           <IssueList
@@ -472,7 +488,7 @@ export default function IssuesPage() {
             project={selectedProject}
             projectNames={projectNames}
             onIssueClick={(issue) => router.push(`/issues/${encodeURIComponent(issue.key)}`)}
-            onDrop={handleDrop}
+            onDrop={applyPlacement}
           />
         ) : (
           <div className="space-y-4">

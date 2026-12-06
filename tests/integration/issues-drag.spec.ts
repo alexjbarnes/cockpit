@@ -255,6 +255,65 @@ test("a row dragged from deep in a section to position three lands there", async
   }
 });
 
+test("a filtered view drops against its own neighbours, not another project's", async ({ page, harness }) => {
+  test.setTimeout(120_000);
+  const repoPath = mkdtempSync(path.join(tmpdir(), "cockpit-it-issues-"));
+  try {
+    const patched = await page.request.patch(`${harness.cockpitUrl}/api/defaults`, { data: { issuesEnabled: true } });
+    expect(patched.ok()).toBe(true);
+
+    const made = async (name: string, prefix: string) => {
+      const res = await page.request.post(`${harness.cockpitUrl}/api/projects`, { data: { name, prefix, repoPath } });
+      expect(res.ok()).toBe(true);
+      return ((await res.json()) as { project: { id: string } }).project;
+    };
+    const shown = await made("Shown project", "SHW");
+    const hidden = await made("Hidden project", "HDN");
+    // Interleave the two projects in the one status, so an index taken from
+    // the filtered group points at a hidden project's row in the full group.
+    for (let i = 1; i <= 5; i++) {
+      for (const project of [shown, hidden]) {
+        const res = await page.request.post(`${harness.cockpitUrl}/api/issues`, {
+          data: { projectId: project.id, title: `${project === shown ? "Shown" : "Hidden"} ${i}`, status: "Backlog" },
+        });
+        expect(res.ok()).toBe(true);
+      }
+    }
+
+    await page.goto(`${harness.cockpitUrl}/issues`);
+    const filter = page.getByTestId("issues-project-filter");
+    await expect(filter).toContainText("Shown project", { timeout: 20_000 });
+    await filter.selectOption({ label: "Shown project" });
+
+    const handles = page.locator('[data-testid="issue-group-Backlog"] button[aria-label="Drag to reorder"]');
+    await expect(handles).toHaveCount(5);
+    const movedKey = await handles.nth(1).evaluate((handle) => ((handle.parentElement?.textContent || "").match(/SHW-\d+/) || ["?"])[0]);
+
+    const from = await handles.nth(1).boundingBox();
+    const to = await handles.nth(4).boundingBox();
+    if (!from || !to) throw new Error("rows not measurable");
+    const x = from.x + from.width / 2;
+    const y = from.y + from.height / 2;
+    const ty = to.y + to.height / 2;
+
+    const request = page.waitForRequest((req) => req.url().includes("/api/issues/order") && req.method() === "PUT");
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    for (let i = 1; i <= 10; i++) {
+      await page.mouse.move(x, y + ((ty - y) * i) / 10);
+      await page.waitForTimeout(30);
+    }
+    await page.mouse.up();
+
+    const body = JSON.parse((await request).postData() || "{}") as { beforeKey?: string; afterKey?: string };
+    expect([body.beforeKey, body.afterKey].filter(Boolean).every((key) => /^SHW-/.test(key!))).toBe(true);
+    expect(inStatus(harness, shown.id, "Backlog").at(-1)).toBe(movedKey);
+  } finally {
+    rmSync(repoPath, { recursive: true, force: true });
+  }
+});
+
 test("the session header opens its project's issues", async ({ page, harness }) => {
   test.setTimeout(120_000);
   const repoPath = mkdtempSync(path.join(tmpdir(), "cockpit-it-issues-"));

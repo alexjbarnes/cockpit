@@ -9,8 +9,8 @@ import { NewIssueDialog } from "@/components/issues/new-issue-dialog";
 import { Button } from "@/components/ui/button";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 import { useSettings } from "@/hooks/use-settings";
-import { groupIssuesByStatus, type IssuePlacement, projectForCwd, resolveProjectStatuses } from "@/lib/issue-display";
-import { mergeIssueChanges, resolveIssueDrop, sendIssuePlacement } from "@/lib/issue-drag";
+import { groupIssuesByStatus, type IssuePlacement, placeOptimistically, projectForCwd, resolveProjectStatuses } from "@/lib/issue-display";
+import { mergeIssueChanges, sendIssuePlacement } from "@/lib/issue-drag";
 import { createStaleGuard } from "@/lib/stale-guard";
 import { cn } from "@/lib/utils";
 import type { Issue, Project } from "@/types";
@@ -220,10 +220,10 @@ export function SessionIssuesButton() {
   }, [shown, load]);
 
   const handleDrop = useCallback(
-    async (activeKey: string, targetStatus: string, targetIndex: number) => {
+    async (placement: IssuePlacement) => {
       const stale = dropGuard.begin();
       const previous = issues;
-      const { placement, optimistic } = resolveIssueDrop(issues, activeKey, targetStatus, targetIndex);
+      const optimistic = placeOptimistically(issues, placement);
       setMoveError(null);
       setIssues(optimistic);
       try {

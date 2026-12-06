@@ -22,7 +22,15 @@ import { CopyIssueKey } from "@/components/issues/copy-issue-key";
 import { IssueFlowBadge, StatusStageTag } from "@/components/issues/issue-flow";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { dropIndex, type IssueStatusGroup, priorityLabel, sortIssuesByOrder, statusColor } from "@/lib/issue-display";
+import {
+  dropIndex,
+  type IssuePlacement,
+  type IssueStatusGroup,
+  placementAt,
+  priorityLabel,
+  sortIssuesByOrder,
+  statusColor,
+} from "@/lib/issue-display";
 import { cn } from "@/lib/utils";
 import type { Issue, Project } from "@/types";
 
@@ -300,8 +308,10 @@ export interface IssueListProps {
   project?: Project;
   projectNames: Map<string, string>;
   onIssueClick: (issue: Issue) => void;
-  /** Resolved drop: where it goes and what the list should look like meanwhile. */
-  onDrop: (activeKey: string, targetStatus: string, targetIndex: number) => void;
+  /** The neighbours the user saw around the drop. Resolved here, from the
+   *  issues this list was given, so a filtered view cannot be read against the
+   *  unfiltered list by the caller. */
+  onDrop: (placement: IssuePlacement) => void;
   /** Shown while the server is being told; the row is dragged either way. */
   className?: string;
   /** Give every row a button that copies its key. */
@@ -385,7 +395,17 @@ export function IssueList({
       const overIndex = dropIndex(issues, targetStatus, String(over.id));
       const targetIndex = overIndex ?? group.length;
 
-      onDrop(activeIssue.key, targetStatus, targetIndex);
+      // Read the neighbours off this list's own issues. The caller's state can
+      // hold issues from other projects the filter hid, and the same index in
+      // that longer group names a different pair of neighbours.
+      onDrop(
+        placementAt(
+          targetStatus,
+          activeIssue.key,
+          targetIndex,
+          group.map((issue) => issue.key),
+        ),
+      );
     },
     [byId, issues, onDrop],
   );

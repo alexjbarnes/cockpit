@@ -1,28 +1,5 @@
-import { type IssuePlacement, placementAt, placeOptimistically, sortIssuesByOrder } from "@/lib/issue-display";
+import type { IssuePlacement } from "@/lib/issue-display";
 import type { Issue } from "@/types";
-
-/**
- * What a drop means: where the issue goes, and what the list should look like
- * until the server answers. Both halves live here, away from the components,
- * because the drag is the one piece of this feature whose logic is worth
- * testing on its own (components are outside vitest's coverage and it has no
- * DOM).
- *
- * `targetIndex` is the position in the target group *without* the moved issue,
- * which is what dnd-kit reports once the row has left its old slot.
- */
-export function resolveIssueDrop(
-  issues: Issue[],
-  activeKey: string,
-  targetStatus: string,
-  targetIndex: number,
-): { placement: IssuePlacement; optimistic: Issue[] } {
-  const group = sortIssuesByOrder(issues.filter((issue) => issue.status === targetStatus && issue.key !== activeKey)).map(
-    (issue) => issue.key,
-  );
-  const placement = placementAt(targetStatus, activeKey, targetIndex, group);
-  return { placement, optimistic: placeOptimistically(issues, placement) };
-}
 
 /**
  * Fold the server's answer into the list: it returns the issues it renumbered,
