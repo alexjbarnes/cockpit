@@ -145,7 +145,13 @@ export function placeOptimistically(issues: Issue[], placement: IssuePlacement):
   if (!moved) return issues;
 
   const group = sortIssuesByOrder(issues.filter((issue) => issue.status === placement.status && issue.key !== placement.key));
-  const index = placement.index ?? group.length;
+  // Prefer the rows the user saw either side of the drop. The numeric index
+  // comes from the list as drawn, which can be a filtered subset of this
+  // group; applied here it names a different slot, so the issue would land
+  // elsewhere for one frame until the server's answer corrected it.
+  const beforeIndex = placement.beforeKey ? group.findIndex((issue) => issue.key === placement.beforeKey) : -1;
+  const afterIndex = placement.afterKey ? group.findIndex((issue) => issue.key === placement.afterKey) : -1;
+  const index = beforeIndex >= 0 ? beforeIndex : afterIndex >= 0 ? afterIndex + 1 : (placement.index ?? group.length);
   const ordered = [...group.slice(0, index), moved, ...group.slice(index)];
   const numbers = new Map(ordered.map((issue, i) => [issue.id, (i + 1) * ORDER_STEP]));
 

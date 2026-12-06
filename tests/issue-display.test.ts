@@ -686,6 +686,30 @@ describe("placeOptimistically", () => {
     expect(sortIssuesByOrder(next.filter((i) => i.status === "Backlog")).map((i) => i.key)).toEqual(["A-1", "A-3", "A-2"]);
   });
 
+  it("places by the visible neighbours when the group also holds hidden issues", () => {
+    // A filtered view dropped A-3 after A-4: its index counts only the shown
+    // issues, but this list also holds C issues between them. The neighbours
+    // are what the drop means.
+    const issues = [
+      makeIssue({ id: "c1", key: "C-1", order: 1000 }),
+      makeIssue({ id: "a1", key: "A-1", order: 2000 }),
+      makeIssue({ id: "c2", key: "C-2", order: 3000 }),
+      makeIssue({ id: "a2", key: "A-2", order: 4000 }),
+      makeIssue({ id: "c3", key: "C-3", order: 5000 }),
+      makeIssue({ id: "a4", key: "A-4", order: 6000 }),
+      makeIssue({ id: "a3", key: "A-3", order: 8000 }),
+    ];
+
+    const next = placeOptimistically(issues, { key: "A-3", status: "Backlog", index: 3, afterKey: "A-4" });
+
+    expect(sortIssuesByOrder(next.filter((i) => i.status === "Backlog" && i.key.startsWith("A-"))).map((i) => i.key)).toEqual([
+      "A-1",
+      "A-2",
+      "A-4",
+      "A-3",
+    ]);
+  });
+
   it("numbers the group it landed in, so the sequence is the one dropped into", () => {
     const issues = [makeIssue({ id: "a", key: "A-1", status: "Backlog" }), makeIssue({ id: "b", key: "A-2", status: "Backlog" })];
     const next = placeOptimistically(issues, { key: "A-2", status: "Backlog", index: 0 });
