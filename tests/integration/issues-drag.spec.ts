@@ -91,10 +91,10 @@ test("a row dragged inside its status keeps the new order, and a row dropped in 
 
     expect(inStatus(harness, project.id, "Backlog"), "the first row is now last").toEqual(["DRG-1", "DRG-2", "DRG-3"]);
 
-    // Into another status: the empty group only exists as a drop target while
-    // the drag is in flight, which is the point of rendering them at all.
-    // Which row is second depends on the drags above, so the assertion below
-    // reads the key off the row being dragged rather than assuming one.
+    // Into another status: empty statuses are drop targets only while the
+    // drag is in flight, in one compact block after the last group. Which row
+    // is second depends on the drags above, so the assertion below reads the
+    // key off the row being dragged rather than assuming one.
     const movedKey = await page.evaluate(() => {
       const handles = [...document.querySelectorAll('[data-testid="issue-group-Backlog"] button[aria-label="Drag to reorder"]')];
       return ((handles[1]?.parentElement?.textContent || "").match(/DRG-\d+/) || ["?"])[0];
@@ -107,18 +107,22 @@ test("a row dragged inside its status keeps the new order, and a row dropped in 
     await page.mouse.down();
     await page.waitForTimeout(250); // past the activation delay, no movement yet
 
-    // The empty group exists only now, and may be below the fold: bring it in
-    // while the pointer is held, then move onto it.
-    const doneGroup = page.getByTestId("issue-group-Done");
-    await expect(doneGroup).toBeVisible();
-    await doneGroup.scrollIntoViewIfNeeded();
-    const done = await doneGroup.boundingBox();
-    if (!done) throw new Error("no Done group");
-    const ty = done.y + 30;
+    // The targets exist only now, at the end of the list, and may be below
+    // the fold: scroll to them while the pointer is held, then move onto one.
+    const targets = page.getByTestId("issue-empty-targets");
+    await expect(targets).toBeVisible();
+    await page.mouse.wheel(0, 500);
+    const doneTarget = page.getByTestId("issue-empty-target-Done");
+    await doneTarget.scrollIntoViewIfNeeded();
+    const done = await doneTarget.boundingBox();
+    if (!done) throw new Error("no Done target");
+    const tx = done.x + done.width / 2;
+    const ty = done.y + done.height / 2;
     for (let i = 1; i <= 10; i++) {
-      await page.mouse.move(sx, sy + ((ty - sy) * i) / 10);
+      await page.mouse.move(sx + ((tx - sx) * i) / 10, sy + ((ty - sy) * i) / 10);
       await page.waitForTimeout(30);
     }
+    await expect(doneTarget).toHaveClass(/border-primary/);
     await page.mouse.up();
     await page.waitForTimeout(1000);
 
@@ -135,6 +139,117 @@ test("a row dragged inside its status keeps the new order, and a row dropped in 
         .filter(Boolean),
     );
     expect(rendered).toEqual(inStatus(harness, project.id, "Backlog"));
+  } finally {
+    rmSync(repoPath, { recursive: true, force: true });
+  }
+});
+
+test("starting a drag does not move the groups below it", async ({ page, harness }) => {
+  test.setTimeout(120_000);
+  const repoPath = mkdtempSync(path.join(tmpdir(), "cockpit-it-issues-"));
+  try {
+    const patched = await page.request.patch(`${harness.cockpitUrl}/api/defaults`, { data: { issuesEnabled: true } });
+    expect(patched.ok()).toBe(true);
+
+    const projectRes = await page.request.post(`${harness.cockpitUrl}/api/projects`, {
+      data: { name: "Stable project", prefix: "STB", repoPath },
+    });
+    expect(projectRes.ok()).toBe(true);
+    const { project } = (await projectRes.json()) as { project: { id: string } };
+    for (const [title, status] of [
+      ["Backlog one", "Backlog"],
+      ["Backlog two", "Backlog"],
+      ["Done one", "Done"],
+    ] as const) {
+      const res = await page.request.post(`${harness.cockpitUrl}/api/issues`, { data: { projectId: project.id, title, status } });
+      expect(res.ok()).toBe(true);
+    }
+
+    await page.goto(`${harness.cockpitUrl}/issues`);
+    const done = page.getByTestId("issue-group-Done");
+    await expect(done).toBeVisible({ timeout: 20_000 });
+    const before = await done.boundingBox();
+
+    // Empty statuses used to be inserted as a full group each while the drag
+    // was in flight, pushing Done (and everything after them) down by their
+    // combined height, so a row aimed at Done landed in a status above it.
+    const handle = page.locator('[data-testid="issue-group-Backlog"] button[aria-label="Drag to reorder"]').first();
+    const box = await handle.boundingBox();
+    if (!box || !before) throw new Error("not measurable");
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    await page.mouse.move(x, y + 20, { steps: 5 });
+
+    await expect(page.getByTestId("issue-empty-targets")).toBeVisible();
+    const during = await done.boundingBox();
+    expect(during?.y).toBe(before.y);
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+  } finally {
+    rmSync(repoPath, { recursive: true, force: true });
+  }
+});
+
+test("a row dragged from deep in a section to position three lands there", async ({ page, harness }) => {
+  test.setTimeout(120_000);
+  const repoPath = mkdtempSync(path.join(tmpdir(), "cockpit-it-issues-"));
+  try {
+    const patched = await page.request.patch(`${harness.cockpitUrl}/api/defaults`, { data: { issuesEnabled: true } });
+    expect(patched.ok()).toBe(true);
+
+    const projectRes = await page.request.post(`${harness.cockpitUrl}/api/projects`, {
+      data: { name: "Order project", prefix: "ORD", repoPath },
+    });
+    expect(projectRes.ok()).toBe(true);
+    const { project } = (await projectRes.json()) as { project: { id: string } };
+    for (let i = 1; i <= 14; i++) {
+      const res = await page.request.post(`${harness.cockpitUrl}/api/issues`, {
+        data: { projectId: project.id, title: `Row ${i}`, status: "Backlog" },
+      });
+      expect(res.ok()).toBe(true);
+    }
+
+    // Tall enough that positions 3 and 9 are both inside the modal's list.
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    harness.trustWorkDir(repoPath);
+    const sessionRes = await page.request.post(`${harness.cockpitUrl}/api/sessions`, { data: { cwd: repoPath, runtime: "pty" } });
+    const { sessionId } = (await sessionRes.json()) as { sessionId: string };
+    await page.goto(`${harness.cockpitUrl}/sessions/${sessionId}?cwd=${encodeURIComponent(repoPath)}`);
+    await page.getByTestId("session-issues").click();
+
+    const list = page.getByTestId("session-issues-list");
+    const handles = page.locator('[data-testid="issue-group-Backlog"] button[aria-label="Drag to reorder"]');
+    await expect(handles).toHaveCount(14, { timeout: 20_000 });
+
+    // Put position 3 near the top and position 9 near the bottom of the
+    // visible list, both in one screenful.
+    await list.evaluate((el) => {
+      el.scrollTop = 60;
+    });
+    const dst = await handles.nth(2).boundingBox();
+    const src = await handles.nth(8).boundingBox();
+    if (!src || !dst) throw new Error("rows not measurable");
+    const movedKey = await handles.nth(8).evaluate((handle) => ((handle.parentElement?.textContent || "").match(/ORD-\d+/) || ["?"])[0]);
+
+    const sx = src.x + src.width / 2;
+    const sy = src.y + src.height / 2;
+    const dx = dst.x + dst.width / 2;
+    const dy = dst.y + dst.height / 2;
+    await page.mouse.move(sx, sy);
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    for (let i = 1; i <= 10; i++) {
+      await page.mouse.move(sx + ((dx - sx) * i) / 10, sy + ((dy - sy) * i) / 10);
+      await page.waitForTimeout(30);
+    }
+    await page.mouse.up();
+    await page.waitForTimeout(1000);
+
+    const keys = inStatus(harness, project.id, "Backlog");
+    expect(keys[2], `dropped ${movedKey} on position 3; stored ${keys.join(", ")}`).toBe(movedKey);
   } finally {
     rmSync(repoPath, { recursive: true, force: true });
   }
