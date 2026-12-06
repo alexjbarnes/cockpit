@@ -493,7 +493,10 @@ export class WorkflowEngine {
   private sessionToContinue(issue: Issue, work: AgentWork, cwd: string): string | undefined {
     if (!work.rule.continueSession) return undefined;
     const last = runsOf(issue.key, work.workStatus, work.rule.skill)
-      .filter((r) => r.status === "success" && r.sessionId && r.cwd === cwd)
+      // A run that stopped for answers has handed over cleanly and keeps all
+      // the investigation the answers were about. A failed or abandoned run
+      // starts fresh instead.
+      .filter((r) => (r.status === "success" || r.stoppedForAnswers === true) && r.sessionId && r.cwd === cwd)
       .at(-1);
     return last?.sessionId;
   }
@@ -759,6 +762,7 @@ export class WorkflowEngine {
     if (askedByRun(issue, live.runId)) {
       run.status = "stopped";
       run.error = "Waiting for your answers.";
+      run.stoppedForAnswers = true;
       saveWorkflowRun(run);
       this.flag(
         live.issueKey,

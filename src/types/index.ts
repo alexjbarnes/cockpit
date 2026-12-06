@@ -850,6 +850,10 @@ export interface WorkflowRun {
   /** How many times Cockpit restarted and carried this same run on. Two in a
    *  row means the run is not brought back a third time. */
   restartCount?: number;
+  /** The run stopped because it posted questions on the issue. That is a
+   *  hand-off, not a failure: when the answers release the stage, a rule with
+   *  continueSession carries on in this same session. */
+  stoppedForAnswers?: boolean;
 }
 
 /** How a message sent while Claude is working is delivered. */

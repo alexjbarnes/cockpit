@@ -493,6 +493,33 @@ describe("how an agent's work ends", () => {
     expect(sm.sessions).toHaveLength(2);
   });
 
+  it("carries on in the same session after the answers, when the rule says so", () => {
+    setup(plan({ continueSession: true, maxRetries: 3 }));
+    const issue = makeIssue("Refining");
+    engine.fill();
+    const actor = runActor(issue.key);
+    saveIssue(
+      addIssueQuestions(
+        getIssue(issue.key) as Issue,
+        "One decision before I go on:",
+        [{ question: "Which one?", options: [{ label: "A" }, { label: "B" }] }],
+        actor,
+      ),
+    );
+    sm.endTurn("s1", "Over to you.");
+    expect(loadWorkflowRuns(issue.key)[0]).toMatchObject({ status: "stopped", stoppedForAnswers: true });
+
+    const held = getIssue(issue.key) as Issue;
+    const commentId = held.comments.find((c) => c.questions?.length)?.id as string;
+    saveIssue(answerIssueQuestions(held, commentId, { "Which one?": "A" }, USER));
+    engine.answersReceived(issue.key);
+    engine.fill();
+
+    expect(sm.resumeForRun).toHaveBeenCalledWith("s1", repo, expect.anything());
+    expect(sm.sessions).toHaveLength(1);
+    expect(loadWorkflowRuns(issue.key).map((r) => r.sessionId)).toEqual(["s1", "s1"]);
+  });
+
   it("keeps the hold while another question card is still unanswered", () => {
     setup(plan({ maxRetries: 3 }));
     const issue = makeIssue("Refining");
