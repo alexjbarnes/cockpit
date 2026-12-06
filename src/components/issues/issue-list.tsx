@@ -456,7 +456,12 @@ export function IssueList({
         {draggingId !== null && <EmptyStatusTargets statuses={emptyStatuses} project={project} />}
       </div>
       <MeasureEmptyTargets ids={emptyStatuses} active={draggingId !== null} />
-      <DragOverlay>
+      {/* No drop animation: dnd-kit aims the overlay at the slot its own
+        sorted preview computed, which can be the neighbouring row while the
+        placement resolved here (and the list that settles) is the one under
+        the pointer. The overlay used to fly to that neighbouring slot and
+        snap to the real one. */}
+      <DragOverlay dropAnimation={null}>
         {draggingId && byId.get(draggingId) ? (
           <div className="rounded-md border bg-card shadow-lg">
             <IssueRow
