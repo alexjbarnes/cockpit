@@ -12,8 +12,8 @@ import { useAgentTranscripts } from "./agent-transcript-modal";
 import { useShell } from "./app-shell";
 import { CodeBlock, languageFromPath, prehighlight } from "./code-block";
 import { DiffViewer } from "./diff-viewer";
+import { ImageLightbox } from "./image-lightbox";
 import { PlanViewModal } from "./plan-view-modal";
-import { Dialog, DialogContent } from "./ui/dialog";
 
 function parseInput(input: string): Record<string, unknown> {
   if (!input) return {};
@@ -456,11 +456,7 @@ function ToolImages({ images }: { images: ImageAttachment[] }) {
           );
         })}
       </div>
-      <Dialog open={preview !== null} onOpenChange={(open) => !open && setPreview(null)}>
-        <DialogContent className="max-h-[80vh] overflow-auto" onClose={() => setPreview(null)}>
-          {preview && <img src={preview} className="w-full rounded object-contain" alt="" />}
-        </DialogContent>
-      </Dialog>
+      {preview !== null && <ImageLightbox src={preview} alt="" onClose={() => setPreview(null)} />}
     </>
   );
 }

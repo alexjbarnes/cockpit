@@ -193,7 +193,38 @@ test("a session's comment and plan carry pictures, which the issue shows and ope
     await shot(page, "desktop-2-lightbox");
     await page.getByTestId("image-lightbox-size").click();
     await expect.poll(async () => Math.round((await big.boundingBox())?.width ?? 0)).toBe(390);
-    await expect.poll(async () => Math.round((await big.evaluate((el: HTMLImageElement) => el.height)) ?? 0)).toBe(844);
+    await expect.poll(async () => Math.round((await big.boundingBox())?.height ?? 0)).toBe(844);
+
+    // Fit again, then pinch: two touch pointers moving apart double the zoom.
+    await page.getByTestId("image-lightbox-size").click();
+    await expect.poll(async () => Math.round((await big.boundingBox())?.width ?? 0)).toBeLessThan(390);
+    const viewport = page.getByTestId("image-lightbox-viewport");
+    await viewport.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const fire = (type: string, pointerId: number, x: number, y: number) =>
+        el.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            pointerId,
+            pointerType: "touch",
+            clientX: x,
+            clientY: y,
+            buttons: type === "pointerup" ? 0 : 1,
+          }),
+        );
+      fire("pointerdown", 1, cx - 50, cy);
+      fire("pointerdown", 2, cx + 50, cy);
+      fire("pointermove", 2, cx + 150, cy);
+      fire("pointerup", 2, cx + 150, cy);
+      fire("pointerup", 1, cx - 50, cy);
+    });
+    await expect(page.getByTestId("image-lightbox-scale")).toHaveText("200%");
+    await viewport.dblclick();
+    await expect(page.getByTestId("image-lightbox-scale")).toHaveText("100%");
+
     await page.keyboard.press("Escape");
     await expect(lightbox).toBeHidden();
     expect(page.url()).toContain(`/issues/${key}`);

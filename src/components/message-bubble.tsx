@@ -3,6 +3,7 @@
 import { Brain, Check, ChevronDown, ChevronRight, Copy, File, FileText, Loader2 } from "lucide-react";
 import React, { memo, useCallback, useRef, useState } from "react";
 import { languageFromPath, CodeBlock as SyntaxCodeBlock } from "@/components/code-block";
+import { ImageLightbox } from "@/components/image-lightbox";
 import { MarkdownRender } from "@/components/markdown-render";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { copyToClipboard, extractText } from "@/hooks/use-message-selection";
@@ -278,11 +279,7 @@ export const MessageBubble = memo(function MessageBubble({
         </span>
       )}
       {!selectionMode && !collapsedByDefault && <MessageActions message={message} isUser={isUser} workedMs={workedMs} />}
-      <Dialog open={previewSrc !== null} onOpenChange={() => setPreviewSrc(null)} className="max-w-3xl">
-        <DialogContent className="max-h-[80vh] overflow-auto" onClose={() => setPreviewSrc(null)}>
-          {previewSrc && <img src={previewSrc} className="w-full rounded object-contain" alt="" />}
-        </DialogContent>
-      </Dialog>
+      {previewSrc !== null && <ImageLightbox src={previewSrc} alt="" onClose={() => setPreviewSrc(null)} />}
     </div>
   );
 });

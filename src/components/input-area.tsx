@@ -28,6 +28,7 @@ import {
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { CodeBlock, languageFromPath } from "@/components/code-block";
+import { ImageLightbox } from "@/components/image-lightbox";
 import { MarkdownRender } from "@/components/markdown-render";
 import { McpStatusModal } from "@/components/mcp-status-modal";
 import { type MentionItem, MentionMenu } from "@/components/mention-menu";
@@ -1647,18 +1648,27 @@ export function InputArea({
           </div>
         </div>
       </div>
-      <Dialog open={preview !== null} onOpenChange={() => setPreview(null)} className="max-w-3xl">
+      {preview?.type === "image" && (
+        <ImageLightbox
+          src={preview.src}
+          alt="Attached picture"
+          onClose={() => setPreview(null)}
+          onDelete={() => {
+            removeImage(preview.index);
+            setPreview(null);
+          }}
+        />
+      )}
+      <Dialog open={preview?.type === "text"} onOpenChange={() => setPreview(null)} className="max-w-3xl">
         <DialogContent
           className="max-h-[80vh] overflow-auto"
           onClose={() => setPreview(null)}
           onDelete={() => {
-            if (!preview) return;
-            if (preview.type === "image") removeImage(preview.index);
-            else removeTextFile(preview.index);
+            if (preview?.type !== "text") return;
+            removeTextFile(preview.index);
             setPreview(null);
           }}
         >
-          {preview?.type === "image" && <img src={preview.src} className="w-full rounded object-contain" alt="" />}
           {preview?.type === "text" &&
             (() => {
               const lang = languageFromPath(preview.name);
