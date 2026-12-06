@@ -185,7 +185,7 @@ describe("picking up an issue", () => {
     expect(session.options).toMatchObject({
       bypassPermissions: true,
       sandbox: { enabled: false },
-      workflowContext: { projectId: project.id, workStatus: "Refining", skill: "plan-issue", issueKey: issue.key },
+      workflowContext: { projectId: project.id, workStatus: "Refining", skill: "plan-issue", issueKey: issue.key, notifyProviders: [] },
     });
     expect(sm.setModel).toHaveBeenCalledWith("s1", "opus", "1m");
     expect(sm.setThinkingLevel).toHaveBeenCalledWith("s1", "high");
@@ -252,6 +252,9 @@ describe("picking up an issue", () => {
       expect.objectContaining({
         title: `${noRepo.key} needs you: Refining`,
         priority: "warning",
+        // Notify is off for the status, so the inbox entry is written without
+        // naming any provider; undefined would push to every enabled one.
+        notifyProviders: [],
         body: expect.stringContaining(`/issues/${noRepo.key}`),
       }),
     );
@@ -894,6 +897,17 @@ describe("a person stepping in", () => {
     moveAs(issue.key, "Plan Review", runActor(issue.key));
     expect(addInboxMessage).toHaveBeenCalledWith(
       expect.objectContaining({ title: `${issue.key} is waiting for you: Plan Review`, priority: "info", notifyProviders: ["phone"] }),
+    );
+  });
+
+  it("is not pushed to when the status names no targets", async () => {
+    setup();
+    const issue = makeIssue("Refining");
+    engine.start();
+    await settle();
+    moveAs(issue.key, "Plan Review", runActor(issue.key));
+    expect(addInboxMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ title: `${issue.key} is waiting for you: Plan Review`, notifyProviders: [] }),
     );
   });
 

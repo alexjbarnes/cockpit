@@ -1379,7 +1379,10 @@ async function handleToolCall(
           // own configured targets apply unless it names others.
           sessionId = caller.work.sessionId;
           sessionName = `${caller.work.issueKey} ${caller.work.skill}`;
-          notifyProviders = explicitNotify ?? caller.work.notifyProviders;
+          // The status's Notify setting is the whole answer for a workflow:
+          // no setting means no push (the inbox entry is still written), not
+          // dispatchNotification's "every enabled provider" default.
+          notifyProviders = explicitNotify ?? caller.work.notifyProviders ?? [];
         } else if (caller.kind === "session") {
           sessionId = caller.sessionId;
           sessionName = caller.sessionName;

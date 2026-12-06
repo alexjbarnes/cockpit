@@ -2330,6 +2330,27 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(message).toMatchObject({ sessionId: "stage-session-1", sessionName: `${own} plan-issue` });
         expect(message?.jobId).toBeUndefined();
       });
+
+      it("does not push when its status names no targets, even with a provider enabled", async () => {
+        setNotificationSettings({
+          providers: [
+            { id: "stage-live", type: "ntfy", name: "Stage Ntfy", enabled: true, config: { serverUrl: "http://127.0.0.1:1", topic: "t" } },
+          ],
+        });
+        registerWorkflowRunContext("stage-token-quiet", {
+          projectId,
+          workStatus: "Refining",
+          skill: "plan-issue",
+          runId: "quiet-run",
+          issueKey: other,
+          sessionId: "quiet-session",
+        });
+        const out = (await callToolAsParsed("stage-token-quiet", "add_inbox_message", { title: "Quiet stage", body: "b" })) as {
+          notified?: string[];
+        };
+        expect(out.notified).toEqual([]);
+        setNotificationSettings({ providers: [] });
+      });
     });
 
     describe("workflows", () => {

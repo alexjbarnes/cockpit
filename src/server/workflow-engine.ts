@@ -412,7 +412,11 @@ export class WorkflowEngine {
       ...(by && by.actor.kind === "workflow" && by.actor.sessionId
         ? { sessionId: by.actor.sessionId, sessionName: `${issue.key} ${work.rule.skill}` }
         : {}),
-      notifyProviders: work.rule.notifyProviders,
+      // An empty list is deliberate: the status's Notify setting is off, so
+      // only the inbox entry is written. Undefined would fall through to
+      // dispatchNotification's default "every enabled provider" filter, which
+      // pushed a workflow's messages even with every status set to off.
+      notifyProviders: work.rule.notifyProviders ?? [],
     });
   }
 
@@ -542,7 +546,7 @@ export class WorkflowEngine {
             skill: rule.skill,
             runId,
             issueKey: issue.key,
-            notifyProviders: rule.notifyProviders,
+            notifyProviders: rule.notifyProviders ?? [],
           },
           runEnv: { COCKPIT_RUN_PORT: String(port), COCKPIT_ISSUE_KEY: issue.key },
         },
@@ -643,7 +647,7 @@ export class WorkflowEngine {
             skill: rule.skill,
             runId: run.id,
             issueKey: issue.key,
-            notifyProviders: rule.notifyProviders,
+            notifyProviders: rule.notifyProviders ?? [],
           },
           runEnv: { COCKPIT_RUN_PORT: String(port), COCKPIT_ISSUE_KEY: issue.key },
         },
@@ -870,7 +874,7 @@ export class WorkflowEngine {
         body: `**${issue.title}**\n\n[Open ${issue.key}](/issues/${issue.key})`,
         priority: "info",
         url: `/issues/${issue.key}`,
-        notifyProviders: rule.notifyProviders,
+        notifyProviders: rule.notifyProviders ?? [],
       });
     }
   }
