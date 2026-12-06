@@ -17,7 +17,15 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import { useEmbedded } from "@/hooks/use-embedded";
 import { useSettings } from "@/hooks/use-settings";
-import { actorHref, actorLabel, describeActivityAction, issueReturnPath, resolveProjectStatuses, statusColor } from "@/lib/issue-display";
+import {
+  actorHref,
+  actorLabel,
+  commentsNewestFirst,
+  describeActivityAction,
+  issueReturnPath,
+  resolveProjectStatuses,
+  statusColor,
+} from "@/lib/issue-display";
 import { attachmentHref, isImagePath } from "@/lib/markdown-images";
 import { toggleTaskItem } from "@/lib/markdown-tasks";
 import { isModalPath, pageModalMessage } from "@/lib/page-modal";
@@ -160,6 +168,8 @@ export default function IssueDetailPage() {
 
   const [commentDraft, setCommentDraft] = useState("");
   const [savingComment, setSavingComment] = useState(false);
+  // Comments start open; this only remembers the ones the reader folded away.
+  const [collapsedComments, setCollapsedComments] = useState<Record<string, boolean>>({});
   // A failed answer save remounts that question card (its retry count is part
   // of its key), so the reader can try again rather than the card locking on
   // its first failed submit.
@@ -355,6 +365,8 @@ export default function IssueDetailPage() {
         return;
       }
       setIssue(data.issue);
+      // Answers can release a workflow stage that was held waiting on them.
+      setRevision((n) => n + 1);
     } catch {
       setAnswerErrors((prev) => ({ ...prev, [commentId]: "Failed to connect" }));
       setAnswerAttempts((prev) => ({ ...prev, [commentId]: (prev[commentId] ?? 0) + 1 }));
@@ -703,32 +715,51 @@ export default function IssueDetailPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             {issue.comments.length === 0 && <p className="text-sm text-muted-foreground">No comments yet.</p>}
-            {issue.comments.map((c) => {
+            {commentsNewestFirst(issue.comments).map((c) => {
               const answered = c.questions?.length ? c.answers : undefined;
+              const open = !collapsedComments[c.id];
               return (
-                <div key={`${c.id}-${answerAttempts[c.id] ?? 0}`} className="border rounded-md p-3" data-testid={`issue-comment-${c.id}`}>
+                <div
+                  key={`${c.id}-${answerAttempts[c.id] ?? 0}`}
+                  className="border rounded-md p-3"
+                  data-testid={`issue-comment-card-${c.id}`}
+                >
                   <div className="flex items-center gap-2 text-xs text-muted-foreground mb-1">
+                    <button
+                      type="button"
+                      onClick={() => setCollapsedComments((prev) => ({ ...prev, [c.id]: !prev[c.id] }))}
+                      aria-expanded={open}
+                      aria-label={open ? "Collapse comment" : "Expand comment"}
+                      className="shrink-0 rounded p-0.5 hover:bg-muted/60 focus:outline-none focus:ring-1 focus:ring-ring"
+                      data-testid={`issue-comment-toggle-${c.id}`}
+                    >
+                      <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", open && "rotate-90")} />
+                    </button>
                     <ActorName actor={c.author} className="font-medium text-foreground" />
                     <span>{formatDate(c.createdAt)}</span>
                   </div>
-                  {/* The description's rendering, not the lite one: comments carry
-                      the same long paths and code, and lite has nothing to wrap
-                      them, so on a phone they ran off the card. */}
-                  {c.body && <MarkdownRender content={c.body} variant="full" />}
-                  {c.questions?.length ? (
-                    answered ? (
-                      <div className="mt-2 space-y-3 rounded-lg border border-border bg-background/50 p-3" data-testid="issue-answers">
-                        <QuestionResult questions={c.questions} answers={new Map(Object.entries(answered))} />
-                        {c.answeredAt && <div className="text-[11px] text-muted-foreground">Answered {formatDate(c.answeredAt)}</div>}
-                      </div>
-                    ) : (
-                      <div className="mt-2" data-testid="issue-question-prompt">
-                        <QuestionPrompt questions={c.questions} requestId={c.id} onSubmit={submitAnswers} submitLabel="Save answers" />
-                        {answering === c.id && <p className="mt-1 text-xs text-muted-foreground">Saving...</p>}
-                        {answerErrors[c.id] && <p className="mt-1 text-xs text-destructive">{answerErrors[c.id]}</p>}
-                      </div>
-                    )
-                  ) : null}
+                  {/* Kept mounted while collapsed: a half-answered question
+                      card must not lose the reader's selections. */}
+                  <div className={open ? undefined : "hidden"} data-testid={`issue-comment-body-${c.id}`}>
+                    {/* The description's rendering, not the lite one: comments carry
+                        the same long paths and code, and lite has nothing to wrap
+                        them, so on a phone they ran off the card. */}
+                    {c.body && <MarkdownRender content={c.body} variant="full" />}
+                    {c.questions?.length ? (
+                      answered ? (
+                        <div className="mt-2 space-y-3 rounded-lg border border-border bg-background/50 p-3" data-testid="issue-answers">
+                          <QuestionResult questions={c.questions} answers={new Map(Object.entries(answered))} />
+                          {c.answeredAt && <div className="text-[11px] text-muted-foreground">Answered {formatDate(c.answeredAt)}</div>}
+                        </div>
+                      ) : (
+                        <div className="mt-2" data-testid="issue-question-prompt">
+                          <QuestionPrompt questions={c.questions} requestId={c.id} onSubmit={submitAnswers} submitLabel="Save answers" />
+                          {answering === c.id && <p className="mt-1 text-xs text-muted-foreground">Saving...</p>}
+                          {answerErrors[c.id] && <p className="mt-1 text-xs text-destructive">{answerErrors[c.id]}</p>}
+                        </div>
+                      )
+                    ) : null}
+                  </div>
                 </div>
               );
             })}

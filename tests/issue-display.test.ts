@@ -3,6 +3,7 @@ import {
   actorHref,
   actorLabel,
   boardColumns,
+  commentsNewestFirst,
   describeActivity,
   describeActivityAction,
   dropIndex,
@@ -26,7 +27,7 @@ import {
   sortIssuesByOrder,
   statusColor,
 } from "@/lib/issue-display";
-import type { Issue, IssueActivity, IssueActor, Project } from "@/types";
+import type { Issue, IssueActivity, IssueActor, IssueComment, Project } from "@/types";
 
 function makeIssue(overrides: Partial<Issue> = {}): Issue {
   return {
@@ -63,6 +64,32 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     statusOrder: overrides.statusOrder,
   };
 }
+
+describe("commentsNewestFirst", () => {
+  const comment = (id: string, body: string, createdAt: number): IssueComment => ({
+    id,
+    body,
+    author: { kind: "user" },
+    createdAt,
+  });
+
+  it("puts the last appended comment first and leaves the stored order alone", () => {
+    const comments = [comment("1", "oldest", 1), comment("2", "middle", 2), comment("3", "newest", 3)];
+
+    expect(commentsNewestFirst(comments).map((c) => c.body)).toEqual(["newest", "middle", "oldest"]);
+    expect(comments.map((c) => c.body)).toEqual(["oldest", "middle", "newest"]);
+  });
+
+  it("keeps append order for comments written in the same millisecond", () => {
+    const comments = [comment("a", "first", 5), comment("b", "second", 5)];
+
+    expect(commentsNewestFirst(comments).map((c) => c.body)).toEqual(["second", "first"]);
+  });
+
+  it("handles an issue with no comments", () => {
+    expect(commentsNewestFirst([])).toEqual([]);
+  });
+});
 
 describe("filterIssues", () => {
   const issues = [

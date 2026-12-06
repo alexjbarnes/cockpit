@@ -1,4 +1,4 @@
-import type { Issue, IssueActivity, IssueActor, Project } from "@/types";
+import type { Issue, IssueActivity, IssueActor, IssueComment, Project } from "@/types";
 import { ISSUE_STATUSES } from "@/types";
 
 // Re-exported for this module's existing consumers (the detail page's status
@@ -7,6 +7,15 @@ import { ISSUE_STATUSES } from "@/types";
 // alongside IssueStatus itself, so it can't drift into a second hand-written
 // copy the way it already had once.
 export { ISSUE_STATUSES };
+
+/**
+ * The issue page shows comments newest first. Storage is append-only
+ * chronological, so reversing is the whole rule; sorting by `createdAt`
+ * would reorder comments written in the same millisecond.
+ */
+export function commentsNewestFirst(comments: IssueComment[]): IssueComment[] {
+  return [...comments].reverse();
+}
 
 export interface IssueFilter {
   projectId?: string;
