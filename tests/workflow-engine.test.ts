@@ -916,26 +916,13 @@ describe("how many run at once", () => {
 });
 
 describe("a person stepping in", () => {
-  it("is told when an issue reaches a status that waits for them", async () => {
+  it("is not messaged when an issue reaches a status that waits for them", async () => {
     setup({ ...RULES, "Plan Review": { ...GATE, notifyProviders: ["phone"] } });
     const issue = makeIssue("Refining");
     engine.start();
     await settle();
     moveAs(issue.key, "Plan Review", runActor(issue.key));
-    expect(addInboxMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ title: `${issue.key} is waiting for you: Plan Review`, priority: "info", notifyProviders: ["phone"] }),
-    );
-  });
-
-  it("is not pushed to when the status names no targets", async () => {
-    setup();
-    const issue = makeIssue("Refining");
-    engine.start();
-    await settle();
-    moveAs(issue.key, "Plan Review", runActor(issue.key));
-    expect(addInboxMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ title: `${issue.key} is waiting for you: Plan Review`, notifyProviders: [] }),
-    );
+    expect(addInboxMessage).not.toHaveBeenCalled();
   });
 
   it("stops a run when they move its issue somewhere else, and does not hold the issue", async () => {

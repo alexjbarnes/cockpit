@@ -838,8 +838,8 @@ export class WorkflowEngine {
   }
 
   /** What a status change means beyond "look for work": a run that moved its
-   *  issue on is done with it, a person who moved an issue has taken it over,
-   *  and a person may be who it now waits for. */
+   *  issue on is done with it, and a person who moved an issue has taken it
+   *  over. */
   private react(event: IssueStatusChangeEvent): void {
     const issue = getIssue(event.key);
     if (!issue) return;
@@ -869,18 +869,6 @@ export class WorkflowEngine {
     }
 
     this.tidy(issue.key);
-
-    if (!workflow?.enabled) return;
-    const rule = ruleAt(workflow, issue.status);
-    if (rule?.kind === "human" && event.from !== event.to) {
-      addInboxMessage({
-        title: `${issue.key} is waiting for you: ${issue.status}`,
-        body: `**${issue.title}**\n\n[Open ${issue.key}](/issues/${issue.key})`,
-        priority: "info",
-        url: `/issues/${issue.key}`,
-        notifyProviders: rule.notifyProviders ?? [],
-      });
-    }
   }
 
   private stopLive(live: Live, reason: string): void {

@@ -233,11 +233,11 @@ test("an issue moved to an agent's status is planned by a session running the re
     expect(sent).toContain("cannot move it to");
     expect(sent).toContain("It can move it to:");
 
-    // A person is who it waits for next: the inbox says so, and the run's session
-    // is not in the session list.
+    // A person is who it waits for next, without an inbox message for every
+    // move, and the run's session is not in the session list.
     const inbox = await (await page.request.get(`${harness.cockpitUrl}/api/inbox`)).json();
     const titles = ((inbox.messages ?? inbox) as { title: string }[]).map((m) => m.title);
-    expect(titles).toContain(`${key} is waiting for you: Plan Review`);
+    expect(titles).not.toContain(`${key} is waiting for you: Plan Review`);
     const listed = await (await page.request.get(`${harness.cockpitUrl}/api/sessions`)).text();
     expect(listed).not.toContain(run.sessionId);
 

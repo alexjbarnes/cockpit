@@ -517,14 +517,6 @@ export function StatusEditor({
                 <Choices rule={rule} statuses={others} onChange={(next) => onChange({ ...rule, next })} />
               )}
             </Part>
-            <Notify
-              title="Tell me when an issue is waiting here"
-              targets={data.notifyTargets}
-              value={rule.notifyProviders ?? []}
-              onChange={(notifyProviders) =>
-                onChange({ ...rule, notifyProviders: notifyProviders.length > 0 ? notifyProviders : undefined })
-              }
-            />
           </>
         )}
 
