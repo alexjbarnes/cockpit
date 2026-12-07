@@ -27,7 +27,7 @@ import { releaseRunPorts, reserveRunPort } from "./run-ports";
 import type { SessionManager } from "./session-manager";
 import { getSessionPrefs } from "./session-prefs";
 import { hasWorkflowSkill, repoSkillPath, userSkillPath, workflowSkillPath } from "./skills";
-import { CONTINUATION_PROMPT, turnState } from "./transcript";
+import { CONTINUATION_PROMPT, readLastAssistantText, turnState } from "./transcript";
 import {
   type AgentWork,
   agentWork,
@@ -494,9 +494,15 @@ export class WorkflowEngine {
     if (!work.rule.continueSession) return undefined;
     const last = runsOf(issue.key, work.workStatus, work.rule.skill)
       // A run that stopped for answers has handed over cleanly and keeps all
-      // the investigation the answers were about. A failed or abandoned run
-      // starts fresh instead.
-      .filter((r) => (r.status === "success" || r.stoppedForAnswers === true) && r.sessionId && r.cwd === cwd)
+      // the investigation the answers were about. A run that failed after
+      // doing real work (an API error, a timeout) left a conversation worth
+      // carrying on in too; one that failed before the CLI said anything has
+      // nothing to resume, so the retry starts fresh.
+      .filter((r) => {
+        if (!r.sessionId || r.cwd !== cwd) return false;
+        if (r.status === "success" || r.stoppedForAnswers === true) return true;
+        return r.status === "failure" && readLastAssistantText(r.sessionId, cwd) !== null;
+      })
       .at(-1);
     return last?.sessionId;
   }

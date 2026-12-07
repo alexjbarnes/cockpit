@@ -48,7 +48,7 @@ import {
   saveProject,
 } from "@/server/issue-storage";
 import { setSessionPrefs } from "@/server/session-prefs";
-import { turnState } from "@/server/transcript";
+import { readLastAssistantText, turnState } from "@/server/transcript";
 import { buildRunPrompt, WORKFLOW_MAX_WORK_RUNS, WorkflowEngine } from "@/server/workflow-engine";
 import {
   agentWork,
@@ -828,6 +828,23 @@ describe("an issue that comes back to an agent", () => {
     expect(loadWorkflowRuns(issue.key).map((r) => r.status)).toEqual(["success", "success"]);
   });
 
+  it("carries on after a failure that left a conversation", () => {
+    setup(plan({ continueSession: true, maxRetries: 0 }));
+    const issue = makeIssue("Refining");
+    engine.fill();
+    expect(sm.sessions).toHaveLength(1);
+
+    // The provider dies mid-response: the session has done real work.
+    vi.mocked(readLastAssistantText).mockReturnValue("Half the work is done.");
+    sm.get("s1").error?.("Server error mid-response");
+    engine.retry(issue.key);
+    engine.fill();
+
+    expect(sm.resumeForRun).toHaveBeenCalledWith("s1", repo, expect.anything());
+    expect(sm.sessions).toHaveLength(1);
+    expect(loadWorkflowRuns(issue.key).map((r) => r.sessionId)).toEqual(["s1", "s1"]);
+  });
+
   it("starts fresh when the rule does not carry on, the last run failed, or the session is gone", () => {
     setup({ ...plan({ maxRetries: 0 }), Implementation: { ...BUILD, continueSession: true } });
     const plain = makeIssue("Refining", { createdAt: 1 });
@@ -839,7 +856,9 @@ describe("an issue that comes back to an agent", () => {
     expect(sm.sessions).toHaveLength(2);
     expect(sm.resumeForRun).not.toHaveBeenCalled();
 
-    // An agent that carries on, with nothing good to carry on from.
+    // An agent that carries on, with nothing good to carry on from: the
+    // failure happened before the CLI left any assistant text.
+    vi.mocked(readLastAssistantText).mockReturnValue(null);
     const built = makeIssue("Implementation", { createdAt: 2 });
     engine.fill();
     expect(sm.sessions).toHaveLength(3);
