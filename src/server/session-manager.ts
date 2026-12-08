@@ -26,7 +26,14 @@ import { getAssistantSettings, updateAssistantSettings } from "@/server/assistan
 import { supportedPermissionModes } from "@/server/claude-bin";
 import { getCockpitDir } from "@/server/paths";
 import { ensureCatalogFresh, OPENROUTER_PROVIDER_ID } from "@/server/provider-catalog";
-import { getProvider, isBuiltinCatalogProvider, modelRunsOnAnthropic, openRouterModelEnv, resolveProviderModel } from "@/server/providers";
+import {
+  getProvider,
+  isBuiltinCatalogProvider,
+  modelRunsOnAnthropic,
+  openRouterModelEnv,
+  resolveProviderModel,
+  toolSearchEnv,
+} from "@/server/providers";
 import { sandboxSupport } from "@/server/sandbox";
 import type {
   BackgroundTask,
@@ -3667,6 +3674,10 @@ Additional Cockpit rules beyond the CLI's defaults:
       // Kick a background catalog resync when the cache is older than a day.
       if (resolved.provider.id === OPENROUTER_PROVIDER_ID) ensureCatalogFresh();
     }
+    // The CLI's ToolSearch hands back Anthropic tool_reference blocks, which
+    // only Anthropic's API turns into schemas. Every other provider gets the
+    // proxy's "cannot be sent to this model" note instead, so inline the tools.
+    if (resolved) providerEnvVars = { ...providerEnvVars, ...toolSearchEnv(resolved.provider.id) };
 
     let appendSystemPrompt: string | undefined;
     let mcpConfigPath: string | undefined;

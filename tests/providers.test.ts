@@ -29,6 +29,14 @@ describe("providers", () => {
     expect(anthropic!.models.length).toBeGreaterThan(0);
   });
 
+  it("inlines tool schemas for every provider that cannot expand tool_reference blocks", async () => {
+    const { toolSearchEnv } = await import("@/server/providers");
+    expect(toolSearchEnv("anthropic")).toEqual({});
+    for (const id of ["zen", "zen-go", "deepseek", "openrouter", "custom"]) {
+      expect(toolSearchEnv(id), id).toEqual({ ENABLE_TOOL_SEARCH: "false" });
+    }
+  });
+
   // CommandCode shipped with a sync, a connect route and a proxy entry but no
   // line in the providers list, so the settings page had no card for it and
   // there was no way to connect a key. Nothing asserted the list, so this is

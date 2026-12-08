@@ -197,6 +197,17 @@ export function openRouterModelEnv(mainModelId: string, subagentModelId?: string
   };
 }
 
+/**
+ * Claude Code's deferred tool loading answers ToolSearch with Anthropic
+ * `tool_reference` content blocks, which only Anthropic's API expands into a
+ * schema. Every other provider (and cockpit's format proxy, which carries text
+ * and images only) receives the fallback note instead, so the tool can never
+ * be called. Inline every schema for those sessions.
+ */
+export function toolSearchEnv(providerId: string): Record<string, string> {
+  return providerId === "anthropic" ? {} : { ENABLE_TOOL_SEARCH: "false" };
+}
+
 let cache: Provider[] | null = null;
 // mtime of providers.json at the last load. Cockpit runs as two separate module
 // graphs — the custom server (dist/, which spawns sessions) and the Next.js API
