@@ -77,6 +77,8 @@ interface AnthropicContentBlock {
   name?: string;
   input?: unknown;
   tool_use_id?: string;
+  /** On a tool_reference block from Claude Code's deferred tool loading. */
+  tool_name?: string;
   content?: string | AnthropicContentBlock[];
 }
 
@@ -85,7 +87,7 @@ interface AnthropicRequest {
   max_tokens?: number;
   system?: string | AnthropicContentBlock[];
   messages: Array<{ role: string; content: string | AnthropicContentBlock[] }>;
-  tools?: Array<{ name: string; description?: string; input_schema?: unknown }>;
+  tools?: Array<{ name: string; description?: string; input_schema?: unknown; defer_loading?: boolean }>;
   tool_choice?: { type: string; name?: string };
   temperature?: number;
   top_p?: number;
@@ -160,12 +162,34 @@ function unsupportedBlockNote(block: AnthropicContentBlock): string {
   return `[${kind} omitted: this wire carries text and images only]`;
 }
 
+/** The tool names a ToolSearch result refers to, direct or inside a
+ *  tool_search_tool_result. */
+function referencedToolNames(content: AnthropicContentBlock[]): string[] {
+  const names: string[] = [];
+  for (const block of content) {
+    if (block.type === "tool_reference" && typeof block.tool_name === "string") names.push(block.tool_name);
+    if (block.type === "tool_search_tool_result" && Array.isArray(block.content)) {
+      names.push(...referencedToolNames(block.content));
+    }
+  }
+  return names;
+}
+
 /** A tool result's content when it holds no text and no image this wire can
  *  carry. Stringifying the array here is where "[object Object]" came from. */
 function toolResultFallback(content: string | AnthropicContentBlock[] | undefined): string {
   if (typeof content === "string") return content;
   if (content === undefined || content === null) return "";
   if (!Array.isArray(content)) return JSON.stringify(content);
+  // Claude Code's deferred tool loading returns tool_reference blocks. The
+  // referenced tool's full schema rides in this same request's tools array
+  // (defer_loading), so the model can call it; tell it the schema is loaded
+  // rather than reporting content that "cannot be sent".
+  const referenced = referencedToolNames(content);
+  if (referenced.length > 0) {
+    const one = referenced.length === 1;
+    return `Loaded tool schema${one ? "" : "s"}: ${referenced.join(", ")}. The tool${one ? " is" : "s are"} now callable.`;
+  }
   const kinds = [...new Set(content.map((b) => (typeof b === "string" ? "text" : b.type)))].filter(Boolean);
   return `[tool returned ${kinds.join(", ") || "content"} that cannot be sent to this model]`;
 }
@@ -318,10 +342,15 @@ export function anthropicToOpenAIRequest(
   if (body.stop_sequences?.length) out.stop = body.stop_sequences;
   if (body.stream) out.stream_options = { include_usage: true };
   if (body.tools?.length) {
-    out.tools = body.tools.map((t) => ({
-      type: "function",
-      function: { name: t.name, description: t.description, parameters: t.input_schema },
-    }));
+    // DeferredToolPlaceholder is Anthropic's sentinel for keeping deferred
+    // loading active; it is not a tool and must not be offered to this model.
+    const tools = body.tools.filter((t) => t.name !== "DeferredToolPlaceholder");
+    if (tools.length > 0) {
+      out.tools = tools.map((t) => ({
+        type: "function",
+        function: { name: t.name, description: t.description, parameters: t.input_schema },
+      }));
+    }
   }
   if (body.tool_choice) {
     const t = body.tool_choice.type;

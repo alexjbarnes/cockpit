@@ -192,6 +192,42 @@ describe("anthropicToOpenAIRequest", () => {
     });
   });
 
+  it("turns a deferred ToolSearch reference into a loaded-tool note", () => {
+    const out = anthropicToOpenAIRequest({
+      model: "m",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_1", name: "ToolSearch", input: { query: "select:Monitor" } }],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              content: [{ type: "tool_reference", tool_name: "Monitor" }],
+            },
+          ],
+        },
+      ],
+      tools: [
+        { name: "ToolSearch", description: "search", input_schema: { type: "object" } },
+        { name: "Monitor", description: "watch", input_schema: { type: "object" }, defer_loading: true },
+        { name: "DeferredToolPlaceholder", description: "placeholder", input_schema: { type: "object" }, defer_loading: true },
+      ],
+    });
+
+    const msgs = out.messages as Array<Record<string, unknown>>;
+    expect(msgs[1]).toEqual({
+      role: "tool",
+      tool_call_id: "toolu_1",
+      content: "Loaded tool schema: Monitor. The tool is now callable.",
+    });
+    const tools = out.tools as Array<{ function: { name: string } }>;
+    expect(tools.map((t) => t.function.name)).toEqual(["ToolSearch", "Monitor"]);
+  });
+
   it("keeps tool_choice none as none rather than allowing tools", () => {
     const none = anthropicToOpenAIRequest({ model: "m", messages: [], tools: [{ name: "t" }], tool_choice: { type: "none" } });
     expect(none.tool_choice).toBe("none");

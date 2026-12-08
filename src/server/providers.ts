@@ -197,15 +197,28 @@ export function openRouterModelEnv(mainModelId: string, subagentModelId?: string
   };
 }
 
+/** Providers whose requests cockpit's format proxy translates to OpenAI wire.
+ *  The proxy turns a ToolSearch tool_reference into a loaded-tool note and
+ *  keeps the referenced schema in the request's tools, so search can stay on. */
+const TOOL_SEARCH_VIA_PROXY = new Set([
+  OPENCODE_ZEN_PROVIDER_ID,
+  OPENCODE_ZEN_GO_PROVIDER_ID,
+  GROQ_PROVIDER_ID,
+  GEMINI_PROVIDER_ID,
+  NVIDIA_PROVIDER_ID,
+]);
+
 /**
  * Claude Code's deferred tool loading answers ToolSearch with Anthropic
  * `tool_reference` content blocks, which only Anthropic's API expands into a
- * schema. Every other provider (and cockpit's format proxy, which carries text
- * and images only) receives the fallback note instead, so the tool can never
- * be called. Inline every schema for those sessions.
+ * schema by itself. Inline every schema for a provider whose wire cannot: the
+ * anthropic passthrough ones (DeepSeek, OpenRouter), CommandCode's relayed
+ * models, and custom providers. Anthropic and the proxy's translated
+ * providers keep tool search.
  */
 export function toolSearchEnv(providerId: string): Record<string, string> {
-  return providerId === "anthropic" ? {} : { ENABLE_TOOL_SEARCH: "false" };
+  if (providerId === "anthropic" || TOOL_SEARCH_VIA_PROXY.has(providerId)) return {};
+  return { ENABLE_TOOL_SEARCH: "false" };
 }
 
 let cache: Provider[] | null = null;

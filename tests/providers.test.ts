@@ -29,10 +29,14 @@ describe("providers", () => {
     expect(anthropic!.models.length).toBeGreaterThan(0);
   });
 
-  it("inlines tool schemas for every provider that cannot expand tool_reference blocks", async () => {
+  it("keeps tool search for providers whose wire can expand a reference", async () => {
     const { toolSearchEnv } = await import("@/server/providers");
-    expect(toolSearchEnv("anthropic")).toEqual({});
-    for (const id of ["zen", "zen-go", "deepseek", "openrouter", "custom"]) {
+    for (const id of ["anthropic", "zen", "zen-go", "groq", "gemini", "nvidia"]) {
+      expect(toolSearchEnv(id), id).toEqual({});
+    }
+    // The anthropic passthrough providers, CommandCode's relayed models and
+    // custom endpoints cannot expand a tool_reference, so they inline instead.
+    for (const id of ["deepseek", "openrouter", "commandcode", "custom"]) {
       expect(toolSearchEnv(id), id).toEqual({ ENABLE_TOOL_SEARCH: "false" });
     }
   });
