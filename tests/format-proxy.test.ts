@@ -228,6 +228,41 @@ describe("anthropicToOpenAIRequest", () => {
     expect(tools.map((t) => t.function.name)).toEqual(["ToolSearch", "Monitor"]);
   });
 
+  it("carries an array-typed argument through as an array, even for a just-loaded tool", () => {
+    const out = anthropicToOpenAIRequest({
+      model: "m",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_flags",
+              name: "mcp__roasta_admin__set_roaster_flags",
+              input: { endpoints: ["https://a.example", "https://b.example"], dry_run: true },
+            },
+          ],
+        },
+      ],
+      tools: [
+        {
+          name: "mcp__roasta_admin__set_roaster_flags",
+          description: "flags",
+          input_schema: {
+            type: "object",
+            properties: { endpoints: { type: "array", items: { type: "string" } } },
+          },
+          defer_loading: true,
+        },
+      ],
+    });
+
+    const messages = out.messages as Array<{ tool_calls: Array<{ function: { arguments: string } }> }>;
+    const input = JSON.parse(messages[0].tool_calls[0].function.arguments) as { endpoints: unknown };
+    expect(input.endpoints).toEqual(["https://a.example", "https://b.example"]);
+    expect(Array.isArray(input.endpoints)).toBe(true);
+  });
+
   it("keeps tool_choice none as none rather than allowing tools", () => {
     const none = anthropicToOpenAIRequest({ model: "m", messages: [], tools: [{ name: "t" }], tool_choice: { type: "none" } });
     expect(none.tool_choice).toBe("none");

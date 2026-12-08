@@ -479,6 +479,9 @@ export class SessionManager {
   private sessions = new Map<string, Session>();
   /** Sessions whose transcript has been consulted for a worktree. */
   private worktreeHydrated = new Set<string>();
+  /** When each session's MCP server was last reconnected because a tool call
+   *  named one the client no longer had. Keyed `sessionId:server`. */
+  private mcpRefreshedAt = new Map<string, number>();
   private _cockpitAgentSessionPromise: Promise<string> | null = null;
   /**
    * Injectable so a test can state which transport it exercises instead of
@@ -2178,6 +2181,30 @@ export class SessionManager {
     return result;
   }
 
+  /**
+   * A tool call that names an MCP tool the CLI does not have means its tool
+   * list predates a server reload. Reconnect that server once, so its new
+   * tools/list lands without restarting the session. Throttled per server: a
+   * reconnect that still does not offer the tool must not loop on every call.
+   */
+  private refreshStaleMcpTools(sessionId: string, events: ParsedEvent[]): void {
+    for (const event of events) {
+      if (event.type !== "tool_result") continue;
+      const match = /No such tool available: mcp__([A-Za-z0-9_.-]+)__/.exec(event.toolOutput ?? "");
+      if (!match) continue;
+      const server = match[1];
+      if (server === "cockpit-config") continue;
+      const key = `${sessionId}:${server}`;
+      const now = Date.now();
+      if (now - (this.mcpRefreshedAt.get(key) ?? 0) < 60_000) continue;
+      this.mcpRefreshedAt.set(key, now);
+      this.log(sessionId, `mcp tool miss on ${server}: reconnecting its tool list`);
+      this.mcpReconnect(sessionId, server).catch((err) => {
+        this.log(sessionId, `mcp reconnect after a tool miss failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+  }
+
   private updateMcpServerStatus(sessionId: string, serverName: string, status: string): void {
     const session = this.sessions.get(sessionId);
     if (!session?.initData) return;
@@ -3852,6 +3879,7 @@ Additional Cockpit rules beyond the CLI's defaults:
         }
       },
       onParsedEvents: (events) => {
+        this.refreshStaleMcpTools(sessionId, events);
         const result = processEvents(events, streamState, { planMode: session.planMode, compacting: session.compacting });
         this.applyProcessedResult(session, sessionId, result);
       },

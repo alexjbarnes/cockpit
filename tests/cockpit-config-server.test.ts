@@ -1675,6 +1675,22 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(result.created.activity[0].actor).toEqual({ kind: "assistant" });
       });
 
+      it("stores title, description and comment text literally, with no HTML escaping", async () => {
+        const result = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Onboard Spiller & Tait <beta>",
+          description: "A & B < C",
+        })) as { created: { key: string; title: string; description: string } };
+        expect(result.created.title).toBe("Onboard Spiller & Tait <beta>");
+        expect(result.created.description).toBe("A & B < C");
+
+        const commented = (await callToolParsed("add_issue_comment", {
+          key: result.created.key,
+          body: "x & y <z>",
+        })) as { added: { body: string } };
+        expect(commented.added.body).toBe("x & y <z>");
+      });
+
       it("can start at a status the project has, and refuses one it does not", async () => {
         const started = (await callToolParsed("create_issue", {
           project: "ISSA",

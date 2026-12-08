@@ -1127,6 +1127,38 @@ describe("SessionManager", () => {
     });
   });
 
+  describe("a tool call the MCP client no longer has", () => {
+    const miss = (server: string, tool: string) => ({
+      type: "tool_result" as const,
+      toolId: "t1",
+      toolOutput: `No such tool available: mcp__${server}__${tool}`,
+    });
+
+    it("reconnects that server once, so a reloaded tool list is picked up", () => {
+      const session = manager.createSession("/tmp");
+      const reconnect = vi.spyOn(manager, "mcpReconnect").mockResolvedValue({});
+      (manager as any).refreshStaleMcpTools(session.id, [miss("roasta_admin", "upload_roaster_logo")]);
+      expect(reconnect).toHaveBeenCalledWith(session.id, "roasta_admin");
+
+      // The throttle stops a reconnect that still does not offer the tool from
+      // looping on every failed call.
+      (manager as any).refreshStaleMcpTools(session.id, [miss("roasta_admin", "upload_roaster_logo")]);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      reconnect.mockRestore();
+    });
+
+    it("ignores ordinary results and the in-process cockpit server", () => {
+      const session = manager.createSession("/tmp");
+      const reconnect = vi.spyOn(manager, "mcpReconnect").mockResolvedValue({});
+      (manager as any).refreshStaleMcpTools(session.id, [
+        { type: "tool_result", toolId: "t2", toolOutput: "the file was written" },
+        miss("cockpit-config", "get_issue"),
+      ]);
+      expect(reconnect).not.toHaveBeenCalled();
+      reconnect.mockRestore();
+    });
+  });
+
   describe("request and utility methods", () => {
     it("getPendingRequests returns empty array for unknown session", () => {
       expect(manager.getPendingRequests("nonexistent")).toEqual([]);
