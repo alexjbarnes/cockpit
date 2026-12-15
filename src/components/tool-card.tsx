@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useSettings } from "@/hooks/use-settings";
 import { agentIdFromOutput } from "@/lib/agent-tasks";
 import { agentFromTool } from "@/lib/agent-transcript";
+import { attachmentSrc } from "@/lib/attachment-src";
 import { shortPath } from "@/lib/path";
 import { cn } from "@/lib/utils";
 import type { ImageAttachment, ToolUse } from "@/types";
@@ -440,7 +441,7 @@ function ToolImages({ images }: { images: ImageAttachment[] }) {
     <>
       <div className="flex gap-2 flex-wrap">
         {images.map((img, i) => {
-          const src = `data:${img.mediaType};base64,${img.data}`;
+          const src = attachmentSrc(img);
           return (
             <img
               key={i}

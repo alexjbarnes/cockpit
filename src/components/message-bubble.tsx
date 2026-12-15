@@ -8,6 +8,7 @@ import { MarkdownRender } from "@/components/markdown-render";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { copyToClipboard, extractText } from "@/hooks/use-message-selection";
 import { useSettings } from "@/hooks/use-settings";
+import { attachmentSrc } from "@/lib/attachment-src";
 import { formatMessageTime, formatWorkedFor } from "@/lib/format-time";
 import { cn } from "@/lib/utils";
 import type { ChatMessage } from "@/types";
@@ -210,12 +211,13 @@ export const MessageBubble = memo(function MessageBubble({
                 {message.images.map((img, i) => (
                   <img
                     key={i}
-                    src={`data:${img.mediaType};base64,${img.data}`}
+                    src={attachmentSrc(img)}
                     className="max-h-60 rounded border border-primary-foreground/20 object-contain cursor-pointer"
                     alt=""
+                    data-testid="message-image"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setPreviewSrc(`data:${img.mediaType};base64,${img.data}`);
+                      setPreviewSrc(attachmentSrc(img));
                     }}
                   />
                 ))}

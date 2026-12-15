@@ -56,4 +56,20 @@ describe("ToolCard images", () => {
     expect(html).toContain('data-testid="tool-image"');
     expect(html).toContain("data:image/png;base64,iVBORw0KGgo=");
   });
+
+  it("loads a picture the socket sent as a link from that link", () => {
+    const tool: ToolUse = {
+      ...readTool("Read", "/tmp/shot.png"),
+      images: [{ mediaType: "image/png", data: "", url: `/api/attachments/${"a".repeat(64)}.png` }],
+    };
+    const html = renderToStaticMarkup(
+      React.createElement(ToolCard, {
+        tool,
+        expandedToolIds: { current: new Set([tool.id]) } as React.RefObject<Set<string>>,
+      }),
+    );
+
+    expect(html).toContain(`src="/api/attachments/${"a".repeat(64)}.png"`);
+    expect(html).not.toContain("data:image/png;base64,");
+  });
 });

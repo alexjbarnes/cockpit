@@ -2,7 +2,9 @@ import { existsSync } from "node:fs";
 import type { Server as HTTPServer, IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import { splitFrame } from "@/lib/ws-frames";
 import type { ClientMessage, ServerMessage } from "@/types";
+import { linkAttachments } from "./attachment-links";
 import { extractTokenFromQuery, validateSession } from "./auth";
 // loadLastUsage no longer needed - usage is returned by loadTranscript
 import { debugLog, logClientMessage, logDiag, logParsedEvent, logServerMessage, logStatus } from "./debug-logger";
@@ -122,7 +124,11 @@ export function createWebSocketHandler(
   sessionManager: SessionManager,
   terminalManager: TerminalManager,
 ): WebSocketServer {
-  const wss = new WebSocketServer({ noServer: true });
+  // Compressed (permessage-deflate; browsers negotiate it themselves). With
+  // pictures sent as links, what the chat socket carries is JSON text, which
+  // shrinks about five times, and a slow link feels that on every history and
+  // every transcript update. The terminal socket is unchanged.
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
   const terminalWss = new WebSocketServer({ noServer: true });
 
   setupTerminalWebSocket(terminalWss, terminalManager);
@@ -133,9 +139,10 @@ export function createWebSocketHandler(
   // on screen. Subscribed once per handler, not per socket, or every open
   // socket would multiply the events by the number of sockets.
   const broadcast = (message: ServerMessage) => {
-    const payload = JSON.stringify(message);
+    const parts = splitFrame(JSON.stringify(message), nextFrameId());
     for (const client of wss.clients) {
-      if (client.readyState === client.OPEN) client.send(payload);
+      if (client.readyState !== client.OPEN) continue;
+      for (const part of parts) client.send(part);
     }
   };
 
@@ -1194,9 +1201,22 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
   }
 }
 
+let frameId = 0;
+
+function nextFrameId(): number {
+  frameId = (frameId + 1) % Number.MAX_SAFE_INTEGER;
+  return frameId;
+}
+
 function send(ws: WebSocket, msg: ServerMessage): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    logServerMessage(msg);
-    ws.send(JSON.stringify(msg));
-  }
+  if (ws.readyState !== WebSocket.OPEN) return;
+  // Pictures and documents go by link: inline, a few screenshots made every
+  // history and transcript update megabytes (attachment-links).
+  const out =
+    "messages" in msg && (msg.type === "history" || msg.type === "history:more" || msg.type === "session:transcript")
+      ? { ...msg, messages: linkAttachments(msg.messages) }
+      : msg;
+  logServerMessage(out);
+  // In parts when large, so a slow link shows progress (ws-frames).
+  for (const part of splitFrame(JSON.stringify(out), nextFrameId())) ws.send(part);
 }

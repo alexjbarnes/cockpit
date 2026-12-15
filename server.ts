@@ -3,6 +3,7 @@ import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { parse } from "node:url";
 import next from "next";
+import { pruneChatAttachments } from "./src/server/attachment-links";
 import { deletePasswordFile, needsSetup } from "./src/server/auth";
 import { checkClaudeUserConfig } from "./src/server/claude-config-guard";
 import { logDiag, logProxy } from "./src/server/debug-logger";
@@ -87,6 +88,9 @@ async function main() {
   }
 
   await app.prepare();
+
+  // Chat pictures the socket sent as links and nobody has opened for a month.
+  pruneChatAttachments();
 
   const sessionManager = new SessionManager();
   setSessionManager(sessionManager);

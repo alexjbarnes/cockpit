@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { FrameAssembler } from "@/lib/ws-frames";
 import { aliveAtPongDeadline, PONG_TIMEOUT_MS, replaceOnResume, socketHealth } from "@/lib/ws-health";
 import type { ClientMessage, ServerMessage } from "@/types";
 
@@ -106,9 +107,14 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       queueRef.current = [];
     };
 
+    // A large message arrives in parts (ws-frames). Each part counts as
+    // something received, so a slow download is not taken for a dead socket.
+    const frames = new FrameAssembler();
     ws.onmessage = (event) => {
       lastReceivedAt.current = performance.now();
-      const msg: ServerMessage = JSON.parse(event.data);
+      const text = frames.accept(event.data);
+      if (text === null) return;
+      const msg: ServerMessage = JSON.parse(text);
       if (msg.type === "pong") {
         clearTimeout(pongTimer.current);
         awaitingPong.current = false;

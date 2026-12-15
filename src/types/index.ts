@@ -58,12 +58,17 @@ export interface ToolUse {
 export interface ImageAttachment {
   mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
   data: string; // base64
+  /** Where the page fetches it instead. The socket sends a large attachment as
+   *  a link (attachment-links), and `data` is then "". */
+  url?: string;
 }
 
 export interface DocumentAttachment {
   mediaType: "application/pdf";
   data: string; // base64
   name: string;
+  /** As on ImageAttachment: a link sent in place of `data`. */
+  url?: string;
 }
 
 export interface TextFileAttachment {
