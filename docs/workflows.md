@@ -118,9 +118,9 @@ An agent can also be set to **carry on in the same session** when an issue comes
 - A run that fails is tried again, as many times as its status allows.
 - After that, or when a run uses up its time, the issue is **held**: it stays in its status, shows the reason, is in your inbox, and nothing more starts on it until you press **Run it again** or move it yourself.
 - Two statuses that keep sending an issue back to each other are stopped after five runs, and the issue is held. Sending it back yourself starts the count over.
-- You can **Stop** a run from the issue, which holds it too, or **Watch** it: a run's session is an ordinary session you can open.
+- You can **Stop** a run from the issue, which holds it too, or **Peek** at it: its latest messages open over the issue, and a run's session is an ordinary session you can open.
 
-**Pause**, on the issues page and in Settings, holds every workflow. Runs already going finish.
+**Pause everything**, in Settings → Workflows, holds every workflow. Runs already going finish.
 
 ## Following an issue
 
