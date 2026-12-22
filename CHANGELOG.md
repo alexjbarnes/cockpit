@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A person can attach a picture or file to an issue.** The Attachments card carries a paperclip that is there before the first attachment, and takes several files at once. Pasting a screenshot into the comment box stores it as an inline picture and writes the markdown where the caret was. Files are copied into the issue, so they outlive the upload; pictures, PDFs and text files are accepted, up to 20 MB.
 
 ### Added
+- **Issue keys in the chat are links.** A key such as `CK-141` in Claude's reply or in your own message opens the issue over the session, and closing it comes back to the chat. Only the prefixes of your projects are matched, so `UTF-8` or `SHA-256` stay text, and older messages link too.
 - **A custom status can be tagged Not active.** On Settings → Projects, a project's own statuses carry an Active tag. One tagged Not active files with the backlog on the issues page's Active filter, so a column like Future is not counted as started. Custom statuses are active unless tagged otherwise.
 
 - **An issue's Activity and Attachments fold away.** Both cards start closed, with their counts in the heading, so the plan and the comments are what the page shows.

@@ -4,8 +4,10 @@ import { Brain, Check, ChevronDown, ChevronRight, Copy, File, FileText, Loader2 
 import React, { memo, useCallback, useRef, useState } from "react";
 import { languageFromPath, CodeBlock as SyntaxCodeBlock } from "@/components/code-block";
 import { ImageLightbox } from "@/components/image-lightbox";
+import { IssueKeyText } from "@/components/issue-key-link";
 import { MarkdownRender } from "@/components/markdown-render";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { useIssueKeys } from "@/hooks/use-issue-keys";
 import { copyToClipboard, extractText } from "@/hooks/use-message-selection";
 import { useSettings } from "@/hooks/use-settings";
 import { attachmentSrc } from "@/lib/attachment-src";
@@ -45,6 +47,8 @@ export const MessageBubble = memo(function MessageBubble({
 }: MessageBubbleProps) {
   const [collapsed, setCollapsed] = useState(collapsedByDefault);
   const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  // Issue keys link only in a chat that provides a matcher (ChatView).
+  const issueKeys = useIssueKeys();
   const isUser = message.role === "user";
   const isSystem = message.role === "system";
   const isSelectable = !isSystem;
@@ -240,7 +244,11 @@ export const MessageBubble = memo(function MessageBubble({
                 ))}
               </div>
             )}
-            {message.content && <p className="whitespace-pre-wrap break-words text-sm leading-[1.65]">{message.content}</p>}
+            {message.content && (
+              <p className="whitespace-pre-wrap break-words text-sm leading-[1.65]">
+                <IssueKeyText text={message.content} matcher={issueKeys} />
+              </p>
+            )}
           </>
         ) : hasBlocks ? (
           <div className="space-y-2">
@@ -256,7 +264,7 @@ export const MessageBubble = memo(function MessageBubble({
                   redacted={block.redacted}
                 />
               ) : (
-                <MarkdownRender key={`text-${i}`} content={stripCliXml(block.text)} />
+                <MarkdownRender key={`text-${i}`} content={stripCliXml(block.text)} issueKeys={issueKeys} />
               ),
             )}
           </div>
@@ -271,7 +279,7 @@ export const MessageBubble = memo(function MessageBubble({
                   ))}
               </div>
             )}
-            <MarkdownRender content={stripCliXml(message.content)} />
+            <MarkdownRender content={stripCliXml(message.content)} issueKeys={issueKeys} />
           </>
         )}
       </div>

@@ -4,18 +4,24 @@ import Link from "next/link";
 import type { ComponentProps } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { IssueKeyLink } from "@/components/issue-key-link";
 import { MarkdownCodeBlock } from "@/components/markdown-code-block";
 import { MarkdownImage } from "@/components/markdown-image";
 import { isAppPath } from "@/lib/app-links";
+import { remarkIssueKeys } from "@/lib/remark-issue-keys";
 import { cn } from "@/lib/utils";
 
+type AnchorProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & { node?: unknown; "data-issue-key"?: string };
+
 /**
- * A link in rendered Markdown. One to a page of Cockpit's own is followed in
+ * A link in rendered Markdown. An issue key the issueKeys option linked opens
+ * the issue over the session. One to a page of Cockpit's own is followed in
  * the app: opened in a new tab it would leave an installed app for the
  * browser. Every other link opens in a new tab, so following it never loses
  * the page it was on.
  */
-function MarkdownLink({ href, node: _node, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { node?: unknown }) {
+function MarkdownLink({ href, node: _node, "data-issue-key": issueKey, ...props }: AnchorProps) {
+  if (issueKey) return <IssueKeyLink issueKey={issueKey}>{props.children}</IssueKeyLink>;
   if (href && isAppPath(href)) return <Link {...props} href={href} />;
   return <a {...props} href={href} target="_blank" rel="noopener noreferrer" />;
 }
@@ -62,14 +68,22 @@ interface MarkdownRenderProps {
   /** Makes GFM task-list checkboxes interactive. The index is the item's
    *  position among the document's task items, in source order. */
   onTaskToggle?: TaskToggle;
+  /** Links the issue keys this finds (issueKeyMatcher), each opening its
+   *  issue over the session. */
+  issueKeys?: RegExp | null;
 }
 
-export function MarkdownRender({ content, variant = "full", className, onTaskToggle }: MarkdownRenderProps) {
+type RemarkPlugins = NonNullable<ComponentProps<typeof ReactMarkdown>["remarkPlugins"]>;
+
+const GFM_ONLY: RemarkPlugins = [remarkGfm];
+
+export function MarkdownRender({ content, variant = "full", className, onTaskToggle, issueKeys }: MarkdownRenderProps) {
+  const remarkPlugins: RemarkPlugins = issueKeys ? [remarkGfm, [remarkIssueKeys, { matcher: issueKeys }]] : GFM_ONLY;
   if (variant === "lite") {
     const components = onTaskToggle ? { ...liteComponents, input: taskInput(onTaskToggle) } : liteComponents;
     return (
       <div className={cn(LITE_PROSE, className)}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+        <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
           {content}
         </ReactMarkdown>
       </div>
@@ -78,7 +92,7 @@ export function MarkdownRender({ content, variant = "full", className, onTaskTog
   const components = onTaskToggle ? { ...fullComponents, input: taskInput(onTaskToggle) } : fullComponents;
   return (
     <div className={cn(FULL_PROSE, className)}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
         {content}
       </ReactMarkdown>
     </div>
