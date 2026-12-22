@@ -25,7 +25,7 @@ import { usePlaceMemory } from "@/hooks/use-place-memory";
 import { useSettings } from "@/hooks/use-settings";
 import { WebSocketProvider } from "@/hooks/use-websocket";
 import { headerActionsVisibility } from "@/lib/header-actions";
-import { isModalPath, type PageModalMessage, pageModalMessage } from "@/lib/page-modal";
+import { isModalPath, postToPageModal } from "@/lib/page-modal";
 import type { BackgroundTask, InitData } from "@/types";
 import { PageModal, usePageModal } from "./page-modal";
 
@@ -281,10 +281,6 @@ function ClaudeTuiButton({ sessionId }: { sessionId: string }) {
   );
 }
 
-function postToParent(msg: PageModalMessage): void {
-  window.parent.postMessage(pageModalMessage(msg), window.location.origin);
-}
-
 /** The embedded document's side of the page modal. */
 function EmbeddedPageBridge({ pathname }: { pathname: string }) {
   useEffect(() => {
@@ -295,14 +291,14 @@ function EmbeddedPageBridge({ pathname }: { pathname: string }) {
     window.history.pushState = function pushState(data, unused, url) {
       return window.history.replaceState(data, unused, url);
     };
-    postToParent({ type: "ready" });
+    postToPageModal({ type: "ready" });
     return () => {
       window.history.pushState = push;
     };
   }, []);
 
   useEffect(() => {
-    if (!isModalPath(pathname)) postToParent({ type: "open-in-app", url: pathname + window.location.search });
+    if (!isModalPath(pathname)) postToPageModal({ type: "open-in-app", url: pathname + window.location.search });
   }, [pathname]);
 
   return null;
@@ -578,7 +574,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                       <Button
                         variant="ghost"
                         size="icon"
-                        onClick={() => postToParent({ type: "close" })}
+                        onClick={() => postToPageModal({ type: "close" })}
                         title="Close"
                         className="shrink-0"
                         data-testid="page-modal-close"

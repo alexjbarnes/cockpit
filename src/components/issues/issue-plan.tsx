@@ -6,8 +6,10 @@ import { createPortal } from "react-dom";
 import { type PlanReviewActions, PlanReviewSurface } from "@/components/plan-review/plan-review-surface";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useEmbedded } from "@/hooks/use-embedded";
 import { useHistoryModal } from "@/hooks/use-history-modal";
 import { actorLabel } from "@/lib/issue-display";
+import { postToPageModal } from "@/lib/page-modal";
 import type { PlanDraft, PlanVersion } from "@/lib/plan-review/types";
 import { cn } from "@/lib/utils";
 import type { Issue } from "@/types";
@@ -156,10 +158,20 @@ function IssuePlanModal({
   // Bumped when a decision was refused, so the surface starts again from what
   // the server holds: the markup it had cleared is still stored there.
   const [attempt, setAttempt] = useState(0);
+  // Opened from an issue shown over a session, this page is in the page
+  // modal's iframe, sized for the issue. The modal grows to the plan's own box
+  // while it is open, and the plan fills it.
+  const embedded = useEmbedded();
 
   useEffect(() => {
     panelRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (!embedded) return;
+    postToPageModal({ type: "expand", expanded: true });
+    return () => postToPageModal({ type: "expand", expanded: false });
+  }, [embedded]);
 
   // Bubble phase, so an Escape the surface or one of its sheets has already
   // taken (to drop a selection, to close a composer) does not also close this.
@@ -215,7 +227,7 @@ function IssuePlanModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 sm:p-6"
+      className={cn("fixed inset-0 z-50 flex items-center justify-center bg-black/60", !embedded && "sm:p-6")}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -226,7 +238,10 @@ function IssuePlanModal({
         role="dialog"
         aria-modal="true"
         aria-label={`Plan for ${issueKey}`}
-        className="flex h-full w-full flex-col overflow-hidden bg-background outline-none sm:h-[90dvh] sm:max-w-5xl sm:rounded-lg sm:border sm:shadow-lg"
+        className={cn(
+          "flex h-full w-full flex-col overflow-hidden bg-background outline-none",
+          !embedded && "sm:h-[90dvh] sm:max-w-5xl sm:rounded-lg sm:border sm:shadow-lg",
+        )}
         data-testid="issue-plan-modal"
       >
         <div className="flex shrink-0 items-center gap-2 border-b px-4 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">

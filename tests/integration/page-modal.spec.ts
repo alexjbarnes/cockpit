@@ -158,6 +158,61 @@ test("an issue changed in the page modal comes back changed in the session's lis
   }
 });
 
+test.describe("an issue's plan reviewed over a session", () => {
+  test.use({ viewport: { width: 1600, height: 1000 } });
+
+  test("gets the plan's own large box, and the issue's box back after", async ({ page, harness }) => {
+    test.setTimeout(90_000);
+    const workDir = makeWorkDir(harness);
+    try {
+      await seedIssue(page, harness, true);
+      const planned = await page.request.post(`${harness.cockpitUrl}/api/issues/GR-1/plan`, {
+        data: { content: "# Add a greeting\n\n## Steps\n\n1. Say hello.\n" },
+      });
+      expect(planned.ok()).toBe(true);
+      const sessionUrl = await createSession(page, harness, workDir);
+      await openIssuesList(page, sessionUrl);
+      const frame = page.frameLocator(FRAME);
+      const modal = page.getByTestId("page-modal");
+
+      await page.getByText("Add a greeting").click();
+      await expect(frame.getByTestId("issue-plan-open")).toBeVisible({ timeout: 15_000 });
+      // The issue's own box: the session issues list's width (max-w-2xl).
+      const issueBox = await modal.boundingBox();
+      expect(issueBox?.width).toBeLessThan(700);
+
+      // Inside that box the plan used to be a modal within the frame, a
+      // fraction of the screen. The frame now grows to the box the plan has
+      // on the issue's own page, and the plan fills it.
+      await frame.getByTestId("issue-plan-open").click();
+      await expect(frame.getByTestId("issue-plan-modal")).toBeVisible();
+      await expect(modal).toHaveAttribute("data-expanded", "true");
+      // The plan's box on the issue's own page: max-w-5xl, 90% of the height.
+      // Polled to the end of the resize transition.
+      await expect.poll(async () => Math.round((await modal.boundingBox())?.width ?? 0)).toBe(1024);
+      await expect.poll(async () => Math.round((await modal.boundingBox())?.height ?? 0)).toBe(900);
+      const gap = async () => {
+        const frameBox = await page.locator(FRAME).boundingBox();
+        const planBox = await frame.getByTestId("issue-plan-modal").boundingBox();
+        return Math.max(
+          Math.abs((planBox?.width ?? 0) - (frameBox?.width ?? 0)),
+          Math.abs((planBox?.height ?? 0) - (frameBox?.height ?? 0)),
+        );
+      };
+      await expect.poll(gap).toBeLessThanOrEqual(1);
+
+      // Closing the plan returns to the issue, in the issue's box.
+      await frame.getByTestId("issue-plan-close").click();
+      await expect(frame.getByTestId("issue-plan-modal")).toHaveCount(0);
+      await expect(modal).not.toHaveAttribute("data-expanded", "true");
+      await expect.poll(async () => (await modal.boundingBox())?.width ?? 0).toBeLessThan(700);
+      await expect(frame.getByTestId("issue-plan-open")).toBeVisible();
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+});
+
 test("Session insights from the context panel opens in the page modal too", async ({ page, harness }) => {
   test.setTimeout(120_000);
   const workDir = makeWorkDir(harness);
