@@ -13,10 +13,7 @@ import { agentWork, loadReusableWorkflows, reusableForProject, workflowForProjec
 
 /** Where a project's effective workflow comes from. */
 export type WorkflowSource =
-  | { kind: "own" }
-  | { kind: "reusable"; id: string; name: string }
-  | { kind: "none" }
-  | { kind: "missing"; id: string };
+  { kind: "own" } | { kind: "reusable"; id: string; name: string } | { kind: "none" } | { kind: "missing"; id: string };
 
 export interface WorkflowView {
   project: { id: string; name: string; prefix: string; repoPath?: string; baseBranch?: string };

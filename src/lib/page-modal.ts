@@ -37,10 +37,7 @@ export function isModalPath(pathname: string): boolean {
  *  for the large box while something inside needs the room, such as an
  *  issue's plan under review, and for the page's own box again after. */
 export type PageModalMessage =
-  | { type: "ready" }
-  | { type: "close" }
-  | { type: "open-in-app"; url: string }
-  | { type: "expand"; expanded: boolean };
+  { type: "ready" } | { type: "close" } | { type: "open-in-app"; url: string } | { type: "expand"; expanded: boolean };
 
 const SOURCE = "cockpit-page-modal";
 
