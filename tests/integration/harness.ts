@@ -156,6 +156,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
 
   let proc = spawnFor(cockpitPort);
   if (process.env.COCKPIT_IT_DEBUG === "1") captureCockpitLogs(proc);
+  else drainCockpitLogs(proc);
 
   // Track this cockpit's process group so the exit hook can reap it if stop()
   // never runs. detached:true makes proc.pid the group leader, so pid === pgid.
@@ -183,6 +184,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
       const port = await getFreePort();
       proc = spawnFor(port);
       if (process.env.COCKPIT_IT_DEBUG === "1") captureCockpitLogs(proc);
+      else drainCockpitLogs(proc);
       if (proc.pid) activeGroups.add(proc.pid);
       harness.cockpitPort = port;
       harness.cockpitUrl = `http://127.0.0.1:${port}`;
@@ -479,6 +481,17 @@ function spawnCockpit(opts: SpawnOpts): ChildProcess {
     // tsx/claude processes after a flaky suite.
     detached: true,
   });
+}
+
+/**
+ * Read and discard the server's output. Its stdout and stderr are pipes, and
+ * on Linux Node writes to a pipe synchronously: left unread, a burst of
+ * logging fills the 64 KB buffer and the next console.log blocks the whole
+ * server, which reads as a hang in whatever the test was driving.
+ */
+export function drainCockpitLogs(proc: ChildProcess): void {
+  proc.stdout?.resume();
+  proc.stderr?.resume();
 }
 
 export function captureCockpitLogs(proc: ChildProcess, prefix = "[cockpit]"): void {
