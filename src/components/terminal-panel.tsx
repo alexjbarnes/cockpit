@@ -5,6 +5,7 @@ import { ChevronDown, Keyboard, Minus, Palette, Plus, Settings2, TextCursor, X }
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useIsDesktop } from "@/hooks/use-is-desktop";
 import { type TerminalTheme, useSettings } from "@/hooks/use-settings";
+import { createHyperlinkStripper, type HyperlinkStripper } from "@/lib/terminal-hyperlinks";
 import { DA1_RESPONSE, isDa1Response, takeDa1Queries } from "@/lib/terminal-query";
 import { TERMINAL_THEMES, terminalTheme } from "@/lib/terminal-themes";
 import { cn } from "@/lib/utils";
@@ -41,6 +42,9 @@ const termInstanceCache = new Map<
     wrapper: HTMLDivElement;
     theme: TerminalTheme;
     scrollback: number;
+    /** Kept with the terminal: a delta on reconnect continues the stream,
+     *  which may be partway through a link. */
+    links: HyperlinkStripper;
   }
 >();
 
@@ -377,6 +381,9 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active 
     let pendingDa1 = "";
     let ghosttyAnsweredDa1 = false;
     let replayPending = false;
+    // ghostty-web loops forever on OSC 8 links (see terminal-hyperlinks), so
+    // nothing reaches the terminal with them in.
+    let links = createHyperlinkStripper();
 
     async function init() {
       const el = containerRef.current;
@@ -408,6 +415,7 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active 
         el.appendChild(cached.wrapper);
         builtThemeRef.current = cached.theme;
         builtScrollbackRef.current = cached.scrollback;
+        links = cached.links;
         fitTerminal();
       } else {
         const { Terminal } = await loadGhostty();
@@ -472,6 +480,7 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active 
           wrapper,
           theme: initial.terminalTheme,
           scrollback: initial.terminalScrollback,
+          links,
         });
       }
 
@@ -739,6 +748,9 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active 
               if (term && size.cols && size.rows && size.cols > 1 && size.rows > 1) {
                 term.resize(size.cols, size.rows);
                 replayPending = true;
+                // A replay is a fresh stream: a link the old one ended inside
+                // of is not continued by it.
+                links.reset();
               }
             } catch {
               // ignore a malformed size frame
@@ -746,7 +758,8 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active 
             return;
           }
           const wasReplay = replayPending;
-          const { queries, pending } = takeDa1Queries(pendingDa1, data);
+          const text = links.push(data);
+          const { queries, pending } = takeDa1Queries(pendingDa1, text);
           pendingDa1 = pending;
           ghosttyAnsweredDa1 = false;
           // ghostty snaps to the bottom on every write, which throws away a
@@ -755,7 +768,7 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active 
           // Keep the view where it was, shifted by any lines the write added.
           const scrolled = term && term.viewportY > 0 ? term.viewportY : 0;
           const bufferLength = term?.buffer.active.length ?? 0;
-          term?.write(data);
+          if (text) term?.write(text);
           if (scrolled > 0 && term) {
             const added = Math.max(0, term.buffer.active.length - bufferLength);
             term.scrollToLine(scrolled + added);
