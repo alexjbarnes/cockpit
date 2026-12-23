@@ -9,13 +9,6 @@ describe("headerActionsVisibility", () => {
     });
   });
 
-  it("usageOnly: true -> only usage shows", () => {
-    expect(headerActionsVisibility({ usageOnly: true })).toEqual({
-      showSessionActions: false,
-      showUsage: true,
-    });
-  });
-
   it("neither flag -> everything shows", () => {
     expect(headerActionsVisibility({})).toEqual({
       showSessionActions: true,
@@ -25,13 +18,6 @@ describe("headerActionsVisibility", () => {
 
   it("undefined config -> nothing shows (guard)", () => {
     expect(headerActionsVisibility(undefined as any)).toEqual({
-      showSessionActions: false,
-      showUsage: false,
-    });
-  });
-
-  it("hideActions overrides usageOnly", () => {
-    expect(headerActionsVisibility({ hideActions: true, usageOnly: true })).toEqual({
       showSessionActions: false,
       showUsage: false,
     });

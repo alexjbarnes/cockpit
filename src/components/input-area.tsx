@@ -11,6 +11,7 @@ import {
   Hammer,
   Loader2,
   MessageSquare,
+  Moon,
   Paperclip,
   Plug,
   RefreshCw,
@@ -27,6 +28,7 @@ import {
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
 import { CodeBlock, languageFromPath } from "@/components/code-block";
+import { ImageLightbox } from "@/components/image-lightbox";
 import { MarkdownRender } from "@/components/markdown-render";
 import { McpStatusModal } from "@/components/mcp-status-modal";
 import { type MentionItem, MentionMenu } from "@/components/mention-menu";
@@ -411,6 +413,8 @@ export function InputArea({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [sleeping, setSleeping] = useState(false);
+  const [sleepError, setSleepError] = useState<string | null>(null);
   const [inputFocused, setInputFocused] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"model" | "runtime" | "notifications">("model");
   const [notifyProviders, setNotifyProviders] = useState<NotificationProviderEntry[]>([]);
@@ -423,6 +427,24 @@ export function InputArea({
       // corrupt or absent — start empty
     }
   }, []);
+
+  async function sleepSession() {
+    setSleeping(true);
+    setSleepError(null);
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/sleep`, { method: "POST" });
+      if (res.ok) {
+        setOptionsOpen(false);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setSleepError(data.error || "Could not sleep this session.");
+    } catch {
+      setSleepError("Could not connect.");
+    } finally {
+      setSleeping(false);
+    }
+  }
 
   // The provider list only matters for the Notifications tab, so it is fetched
   // when that tab is opened rather than on every composer mount.
@@ -587,10 +609,15 @@ export function InputArea({
 
   const handleInput = useCallback(() => {
     const el = textareaRef.current;
+    if (!el) return;
+    // An inactive tab hides the chat (display:none), where scrollHeight reads
+    // zero. Measuring then wrote height 0, and the composer came back as one
+    // squeezed line until a focus opened the keyboard and re-measured it.
+    // Leave a hidden composer alone; the observer below sizes it on show.
+    if (el.getClientRects().length === 0) return;
     // Measure the cap BEFORE collapsing to auto, since it reads the row's
     // current chrome height against the textarea's current height.
     const cap = maxTextareaHeight(el);
-    if (!el) return;
     el.style.height = "auto";
     el.style.height = Math.min(el.scrollHeight, cap) + "px";
   }, []);
@@ -602,6 +629,22 @@ export function InputArea({
       window.visualViewport ?? window;
     target.addEventListener("resize", handleInput);
     return () => target.removeEventListener("resize", handleInput);
+  }, [handleInput]);
+
+  // A hidden composer is not measured (see handleInput), so catch it coming
+  // back, and any width change that re-wraps the text: the height written for
+  // the old width no longer fits.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    let lastWidth = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.getClientRects().length === 0 || el.clientWidth === lastWidth) return;
+      lastWidth = el.clientWidth;
+      handleInput();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [handleInput]);
 
   // The ghost layer sits over the textarea rather than inside it, so it has to
@@ -1146,6 +1189,21 @@ export function InputArea({
                       Restart agent harness
                     </button>
 
+                    <button
+                      onClick={sleepSession}
+                      disabled={sleeping}
+                      data-testid="sleep-session"
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-border px-4 py-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors disabled:opacity-60"
+                    >
+                      {sleeping ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Moon className="h-3.5 w-3.5" />}
+                      Sleep now
+                    </button>
+                    {sleepError && (
+                      <p className="text-[11px] text-destructive" role="alert">
+                        {sleepError}
+                      </p>
+                    )}
+
                     {isCockpitAgent ? (
                       // The assistant stays a two-state toggle: bypass here
                       // covers its tool calls only (config writes keep their
@@ -1590,18 +1648,27 @@ export function InputArea({
           </div>
         </div>
       </div>
-      <Dialog open={preview !== null} onOpenChange={() => setPreview(null)} className="max-w-3xl">
+      {preview?.type === "image" && (
+        <ImageLightbox
+          src={preview.src}
+          alt="Attached picture"
+          onClose={() => setPreview(null)}
+          onDelete={() => {
+            removeImage(preview.index);
+            setPreview(null);
+          }}
+        />
+      )}
+      <Dialog open={preview?.type === "text"} onOpenChange={() => setPreview(null)} className="max-w-3xl">
         <DialogContent
           className="max-h-[80vh] overflow-auto"
           onClose={() => setPreview(null)}
           onDelete={() => {
-            if (!preview) return;
-            if (preview.type === "image") removeImage(preview.index);
-            else removeTextFile(preview.index);
+            if (preview?.type !== "text") return;
+            removeTextFile(preview.index);
             setPreview(null);
           }}
         >
-          {preview?.type === "image" && <img src={preview.src} className="w-full rounded object-contain" alt="" />}
           {preview?.type === "text" &&
             (() => {
               const lang = languageFromPath(preview.name);

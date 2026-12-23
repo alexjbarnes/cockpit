@@ -497,7 +497,7 @@ describe("PtyRuntime interactive user send (sendUserText)", () => {
     }
     // The interrupt's own Esc plus one per bounded pass, then it stops.
     expect(ptySessionMock.sendKey).toHaveBeenCalledTimes(4);
-    expect(systemTexts(onEvents)).toContainEqual(expect.stringContaining("has to be answered in the terminal"));
+    expect(systemTexts(onEvents)).toContainEqual(expect.stringContaining("has to be answered in the Claude TUI tab"));
     logSpy.mockRestore();
   });
 });

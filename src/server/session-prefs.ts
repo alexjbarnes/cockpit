@@ -9,8 +9,12 @@ import type { InitData, ModelSlots, SandboxConfig, SessionNotifications, Session
 export type SessionRuntime = "stream" | "pty";
 
 export interface PersistedTab {
-  type: "file" | "diff" | "changes";
+  type: "file" | "diff" | "changes" | "terminal" | "plan";
   filePath?: string;
+  terminalId?: string;
+  label?: string;
+  /** A terminal tab attached to the session's own Claude TUI, not a shell. */
+  sessionTui?: boolean;
 }
 
 export interface SessionPrefs {
@@ -43,6 +47,12 @@ export interface SessionPrefs {
    *  pointed there instead of falling back to the original checkout. Null or
    *  absent means the session is in its original directory. */
   worktreeCwd?: string | null;
+  /** Hibernated: the CLI was stopped to free memory and the next message
+   *  resumes it. Persisted so the state survives a server restart. */
+  sleeping?: boolean;
+  /** The user stopped the turn themselves (Esc/Stop). Persisted so a server
+   *  restart does not mistake it for a crash and auto-continue the turn. */
+  manualStop?: boolean;
 }
 
 function prefsDir(): string {

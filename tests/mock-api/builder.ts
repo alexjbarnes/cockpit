@@ -246,12 +246,12 @@ export function askUserQuestionResponse(questions: MockQuestion[], opts: Respons
   return events;
 }
 
-export function errorResponse(status: number, message: string): SSEScriptEvent[] {
+export function errorResponse(status: number, message: string, headers?: Record<string, string>): SSEScriptEvent[] {
   // Non-streaming error response (server returns JSON error, not SSE)
   return [
     {
       event: "__error__",
-      data: { status, body: { error: { type: "api_error", message } } },
+      data: { status, body: { error: { type: "api_error", message } }, ...(headers ? { headers } : {}) },
     },
   ];
 }

@@ -44,6 +44,11 @@ export interface PermissionAction {
   permissionSuggestions?: Record<string, unknown>[];
   /** See ParsedEvent.interactiveOnly: must reach a human, never auto-approve. */
   interactiveOnly?: boolean;
+  /** The subagent that raised the request, carried through every branch that
+   *  stores one so the card, banner and push can name it. */
+  agentId?: string;
+  agentType?: string;
+  agentDescription?: string;
 }
 
 const READ_ONLY_BASH_COMMANDS = new Set([
@@ -437,6 +442,9 @@ export function processEvents(
           rawToolInput: event.rawToolInput,
           permissionSuggestions: event.permissionSuggestions,
           interactiveOnly: true,
+          agentId: event.agentId,
+          agentType: event.agentType,
+          agentDescription: event.agentDescription,
         });
         result.emit.push(event);
         result.snapshot = buildSnapshot(state);
@@ -459,6 +467,9 @@ export function processEvents(
           toolInput: event.toolInput,
           rawToolInput: event.rawToolInput,
           permissionSuggestions: event.permissionSuggestions,
+          agentId: event.agentId,
+          agentType: event.agentType,
+          agentDescription: event.agentDescription,
         });
         result.emit.push(event);
         result.snapshot = buildSnapshot(state);
@@ -503,6 +514,9 @@ export function processEvents(
         rawToolInput: event.rawToolInput,
         permissionSuggestions: event.permissionSuggestions,
         interactiveOnly: event.interactiveOnly,
+        agentId: event.agentId,
+        agentType: event.agentType,
+        agentDescription: event.agentDescription,
       });
     }
 

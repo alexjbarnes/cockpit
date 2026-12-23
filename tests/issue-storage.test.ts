@@ -12,8 +12,11 @@ import type { IssueStatusChangeEvent } from "@/server/issue-events";
 import { onIssueStatusChange } from "@/server/issue-events";
 import {
   addIssueAttachment,
+  addIssueAttachments,
   addIssueComment,
+  addIssueQuestions,
   allowedStatusesFor,
+  answerIssueQuestions,
   applyIssueUpdate,
   applyProjectUpdate,
   buildIssue,
@@ -366,6 +369,23 @@ describe("buildIssue", () => {
   it("defaults description to an empty string when omitted", () => {
     const p = makeProject("CK");
     expect(buildIssue({ projectId: p.id, title: "t" }, USER).description).toBe("");
+  });
+
+  it("starts at a chosen status on the project's board", () => {
+    const p = makeProject("CK");
+    expect(buildIssue({ projectId: p.id, title: "t", status: "Refine Ready" }, USER).status).toBe("Refine Ready");
+  });
+
+  it("refuses a status the project does not have, without allocating a key", () => {
+    const p = makeProject("CK");
+    expect(() => buildIssue({ projectId: p.id, title: "t", status: "Nope" }, USER)).toThrow(/status/i);
+    expect(getProject(p.id)?.nextNumber).toBe(1);
+  });
+
+  it("refuses a built-in status the project hides", () => {
+    const p = makeProject("CK", { disabledStatuses: ["Backlog"] });
+    expect(() => buildIssue({ projectId: p.id, title: "t", status: "Backlog" }, USER)).toThrow(/not on Project CK's board/);
+    expect(getProject(p.id)?.nextNumber).toBe(1);
   });
 
   it("throws for an unknown project and does not allocate a key", () => {
@@ -885,6 +905,107 @@ describe("addIssueComment / addIssueAttachment", () => {
   });
 });
 
+describe("addIssueQuestions / answerIssueQuestions", () => {
+  const QUESTIONS = [
+    {
+      question: "Which database?",
+      header: "Storage",
+      options: [
+        { label: "SQLite", description: "One file" },
+        { label: "Postgres", description: "A server" },
+      ],
+    },
+    {
+      question: "Ship it now?",
+      options: [{ label: "Yes" }, { label: "No" }],
+    },
+  ];
+
+  function issueWithQuestions(actor: IssueActor = { kind: "assistant" }) {
+    const p = makeProject("CK");
+    const issue = buildIssue({ projectId: p.id, title: "t" }, USER);
+    return addIssueQuestions(issue, "Some decisions:", QUESTIONS, actor);
+  }
+
+  it("appends a question comment with a questions_asked activity entry, trimmed", () => {
+    const actor: IssueActor = { kind: "assistant" };
+    const updated = issueWithQuestions(actor);
+    const comment = updated.comments[0];
+    expect(comment).toMatchObject({ body: "Some decisions:", author: actor });
+    expect(comment.questions).toEqual([
+      {
+        question: "Which database?",
+        header: "Storage",
+        options: [
+          { label: "SQLite", description: "One file" },
+          { label: "Postgres", description: "A server" },
+        ],
+      },
+      { question: "Ship it now?", options: [{ label: "Yes" }, { label: "No" }] },
+    ]);
+    expect(updated.activity.at(-1)).toMatchObject({ kind: "questions_asked", actor });
+    expect(updated.comments[0].answers).toBeUndefined();
+  });
+
+  it("leaves the original issue untouched", () => {
+    const p = makeProject("CK");
+    const issue = buildIssue({ projectId: p.id, title: "t" }, USER);
+    addIssueQuestions(issue, "", QUESTIONS, { kind: "user" });
+    expect(issue.comments).toHaveLength(0);
+  });
+
+  it("rejects a question set the card could not draw", () => {
+    const p = makeProject("CK");
+    const issue = buildIssue({ projectId: p.id, title: "t" }, USER);
+    const bad: Array<[string, unknown]> = [
+      ["no questions", []],
+      ["blank text", [{ question: "  ", options: [{ label: "a" }, { label: "b" }] }]],
+      ["one option", [{ question: "q", options: [{ label: "a" }] }]],
+      ["five options", [{ question: "q", options: ["a", "b", "c", "d", "e"].map((label) => ({ label })) }]],
+      ["blank label", [{ question: "q", options: [{ label: "a" }, { label: " " }] }]],
+      ["duplicate", [QUESTIONS[1], QUESTIONS[1]]],
+      ["null question", [null]],
+    ];
+    for (const [name, questions] of bad) {
+      expect(() => addIssueQuestions(issue, "", questions as never, { kind: "user" }), name).toThrow();
+    }
+  });
+
+  it("records every answer by question text and answers in a questions_answered activity entry", () => {
+    const answeredBy: IssueActor = { kind: "user" };
+    const asked = issueWithQuestions();
+    const commentId = asked.comments[0].id;
+
+    const answered = answerIssueQuestions(asked, commentId, { "Which database?": "SQLite", "Ship it now?": " Yes " }, answeredBy);
+
+    expect(answered.comments[0].answers).toEqual({ "Which database?": "SQLite", "Ship it now?": "Yes" });
+    expect(answered.comments[0].answeredAt).toBeTypeOf("number");
+    expect(answered.comments[0].questions).toHaveLength(2);
+    expect(answered.activity.at(-1)).toMatchObject({ kind: "questions_answered", actor: answeredBy });
+    expect(asked.comments[0].answers).toBeUndefined();
+  });
+
+  it("rejects an unknown comment, a plain comment, a partial set, a blank answer and a second save", () => {
+    const asked = issueWithQuestions();
+    const commentId = asked.comments[0].id;
+    const plain = addIssueComment(asked, "just a note", { kind: "user" });
+
+    expect(() => answerIssueQuestions(asked, "nope", { "Which database?": "SQLite" }, { kind: "user" })).toThrow(/no questions/i);
+    expect(() => answerIssueQuestions(plain, plain.comments.at(-1)?.id ?? "", {}, { kind: "user" })).toThrow(/no questions/i);
+    expect(() => answerIssueQuestions(asked, commentId, { "Which database?": "SQLite" }, { kind: "user" })).toThrow(
+      /Answer required for: Ship it now\?/,
+    );
+    expect(() => answerIssueQuestions(asked, commentId, { "Which database?": "   ", "Ship it now?": "Yes" }, { kind: "user" })).toThrow(
+      /Answer required for: Which database\?/,
+    );
+
+    const once = answerIssueQuestions(asked, commentId, { "Which database?": "SQLite", "Ship it now?": "Yes" }, { kind: "user" });
+    expect(() => answerIssueQuestions(once, commentId, { "Which database?": "Postgres", "Ship it now?": "No" }, { kind: "user" })).toThrow(
+      /already been answered/i,
+    );
+  });
+});
+
 describe("IssueActor kinds round-trip through storage", () => {
   it("persists and reloads all four actor kinds (assistant/job/session/user) faithfully", () => {
     const p = makeProject("CK");
@@ -904,6 +1025,46 @@ describe("IssueActor kinds round-trip through storage", () => {
     const reloaded = getIssue(issue.key);
     expect(reloaded?.comments.map((c) => c.author)).toEqual(actors.slice(1));
     expect(reloaded?.activity[0].actor).toEqual(actors[0]);
+  });
+});
+
+describe("addIssueAttachments", () => {
+  it("adds them all, with one activity entry for the call", () => {
+    const project = buildProject({ name: "Batch", prefix: "BAT" });
+    saveProject(project);
+    const issue = buildIssue({ projectId: project.id, title: "batch" }, { kind: "user" });
+    const updated = addIssueAttachments(
+      issue,
+      [
+        { title: "A", url: "/a.png" },
+        { title: "B", url: "/b.png" },
+      ],
+      { kind: "user" },
+    );
+    expect(updated.attachments.map((a) => a.title)).toEqual(["A", "B"]);
+    expect(updated.activity.filter((a) => a.kind === "attachment_added")).toHaveLength(1);
+  });
+
+  it("changes nothing for an empty list", () => {
+    const project = buildProject({ name: "Batch empty", prefix: "BTE" });
+    saveProject(project);
+    const issue = buildIssue({ projectId: project.id, title: "batch" }, { kind: "user" });
+    expect(addIssueAttachments(issue, [], { kind: "user" })).toBe(issue);
+  });
+
+  it("marks an inline attachment, so the page shows it where it was written", () => {
+    const project = buildProject({ name: "Batch inline", prefix: "BTI" });
+    saveProject(project);
+    const issue = buildIssue({ projectId: project.id, title: "batch" }, { kind: "user" });
+    const updated = addIssueAttachments(
+      issue,
+      [
+        { title: "in a comment", url: "/a.png", inline: true },
+        { title: "a file", url: "/b.pdf" },
+      ],
+      { kind: "user" },
+    );
+    expect(updated.attachments.map((a) => a.inline)).toEqual([true, undefined]);
   });
 });
 
@@ -1011,6 +1172,15 @@ describe("per-project status config", () => {
   it("buildProject validates custom statuses: non-empty, unique, no built-in collision, trimmed", () => {
     expect(() => buildProject({ name: "x", prefix: "CK", customStatuses: [{ name: "  " }] })).toThrow(/non-empty/);
     expect(() => buildProject({ name: "x", prefix: "CK", customStatuses: [{ name: "Backlog" }] })).toThrow(/collides/);
+    const future = buildProject({ name: "x", prefix: "CK", customStatuses: [{ name: "Future", active: false }] });
+    expect(future.customStatuses).toEqual([{ name: "Future", active: false }]);
+    // Active is the default, so it is not stored.
+    expect(buildProject({ name: "x", prefix: "CK", customStatuses: [{ name: "Blocked", active: true }] }).customStatuses).toEqual([
+      { name: "Blocked" },
+    ]);
+    expect(() =>
+      buildProject({ name: "x", prefix: "CK", customStatuses: [{ name: "Future", active: "no" as unknown as boolean }] }),
+    ).toThrow(/true or false/);
     expect(() => buildProject({ name: "x", prefix: "CK", customStatuses: [{ name: "Blocked" }, { name: "blocked" }] })).toThrow(
       /duplicate/i,
     );

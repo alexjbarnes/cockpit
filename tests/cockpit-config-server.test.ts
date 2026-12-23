@@ -8,18 +8,22 @@ process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), "claude-test-"));
 
 vi.mock("@/server/singleton", () => ({
   getJobScheduler: vi.fn(),
+  // update_settings wakes the workflow engine; there is none in these tests.
+  getWorkflowEngine: vi.fn(() => null),
   // mcp-discovery's runtime-servers source; get_job_options reaches it.
   getSessionManager: vi.fn(() => ({ getKnownMcpServers: () => ["runtime-seen-server"] })),
 }));
 
 import { setDefaults } from "@/server/defaults";
 import { getInboxMessages } from "@/server/inbox";
-import { buildProject, getProject, saveProject } from "@/server/issue-storage";
+import { answerIssueQuestions, buildProject, getIssue, getProject, loadProjects, saveIssue, saveProject } from "@/server/issue-storage";
 import { saveRun } from "@/server/job-storage";
 import { CockpitMcpServer } from "@/server/mcp/cockpit-config-server";
-import { registerAuthToken, registerRunContext, registerSessionContext } from "@/server/mcp/run-context";
+import { registerAuthToken, registerRunContext, registerSessionContext, registerWorkflowRunContext } from "@/server/mcp/run-context";
 import { setNotificationSettings } from "@/server/notification-settings";
 import { getJobScheduler } from "@/server/singleton";
+import { setProjectWorkflow, workflowForProject } from "@/server/workflow-storage";
+import type { Project } from "@/types";
 import { ISSUE_STATUSES } from "@/types";
 
 const HOST = "127.0.0.1";
@@ -180,7 +184,13 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       "reorder_issue",
       "reorder_issue_statuses",
       "add_issue_comment",
+      "add_issue_questions",
       "add_issue_attachment",
+      "set_issue_plan",
+      "get_issue_plan",
+      "list_workflows",
+      "get_workflow",
+      "update_workflow",
     ]) {
       expect(names).toContain(name);
     }
@@ -736,7 +746,10 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         "reorder_issue",
         "reorder_issue_statuses",
         "add_issue_comment",
+        "add_issue_questions",
         "add_issue_attachment",
+        "set_issue_plan",
+        "get_issue_plan",
       ]);
 
       const adminList = await mcpPost({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} });
@@ -788,7 +801,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           params: { name, arguments: { title: "t", body: "b" } },
         });
         const text = (res.body as { result?: { content: { text: string }[] } })?.result?.content?.[0]?.text ?? "";
-        expect(JSON.parse(text).error).toBe(`${name} is only available to: job, session`);
+        expect(JSON.parse(text).error).toBe(`${name} is only available to: job, session, workflow`);
       }
     });
   });
@@ -842,7 +855,18 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         "reorder_issue",
         "reorder_issue_statuses",
         "add_issue_comment",
+        "add_issue_questions",
         "add_issue_attachment",
+        "set_issue_plan",
+        "get_issue_plan",
+        "list_workflows",
+        "get_workflow",
+        "update_workflow",
+        "delete_workflow",
+        "list_reusable_workflows",
+        "get_reusable_workflow",
+        "update_reusable_workflow",
+        "delete_reusable_workflow",
       ]);
     });
 
@@ -1621,7 +1645,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
     });
 
     describe("create_issue", () => {
-      it("assigns the key and starts every issue at Backlog, never honouring a caller-supplied key/id/status/activity", async () => {
+      it("assigns the key and starts at Backlog, never honouring a caller-supplied key/id/activity", async () => {
         const result = (await callToolParsed("create_issue", {
           project: "ISSA",
           title: "First bug",
@@ -1631,7 +1655,6 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           // issue-storage.ts), so a caller has no way to make these stick.
           key: "ISSA-999",
           id: "fake-uuid",
-          status: "Done",
           createdAt: 1,
           activity: [{ id: "x", createdAt: 1, actor: { kind: "user" }, kind: "created" }],
         })) as {
@@ -1650,6 +1673,38 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(result.created.activity).toHaveLength(1);
         expect(result.created.activity[0].kind).toBe("created");
         expect(result.created.activity[0].actor).toEqual({ kind: "assistant" });
+      });
+
+      it("stores title, description and comment text literally, with no HTML escaping", async () => {
+        const result = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Onboard Spiller & Tait <beta>",
+          description: "A & B < C",
+        })) as { created: { key: string; title: string; description: string } };
+        expect(result.created.title).toBe("Onboard Spiller & Tait <beta>");
+        expect(result.created.description).toBe("A & B < C");
+
+        const commented = (await callToolParsed("add_issue_comment", {
+          key: result.created.key,
+          body: "x & y <z>",
+        })) as { added: { body: string } };
+        expect(commented.added.body).toBe("x & y <z>");
+      });
+
+      it("can start at a status the project has, and refuses one it does not", async () => {
+        const started = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Ready to refine",
+          status: "Refine Ready",
+        })) as { created: { status: string } };
+        expect(started.created.status).toBe("Refine Ready");
+
+        const refused = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Not a real column",
+          status: "Nope",
+        })) as { error: string };
+        expect(refused.error).toMatch(/status/i);
       });
 
       it("accepts a project by its uuid id as well as its prefix", async () => {
@@ -2004,6 +2059,77 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(result.issue.comments).toHaveLength(1);
       });
 
+      it("shows a picture named by its file in the comment, and gives an agent the stored file back", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Picture comment test" })) as {
+          created: { key: string };
+        };
+        const key = created.created.key;
+        const src = join(process.env.COCKPIT_CONFIG_DIR as string, "comment-shot.png");
+        writeFileSync(src, "png bytes");
+
+        const result = (await callToolParsed("add_issue_comment", { key, body: `Done.\n\n![Phone width](${src})` })) as {
+          added: { body: string };
+          issue: { attachments: Array<{ id: string; url: string; title: string; inline?: boolean }>; activity: Array<{ kind: string }> };
+        };
+        const [attachment] = result.issue.attachments;
+        expect(attachment).toMatchObject({ title: "Phone width", inline: true });
+        expect(result.added.body).toBe(`Done.\n\n![Phone width](/api/issues/${key}/attachments/${attachment.id})`);
+        expect(result.issue.activity.map((a) => a.kind)).toEqual(["created", "commented"]);
+        rmSync(src);
+        expect(readFileSync(attachment.url, "utf-8")).toBe("png bytes");
+
+        const read = (await callToolParsed("get_issue", { key })) as { comments: Array<{ body: string }> };
+        expect(read.comments[0].body).toBe(`Done.\n\n![Phone width](${attachment.url})`);
+      });
+
+      it("refuses a comment whose picture is missing, and adds nothing", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Missing picture test" })) as {
+          created: { key: string };
+        };
+        const key = created.created.key;
+        const result = (await callToolParsed("add_issue_comment", { key, body: "![x](/tmp/cockpit-no-such-shot.png)" })) as {
+          error: string;
+        };
+        expect(result.error).toContain("does not exist");
+        const read = (await callToolParsed("get_issue", { key })) as { comments: unknown[]; attachments: unknown[] };
+        expect(read.comments).toHaveLength(0);
+        expect(read.attachments).toHaveLength(0);
+      });
+
+      it("keeps a plan's pictures, reads them back as files, and makes no new version of the same plan", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Picture plan test" })) as {
+          created: { key: string };
+        };
+        const key = created.created.key;
+        const a = join(process.env.COCKPIT_CONFIG_DIR as string, "option-a.png");
+        const b = join(process.env.COCKPIT_CONFIG_DIR as string, "option-b.png");
+        writeFileSync(a, "design a");
+        writeFileSync(b, "design b");
+        const content = `# Picture plan\n\n![Option A](${a})\n\n![Option B](${b})`;
+
+        const first = (await callToolParsed("set_issue_plan", { key, content })) as { written: { version: number } };
+        expect(first.written.version).toBe(1);
+
+        const issue = (await callToolParsed("get_issue", { key })) as {
+          attachments: Array<{ id: string; url: string; inline?: boolean }>;
+          plan: { content: string };
+        };
+        expect(issue.attachments).toHaveLength(2);
+        expect(issue.attachments.every((x) => x.inline)).toBe(true);
+        const forAgent = `# Picture plan\n\n![Option A](${issue.attachments[0].url})\n\n![Option B](${issue.attachments[1].url})`;
+        expect(issue.plan.content).toBe(forAgent);
+        const plan = (await callToolParsed("get_issue_plan", { key })) as { plan: { content: string } };
+        expect(plan.plan.content).toBe(forAgent);
+
+        // The same files again, and the text as it was read back: both are the
+        // plan already stored.
+        for (const again of [content, forAgent]) {
+          const repeat = (await callToolParsed("set_issue_plan", { key, content: again })) as { unchanged: { version: number } };
+          expect(repeat.unchanged.version).toBe(1);
+        }
+        expect(((await callToolParsed("get_issue", { key })) as { attachments: unknown[] }).attachments).toHaveLength(2);
+      });
+
       it("refuses an empty body", async () => {
         const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Empty comment test" })) as {
           created: { key: string };
@@ -2020,6 +2146,455 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       it("requires a key and a body", async () => {
         const result = (await callToolParsed("add_issue_comment", {})) as { error: string };
         expect(result.error).toContain("required");
+      });
+    });
+
+    describe("add_issue_questions", () => {
+      const QUESTIONS = [
+        {
+          question: "Which database?",
+          header: "Storage",
+          options: [
+            { label: "SQLite", description: "One file" },
+            { label: "Postgres", description: "A server" },
+          ],
+        },
+        { question: "Ship it now?", options: [{ label: "Yes" }, { label: "No" }] },
+      ];
+
+      it("stores the questions on a comment attributed to the token, and an agent reads the answers back", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Questions test" })) as {
+          created: { key: string };
+        };
+        const key = created.created.key;
+
+        const result = (await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_questions", {
+          key,
+          body: "Some decisions:",
+          questions: QUESTIONS,
+        })) as {
+          added: { body: string; questions: unknown[]; author: unknown };
+          issue: { comments: unknown[]; activity: Array<{ kind: string }> };
+        };
+        expect(result.added.body).toBe("Some decisions:");
+        expect(result.added.questions).toEqual(QUESTIONS);
+        expect(result.added.author).toEqual({ kind: "job", jobId: "job-issues-1", jobName: "Issue Job", runId: "run-issues-1" });
+        expect(result.issue.activity.map((a) => a.kind)).toEqual(["created", "questions_asked"]);
+
+        // The reader answers through the UI; the agent sees it with get_issue.
+        const asked = getIssue(key);
+        expect(asked).toBeDefined();
+        const commentId = asked?.comments[0].id as string;
+        saveIssue(
+          answerIssueQuestions(
+            asked as NonNullable<typeof asked>,
+            commentId,
+            { "Which database?": "SQLite", "Ship it now?": "Yes" },
+            { kind: "user" },
+          ),
+        );
+        const read = (await callToolParsed("get_issue", { key })) as {
+          comments: Array<{ answers?: Record<string, string>; answeredAt?: number }>;
+          activity: Array<{ kind: string }>;
+        };
+        expect(read.comments[0].answers).toEqual({ "Which database?": "SQLite", "Ship it now?": "Yes" });
+        expect(read.comments[0].answeredAt).toBeTypeOf("number");
+        expect(read.activity.map((a) => a.kind)).toEqual(["created", "questions_asked", "questions_answered"]);
+      });
+
+      it("requires a key and a non-empty question set", async () => {
+        const missingKey = (await callToolParsed("add_issue_questions", { questions: QUESTIONS })) as { error: string };
+        expect(missingKey.error).toContain("key is required");
+
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Bad questions test" })) as {
+          created: { key: string };
+        };
+        const empty = (await callToolParsed("add_issue_questions", { key: created.created.key, questions: [] })) as { error: string };
+        expect(empty.error).toContain("non-empty");
+
+        const oneOption = (await callToolParsed("add_issue_questions", {
+          key: created.created.key,
+          questions: [{ question: "Which?", options: [{ label: "Only" }] }],
+        })) as { error: string };
+        expect(oneOption.error).toContain("at least two options");
+      });
+
+      it("errors for an unknown key", async () => {
+        const result = (await callToolParsed("add_issue_questions", { key: "NOPE-1", questions: QUESTIONS })) as { error: string };
+        expect(result.error).toContain("not found");
+      });
+    });
+
+    describe("a workflow's run", () => {
+      const STAGE_TOKEN = "stage-token-for-issues";
+      let own: string;
+      let other: string;
+      let projectId: string;
+
+      beforeAll(async () => {
+        const issa = loadProjects().find((p) => p.prefix === "ISSA") as Project;
+        projectId = issa.id;
+        setProjectWorkflow(issa, {
+          statuses: {
+            Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review", "Needs Detail"] },
+          },
+        });
+        own = ((await callToolParsed("create_issue", { project: "ISSA", title: "The stage's issue" })) as { created: { key: string } })
+          .created.key;
+        other = ((await callToolParsed("create_issue", { project: "ISSA", title: "Somebody else's" })) as { created: { key: string } })
+          .created.key;
+        await callToolParsed("update_issue", { key: own, status: "Refining" });
+        registerWorkflowRunContext(STAGE_TOKEN, {
+          projectId,
+          workStatus: "Refining",
+          skill: "plan-issue",
+          runId: "stage-run-1",
+          issueKey: own,
+          sessionId: "stage-session-1",
+          notifyProviders: ["phone"],
+        });
+      });
+
+      it("is offered the issue and plan tools, and none that manage jobs, projects or a board's order", async () => {
+        const list = await mcpPost({ jsonrpc: "2.0", id: 71, method: "tools/list", params: {} }, STAGE_TOKEN);
+        const tools = ((list.body as { result?: { tools: { name: string }[] } })?.result?.tools ?? []).map((t) => t.name);
+        expect(tools).toEqual([
+          "add_inbox_message",
+          "list_notify_targets",
+          "list_projects",
+          "list_issues",
+          "get_issue",
+          "create_issue",
+          "update_issue",
+          "add_issue_comment",
+          "add_issue_questions",
+          "add_issue_attachment",
+          "set_issue_plan",
+          "get_issue_plan",
+        ]);
+        for (const refused of ["create_job", "create_project", "reorder_issue", "reorder_issue_statuses", "update_settings"]) {
+          const result = (await callToolAsParsed(STAGE_TOKEN, refused, {})) as { error: string };
+          expect(result.error, refused).toMatch(/only available to/);
+        }
+      });
+
+      it("writes as the skill it runs, with a link back to its session", async () => {
+        const commented = (await callToolAsParsed(STAGE_TOKEN, "add_issue_comment", { key: own, body: "Looked into it." })) as {
+          added: { author: unknown };
+        };
+        expect(commented.added.author).toEqual({
+          kind: "workflow",
+          workStatus: "Refining",
+          skill: "plan-issue",
+          runId: "stage-run-1",
+          sessionId: "stage-session-1",
+        });
+        const planned = (await callToolAsParsed(STAGE_TOKEN, "set_issue_plan", { key: own, content: "# The stage's issue\n\nDo it." })) as {
+          written: { version: number };
+        };
+        expect(planned.written.version).toBe(1);
+      });
+
+      it("can move its own issue only where its workflow says, and is told where that is", async () => {
+        const refused = (await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: own, status: "Done" })) as { error: string };
+        expect(refused.error).toContain("cannot move");
+        expect(refused.error).toContain('It can move it to: "Plan Review", "Needs Detail".');
+        expect(((await callToolParsed("get_issue", { key: own })) as { status: string }).status).toBe("Refining");
+
+        // Other fields are its to change, and a status it already has is no move.
+        const titled = (await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: own, title: "Retitled", status: "Refining" })) as {
+          after: { title: string; status: string };
+        };
+        expect(titled.after).toMatchObject({ title: "Retitled", status: "Refining" });
+
+        const moved = (await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: own, status: "Plan Review" })) as {
+          after: { status: string; activity: { actor: { kind: string } }[] };
+        };
+        expect(moved.after.status).toBe("Plan Review");
+        expect(moved.after.activity.at(-1)?.actor.kind).toBe("workflow");
+      });
+
+      it("cannot move any other issue, though it can comment on one", async () => {
+        const refused = (await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: other, status: "Done" })) as { error: string };
+        expect(refused.error).toContain(`can only change that issue's status`);
+        expect(((await callToolParsed("get_issue", { key: other })) as { status: string }).status).toBe("Backlog");
+        const commented = (await callToolAsParsed(STAGE_TOKEN, "add_issue_comment", { key: other, body: "Related." })) as {
+          added: unknown;
+        };
+        expect(commented.added).toBeTruthy();
+      });
+
+      it("has nothing to move to when no agent works in its status any more", async () => {
+        registerWorkflowRunContext("stage-token-orphan", {
+          projectId,
+          workStatus: "Gone",
+          skill: "gone",
+          runId: "r",
+          issueKey: other,
+          sessionId: "s",
+        });
+        const refused = (await callToolAsParsed("stage-token-orphan", "update_issue", { key: other, status: "Done" })) as { error: string };
+        expect(refused.error).toContain("It can move it to: nothing.");
+      });
+
+      it("reports to the inbox as itself, with its rule's own targets", async () => {
+        const result = (await callToolAsParsed(STAGE_TOKEN, "add_inbox_message", { title: "Stage report", body: "All planned." })) as {
+          id?: string;
+        };
+        expect(result).toBeTruthy();
+        const message = getInboxMessages().find((m) => m.title === "Stage report");
+        expect(message).toMatchObject({ sessionId: "stage-session-1", sessionName: `${own} plan-issue` });
+        expect(message?.jobId).toBeUndefined();
+      });
+
+      it("does not push when its status names no targets, even with a provider enabled", async () => {
+        setNotificationSettings({
+          providers: [
+            { id: "stage-live", type: "ntfy", name: "Stage Ntfy", enabled: true, config: { serverUrl: "http://127.0.0.1:1", topic: "t" } },
+          ],
+        });
+        registerWorkflowRunContext("stage-token-quiet", {
+          projectId,
+          workStatus: "Refining",
+          skill: "plan-issue",
+          runId: "quiet-run",
+          issueKey: other,
+          sessionId: "quiet-session",
+        });
+        const out = (await callToolAsParsed("stage-token-quiet", "add_inbox_message", { title: "Quiet stage", body: "b" })) as {
+          notified?: string[];
+        };
+        expect(out.notified).toEqual([]);
+        setNotificationSettings({ providers: [] });
+      });
+    });
+
+    describe("workflows", () => {
+      const rover = () => loadProjects().find((p) => p.prefix === "ISSB") as Project;
+
+      it("are built from nothing, read back and changed by the assistant or a session", async () => {
+        const before = (await callToolParsed("list_workflows")) as { project: string; hasWorkflow: boolean }[];
+        expect(before.find((w) => w.project === "ISSB")).toMatchObject({ name: "Rover", hasWorkflow: false });
+        const empty = (await callToolAsParsed(ISSUE_SESSION_TOKEN, "get_workflow", { project: "ISSB" })) as {
+          workflow: unknown;
+          statuses: string[];
+          skills: unknown[];
+          problems: string[];
+        };
+        expect(empty.workflow).toBeNull();
+        expect(empty.statuses.slice(0, 3)).toEqual(["Backlog", "Needs Detail", "Refine Ready"]);
+        expect(empty.skills).toEqual([]);
+        expect(empty.problems[0]).toContain("no repo path");
+
+        // A session sets the whole thing up, with a status the project does not have yet.
+        const made = (await callToolAsParsed(ISSUE_SESSION_TOKEN, "update_workflow", {
+          project: "issb",
+          maxParallel: 4,
+          statuses: {
+            Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"], model: "opus" },
+            "Plan Review": {
+              kind: "human",
+              review: "plan",
+              next: [
+                { status: "Implementation Ready", label: "Approve", role: "approve" },
+                { status: "Refine Ready", label: "Send back", role: "sendBack" },
+              ],
+            },
+            "Implementation Ready": { kind: "agent", skill: "implement-issue", next: ["Validation"] },
+          },
+          // Not a field of a workflow: it must not be stored.
+          createdAt: 1,
+        })) as {
+          workflow: {
+            enabled: boolean;
+            maxParallel: number;
+            createdAt: number;
+            statuses: Record<string, { skill?: string; permission?: string }>;
+          };
+          addedStatuses: string[];
+        };
+        expect(made.workflow).toMatchObject({ enabled: true, maxParallel: 4 });
+        expect(made.workflow.createdAt).not.toBe(1);
+        expect(made.workflow.statuses.Refining).toMatchObject({ skill: "plan-issue", model: "opus", permission: "bypass" });
+        expect(made.addedStatuses).toEqual(["Validation"]);
+        expect(rover().customStatuses).toEqual([{ name: "Validation" }]);
+
+        const listed = (await callToolParsed("list_workflows")) as { project: string; statuses?: Record<string, string> }[];
+        expect(listed.find((w) => w.project === "ISSB")?.statuses).toEqual({
+          Refining: "agent runs plan-issue, then Plan Review",
+          "Plan Review": "waits for the user (plan review)",
+          "Implementation Ready": "agent runs implement-issue, then Validation",
+        });
+
+        // Only what is named changes; null clears a status.
+        const changed = (await callToolParsed("update_workflow", {
+          project: "ISSB",
+          enabled: false,
+          statuses: { "Implementation Ready": null },
+        })) as { workflow: { enabled: boolean; statuses: Record<string, unknown> } };
+        expect(changed.workflow.enabled).toBe(false);
+        expect(Object.keys(changed.workflow.statuses)).toEqual(["Refining", "Plan Review"]);
+
+        const replaced = (await callToolParsed("update_workflow", {
+          project: "ISSB",
+          replace: true,
+          statuses: { "Code Review": { kind: "human", next: ["Accepted"] } },
+        })) as { workflow: { statuses: Record<string, unknown> } };
+        expect(Object.keys(replaced.workflow.statuses)).toEqual(["Code Review"]);
+      });
+
+      it("refuse what is not a workflow, and a project that is not there", async () => {
+        const refused = (await callToolParsed("update_workflow", {
+          project: "ISSB",
+          statuses: { Refining: { kind: "agent", skill: "plan-issue", next: [] } },
+        })) as { error: string };
+        expect(refused.error).toMatch(/at least one status/);
+        for (const name of ["get_workflow", "update_workflow", "delete_workflow"]) {
+          expect(((await callToolParsed(name, { project: "NOPE" })) as { error: string }).error, name).toMatch(/Project not found: NOPE/);
+          expect(((await callToolParsed(name, {})) as { error: string }).error, name).toMatch(/Project not found/);
+        }
+      });
+
+      it("are removed, and are never a job's to change", async () => {
+        const denied = (await callToolAsParsed(ISSUE_JOB_TOKEN, "update_workflow", { project: "ISSB", enabled: true })) as {
+          error: string;
+        };
+        expect(denied.error).toBe("update_workflow is only available to: assistant, session");
+        const gone = (await callToolAsParsed(ISSUE_JOB_TOKEN, "delete_workflow", { project: "ISSB" })) as { error: string };
+        expect(gone.error).toBe("delete_workflow is only available to: assistant, session");
+
+        expect(await callToolParsed("delete_workflow", { project: "ISSB" })).toEqual({ deleted: true });
+        expect(workflowForProject(rover())).toBeUndefined();
+        expect(await callToolParsed("delete_workflow", { project: "ISSB" })).toEqual({ deleted: false });
+      });
+
+      it("has reusable workflows a project can select, read and leave", async () => {
+        const created = (await callToolParsed("update_reusable_workflow", {
+          name: "Frontend",
+          maxParallel: 3,
+          statuses: {
+            Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"] },
+          },
+        })) as { workflow: { id: string; name: string } };
+        const reusableId = created.workflow.id;
+        expect(created.workflow.name).toBe("Frontend");
+
+        const listed = (await callToolParsed("list_reusable_workflows")) as { id: string; name: string; usedBy: string[] }[];
+        expect(listed.find((w) => w.id === reusableId)).toMatchObject({ name: "Frontend", usedBy: [] });
+
+        const read = (await callToolParsed("get_reusable_workflow", { reusable: "frontend" })) as {
+          workflow: { id: string };
+          usedBy: unknown[];
+          statuses: string[];
+        };
+        expect(read.workflow.id).toBe(reusableId);
+        expect(read.usedBy).toEqual([]);
+        expect(read.statuses).toContain("Refining");
+
+        const selected = (await callToolParsed("update_workflow", { project: "ISSB", reusable: "Frontend" })) as {
+          source: { kind: string; name?: string };
+        };
+        expect(selected.source).toMatchObject({ kind: "reusable", name: "Frontend" });
+
+        const rows = (await callToolParsed("list_workflows")) as { project: string; source: { kind: string; name?: string } }[];
+        expect(rows.find((row) => row.project === "ISSB")?.source).toMatchObject({ kind: "reusable", name: "Frontend" });
+
+        const refusedRules = (await callToolParsed("update_workflow", {
+          project: "ISSB",
+          statuses: { "Plan Review": { kind: "human", next: ["Accepted"] } },
+        })) as { error: string };
+        expect(refusedRules.error).toContain("update_reusable_workflow");
+
+        const refusedDelete = (await callToolParsed("delete_reusable_workflow", { reusable: "Frontend" })) as { error: string };
+        expect(refusedDelete.error).toContain("Rover");
+
+        const detached = (await callToolParsed("update_workflow", { project: "ISSB", reusable: null })) as {
+          source: { kind: string };
+        };
+        expect(detached.source.kind).not.toBe("reusable");
+        expect(await callToolParsed("delete_reusable_workflow", { reusable: "Frontend" })).toEqual({ deleted: true });
+      });
+
+      it("keeps the reusable tools away from jobs", async () => {
+        for (const name of ["list_reusable_workflows", "get_reusable_workflow", "update_reusable_workflow", "delete_reusable_workflow"]) {
+          const denied = (await callToolAsParsed(ISSUE_JOB_TOKEN, name, { reusable: "Frontend" })) as { error: string };
+          expect(denied.error, name).toBe(`${name} is only available to: assistant, session`);
+        }
+      });
+    });
+
+    describe("the issue's plan", () => {
+      it("is written apart from the description, versioned, and read back with its review", async () => {
+        const created = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Plan test",
+          description: "The requirement.",
+        })) as {
+          created: { key: string };
+        };
+        const key = created.created.key;
+
+        const none = (await callToolParsed("get_issue", { key })) as { plan: unknown };
+        expect(none.plan).toBeNull();
+        expect(((await callToolParsed("get_issue_plan", { key })) as { error: string }).error).toMatch(/no plan yet/);
+
+        const first = (await callToolAsParsed(ISSUE_JOB_TOKEN, "set_issue_plan", { key, content: "# Plan\n\nStep one." })) as {
+          written: { version: number };
+        };
+        expect(first.written.version).toBe(1);
+        // The same text again is the same version, not a new one.
+        const again = (await callToolAsParsed(ISSUE_JOB_TOKEN, "set_issue_plan", { key, content: "# Plan\n\nStep one." })) as {
+          unchanged: { version: number };
+        };
+        expect(again.unchanged.version).toBe(1);
+        const second = (await callToolAsParsed(ISSUE_SESSION_TOKEN, "set_issue_plan", {
+          key,
+          content: "# Plan\n\nStep one.\nStep two.",
+        })) as {
+          written: { version: number };
+        };
+        expect(second.written.version).toBe(2);
+
+        const issue = (await callToolParsed("get_issue", { key })) as {
+          description: string;
+          plan: { version: number; content: string; author: { kind: string }; review: unknown };
+          activity: { kind: string; planVersion?: number; actor: { kind: string } }[];
+        };
+        expect(issue.description).toBe("The requirement.");
+        expect(issue.plan).toMatchObject({
+          version: 2,
+          content: "# Plan\n\nStep one.\nStep two.",
+          author: { kind: "session" },
+          review: null,
+        });
+        // Each version is on the issue's activity, in its author's name, with no author field to spoof.
+        expect(issue.activity.filter((a) => a.kind === "plan_written").map((a) => [a.planVersion, a.actor.kind])).toEqual([
+          [1, "job"],
+          [2, "session"],
+        ]);
+
+        const old = (await callToolParsed("get_issue_plan", { key, version: 1 })) as {
+          plan: { version: number; content: string };
+          versions: { version: number; outcome: string | null }[];
+        };
+        expect(old.plan).toMatchObject({ version: 1, content: "# Plan\n\nStep one." });
+        expect(old.versions.map((v) => v.version)).toEqual([1, 2]);
+        expect(((await callToolParsed("get_issue_plan", { key, version: 9 })) as { error: string }).error).toMatch(/no plan version 9/);
+      });
+
+      it("refuses an empty plan, a missing key and an unknown issue", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Empty plan test" })) as {
+          created: { key: string };
+        };
+        expect(((await callToolParsed("set_issue_plan", { key: created.created.key, content: "  " })) as { error: string }).error).toMatch(
+          /non-empty/,
+        );
+        expect(((await callToolParsed("set_issue_plan", { content: "# x" })) as { error: string }).error).toMatch(/key is required/);
+        expect(((await callToolParsed("get_issue_plan", {})) as { error: string }).error).toMatch(/key is required/);
+        expect(((await callToolParsed("set_issue_plan", { key: "NOPE-1", content: "# x" })) as { error: string }).error).toMatch(
+          /not found/i,
+        );
+        expect(((await callToolParsed("get_issue_plan", { key: "NOPE-1" })) as { error: string }).error).toMatch(/not found/i);
       });
     });
 
@@ -2057,6 +2632,32 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           title: "Remote",
         })) as { added: { url: string } };
         expect(result.added.url).toBe("https://example.com/shot.png");
+      });
+
+      it("attaches several files in one call, as one activity entry", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Batch attachment test" })) as {
+          created: { key: string };
+        };
+        const key = created.created.key;
+        const a = join(process.env.COCKPIT_CONFIG_DIR as string, "batch-a.png");
+        const b = join(process.env.COCKPIT_CONFIG_DIR as string, "batch-b.png");
+        writeFileSync(a, "a-bytes");
+        writeFileSync(b, "b-bytes");
+        const result = (await callToolParsed("add_issue_attachment", {
+          key,
+          attachments: [
+            { url: a, title: "A" },
+            { url: b, title: "B" },
+          ],
+        })) as {
+          added: { url: string; title: string }[];
+          issue: { attachments: unknown[]; activity: { kind: string }[] };
+        };
+        expect(result.added.map((x) => x.title)).toEqual(["A", "B"]);
+        expect(result.issue.attachments).toHaveLength(2);
+        expect(readFileSync(result.added[0].url, "utf-8")).toBe("a-bytes");
+        // One act, one entry: the noise a screenshot set used to make.
+        expect(result.issue.activity.filter((x) => x.kind === "attachment_added")).toHaveLength(1);
       });
 
       it("refuses a local path that does not exist rather than storing a dead link", async () => {
@@ -2242,7 +2843,18 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       "reorder_issue",
       "reorder_issue_statuses",
       "add_issue_comment",
+      "add_issue_questions",
       "add_issue_attachment",
+      "set_issue_plan",
+      "get_issue_plan",
+      "list_workflows",
+      "get_workflow",
+      "update_workflow",
+      "delete_workflow",
+      "list_reusable_workflows",
+      "get_reusable_workflow",
+      "update_reusable_workflow",
+      "delete_reusable_workflow",
     ];
 
     beforeAll(() => {

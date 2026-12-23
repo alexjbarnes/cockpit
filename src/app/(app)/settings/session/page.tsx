@@ -372,6 +372,35 @@ export default function SessionSettingsPage() {
           A banner at the top of the screen when a session that is not the one you are looking at finishes, asks a question, or waits for
           approval. A permission can be approved from the banner without leaving what you were doing.
         </p>
+        <SettingRow label="Sleep idle sessions">
+          <Toggle
+            enabled={settings.hibernateIdleSessions}
+            testId="toggle-hibernate-idle"
+            onToggle={() => updateSetting("hibernateIdleSessions", !settings.hibernateIdleSessions)}
+          />
+        </SettingRow>
+        <p className="-mt-1 pb-2 text-xs text-muted-foreground">
+          Stop a finished session&apos;s CLI after the idle window, freeing its memory. The transcript, tabs and scrollback stay; sending a
+          message resumes the same conversation. On by default, and the manual Sleep action works either way.
+        </p>
+        <SettingRow label="Idle window">
+          <select
+            value={settings.hibernateIdleMinutes}
+            disabled={!settings.hibernateIdleSessions}
+            onChange={(e) => updateSetting("hibernateIdleMinutes", Number(e.target.value))}
+            className="rounded-md border bg-background px-2 py-1.5 text-sm disabled:opacity-60"
+            data-testid="hibernate-idle-minutes"
+          >
+            {[5, 15, 30, 60, 120, 240, 480, 1440].map((minutes) => (
+              <option key={minutes} value={minutes}>
+                {minutes >= 60 ? `${minutes / 60} hour${minutes === 60 ? "" : "s"}` : `${minutes} minutes`}
+              </option>
+            ))}
+            {![5, 15, 30, 60, 120, 240, 480, 1440].includes(settings.hibernateIdleMinutes) && (
+              <option value={settings.hibernateIdleMinutes}>{settings.hibernateIdleMinutes} minutes</option>
+            )}
+          </select>
+        </SettingRow>
         <SettingRow label="Sonnet 4.6 1M context (needs usage credits)">
           <Toggle enabled={settings.allowSonnet1m} onToggle={() => updateSetting("allowSonnet1m", !settings.allowSonnet1m)} />
         </SettingRow>

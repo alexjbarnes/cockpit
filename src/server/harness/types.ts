@@ -1,7 +1,9 @@
 import type { ContextSize } from "@/lib/models";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import type { ParsedEvent } from "@/server/event-parser";
 import type { PermissionAnswerer } from "@/server/hook-router";
 import type { SessionRuntime } from "@/server/session-prefs";
+import type { TaskNotification } from "@/server/transcript";
 import type {
   ChatMessage,
   DocumentAttachment,
@@ -44,8 +46,15 @@ export interface HarnessProcessCallbacks {
   onError(message: string): void;
   onExit(info: { code: number | null; signal?: string | null }): void;
   /** PTY-only: fed by tailing the harness's on-disk transcript, its one source
-   *  of truth for content since it has no structured stdout to parse. */
-  onTranscriptUpdate?(messages: ChatMessage[], lastUsage: { used: number } | null): void;
+   *  of truth for content since it has no structured stdout to parse. The task
+   *  notifications are the CLI's own completion reports; the killed marker is
+   *  the newest `system/agents_killed` record in the tail. */
+  onTranscriptUpdate?(
+    messages: ChatMessage[],
+    lastUsage: { used: number } | null,
+    taskNotifications: TaskNotification[],
+    agentsKilledAt?: number,
+  ): void;
   /** PTY-only: the CLI's working directory, as its hook payloads report it.
    *  Fires when EnterWorktree moves the session elsewhere. */
   onCwdChanged?(cwd: string): void;
@@ -72,6 +81,11 @@ export interface HarnessSpawnConfig {
    *  when it differs from the main model. Maps to ANTHROPIC_SMALL_FAST_MODEL. */
   subagentModel?: string;
   contextSize: ContextSize;
+  /** The CLI's auto-compact window in tokens: the session's resolved context
+   *  window, so its "auto" tuning (400k for Opus 5.5 even at 1M) does not
+   *  compact at a third of the window cockpit shows. Omitted outside the
+   *  CLI's accepted 100k–1M range. */
+  autoCompactWindow?: number;
   thinkingLevel: ThinkingLevel;
   supportsEffort: boolean;
   planMode: boolean;
@@ -106,6 +120,36 @@ export interface HarnessProcess {
   canTakeMidTurnMessage?(): boolean;
   /** Whether messages handed over mid-turn are still waiting in the CLI's queue. */
   holdsMidTurnMessages?(): boolean;
+  /** The ids of background agents the CLI's own task list reports running.
+   *  PTY only: it is the one source that knows an agent is still working after
+   *  the turn that launched it ended, so a returning page is told from this
+   *  rather than from events it may have missed. */
+  getRunningTaskIds?(): string[];
+  /** The CLI reported that all background agents were killed. Clear the
+   *  runtime's running set and report the new count. PTY only. */
+  markAgentsKilled?(): void;
+  /** Evidence that an agent id exists, for a launch the CLI reported but whose
+   *  start hook was missed. PTY only; the task-notification watcher is the
+   *  caller once Phase 3 lands. */
+  noteAgentEvidence?(agentId: string): void;
+  /** Claude's own state, from the OSC 7501 reports the PTY runtime parses.
+   *  PTY only; the stream transport leaves it undefined. */
+  getProgramStatus?(): ProgramStatusSnapshot;
+  /** The CLI process's pid, for a terminal attached to the same PTY. PTY only. */
+  getPid?(): number;
+  /** Follow the live PTY output, for a Claude TUI tab. PTY only; the stream
+   *  transport leaves every terminal member undefined. */
+  attachTerminal?(listener: (data: string) => void): () => void;
+  /** The raw PTY stream so far, for a terminal that attaches mid-session. */
+  getTerminalBuffer?(): string;
+  /** The PTY's size, which an attached terminal view may change. */
+  getTerminalSize?(): { cols: number; rows: number };
+  /** Raw keystrokes from the terminal view into the CLI's own TUI. */
+  writeTerminal?(data: string): void;
+  /** Resize the PTY as the terminal view is fitted. */
+  resizeTerminal?(cols: number, rows: number): void;
+  /** Put the PTY back at the size the terminal view found it at. */
+  restoreSize?(cols: number, rows: number): void;
   interrupt(): void;
   /** reason is forwarded to Claude's end_session control request for its own
    *  logging; harnesses without an equivalent concept just ignore it. */

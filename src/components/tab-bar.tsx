@@ -1,7 +1,8 @@
 "use client";
 
-import { Columns2, FileDiff, FileText, GitBranch, MessageSquare, Terminal, X } from "lucide-react";
+import { ClipboardList, Columns2, FileDiff, FileText, GitBranch, MessageSquare, Terminal, X } from "lucide-react";
 import { useRef, useState } from "react";
+import { usePlanBridge } from "@/contexts/plan-bridge";
 import type { Tab } from "@/contexts/tab-context";
 import { useTabContext } from "@/contexts/tab-context";
 import { useIsDesktop } from "@/hooks/use-is-desktop";
@@ -19,7 +20,20 @@ function tabIcon(tab: Tab) {
       return <GitBranch className="h-3 w-3 md:h-3.5 md:w-3.5 shrink-0" />;
     case "terminal":
       return <Terminal className="h-3 w-3 md:h-3.5 md:w-3.5 shrink-0" />;
+    case "plan":
+      return <ClipboardList className="h-3 w-3 md:h-3.5 md:w-3.5 shrink-0" />;
   }
+}
+
+/** Orca's panel glyph: a rounded outline with the right column filled, so it
+ *  reads as "the right panel" rather than another split-view control. */
+function RightPanelIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden className={className}>
+      <rect x="1.5" y="3.5" width="13" height="9" rx="2.2" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M12.3 3.5H10V12.5H12.3A2.2 2.2 0 0 0 14.5 10.3V5.7A2.2 2.2 0 0 0 12.3 3.5Z" fill="currentColor" />
+    </svg>
+  );
 }
 
 function tabLabel(tab: Tab): string {
@@ -33,6 +47,8 @@ function tabLabel(tab: Tab): string {
       return "Changes";
     case "terminal":
       return tab.label;
+    case "plan":
+      return "Plan";
   }
 }
 
@@ -67,11 +83,18 @@ function paneDropToGlobalIndex(paneTabs: Tab[], dropIdx: number, allTabs: Tab[])
 
 interface TabBarProps {
   splitRatio?: number;
+  /** Show the Files & changes rail toggle: a wide desktop with a directory. */
+  canShowRightPanel?: boolean;
+  rightPanelOpen?: boolean;
+  onToggleRightPanel?: () => void;
 }
 
-export function TabBar({ splitRatio }: TabBarProps) {
+export function TabBar({ splitRatio, canShowRightPanel = false, rightPanelOpen = false, onToggleRightPanel }: TabBarProps) {
   const tabs = useTabContext();
   const isDesktop = useIsDesktop();
+  // A plan waiting for a decision marks its tab, so it is not missed while
+  // another tab is in front.
+  const planWaiting = !!usePlanBridge()?.pending;
   const dragTabId = useRef<string | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const [dropPane, setDropPane] = useState<"left" | "right" | null>(null);
@@ -79,7 +102,9 @@ export function TabBar({ splitRatio }: TabBarProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const leftPaneRef = useRef<HTMLDivElement>(null);
   const rightPaneRef = useRef<HTMLDivElement>(null);
-  if (!tabs || tabs.tabs.length <= 1) return null;
+  if (!tabs || tabs.tabs.length === 0) return null;
+  // With only Chat open the bar has nothing to show except the rail toggle.
+  if (tabs.tabs.length <= 1 && !(isDesktop && canShowRightPanel)) return null;
 
   const { activeTabId, splitTabId, rightPaneTabIds, setActiveTab, closeTab, setSplitTab, moveTab, moveTabToPane } = tabs;
   const isSplit = isDesktop && splitTabId !== null;
@@ -151,6 +176,9 @@ export function TabBar({ splitRatio }: TabBarProps) {
     >
       {tabIcon(tab)}
       <span className="truncate max-w-[120px]">{tabLabel(tab)}</span>
+      {tab.type === "plan" && planWaiting && (
+        <span data-testid="plan-tab-waiting" title="Waiting for your decision" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+      )}
       {tab.type !== "chat" && (
         <span
           role="button"
@@ -190,13 +218,42 @@ export function TabBar({ splitRatio }: TabBarProps) {
         }}
         title={splitTabId ? "Close split view" : "Split view"}
         className={cn(
-          "ml-auto shrink-0 flex items-center justify-center px-2 py-1.5 md:px-3 md:py-2.5 text-muted-foreground hover:text-foreground transition-colors",
+          "shrink-0 flex items-center justify-center px-2 py-1.5 md:px-3 md:py-2.5 text-muted-foreground hover:text-foreground transition-colors",
           splitTabId && "text-primary",
         )}
       >
         <Columns2 className="h-3.5 w-3.5 md:h-4 md:w-4" />
       </button>
     ) : null;
+
+  // Its own element, never inside the split toggle's condition: it stays when
+  // Chat is the only tab, so a fresh session can open the rail.
+  const rightToggle =
+    isDesktop && canShowRightPanel ? (
+      <button
+        type="button"
+        onClick={onToggleRightPanel}
+        title={rightPanelOpen ? "Close files & changes" : "Open files & changes"}
+        aria-label="Files & changes"
+        aria-controls={rightPanelOpen ? "session-right-panel" : undefined}
+        aria-expanded={rightPanelOpen}
+        data-testid="session-right-panel-toggle"
+        className={cn(
+          "shrink-0 flex items-center justify-center px-2 py-1.5 md:px-3 md:py-2.5 text-muted-foreground hover:text-foreground transition-colors",
+          rightPanelOpen && "text-primary",
+        )}
+      >
+        <RightPanelIcon className="h-3.5 w-3.5 md:h-4 md:w-4" />
+      </button>
+    ) : null;
+
+  // Pinned outside every scrolling tab area, so neither can scroll off-screen.
+  const actionGroup = (
+    <div className="shrink-0 flex items-center">
+      {splitToggle}
+      {rightToggle}
+    </div>
+  );
 
   if (isSplit) {
     const ratio = splitRatio ?? 0.5;
@@ -273,42 +330,43 @@ export function TabBar({ splitRatio }: TabBarProps) {
           {renderDropIndicator(leftPaneNonChat.length, "left")}
         </div>
         <div className="w-1 shrink-0 bg-border" />
+        {/* Same percentage widths as the panes below, so the divider stays over
+            the resize handle at every ratio. The actions sit at the end of this
+            section, outside its scroller. */}
         <div
-          ref={rightPaneRef}
-          className="flex items-center overflow-x-auto scrollbar-none min-w-0"
+          className="flex items-center min-w-0"
           style={{ width: `${ratio * 100}%` }}
           onDragOver={handleRightDragOver}
           onDrop={handleSplitDrop}
         >
-          {rightPaneTabs.map((tab, i) => (
-            <div key={tab.id} className="flex items-center">
-              {renderDropIndicator(i, "right")}
-              {renderTabButton(tab, tab.id === splitTabId, () => setSplitTab(tab.id), true)}
-            </div>
-          ))}
-          {renderDropIndicator(rightPaneTabs.length, "right")}
-          {splitToggle}
+          <div ref={rightPaneRef} className="flex flex-1 items-center overflow-x-auto scrollbar-none min-w-0">
+            {rightPaneTabs.map((tab, i) => (
+              <div key={tab.id} className="flex items-center">
+                {renderDropIndicator(i, "right")}
+                {renderTabButton(tab, tab.id === splitTabId, () => setSplitTab(tab.id), true)}
+              </div>
+            ))}
+            {renderDropIndicator(rightPaneTabs.length, "right")}
+          </div>
+          {actionGroup}
         </div>
       </div>
     );
   }
 
   return (
-    <div
-      ref={containerRef}
-      className="shrink-0 border-b flex items-center overflow-x-auto scrollbar-none bg-background"
-      onDragOver={handleContainerDragOver}
-      onDrop={handleDrop}
-    >
-      {renderTabButton(tabs.tabs[0], activeTabId === "chat", () => setActiveTab("chat"), false)}
-      {nonChatTabs.map((tab, i) => (
-        <div key={tab.id} className="flex items-center">
-          {renderDropIndicator(i)}
-          {renderTabButton(tab, tab.id === activeTabId, () => setActiveTab(tab.id), true)}
-        </div>
-      ))}
-      {renderDropIndicator(nonChatTabs.length)}
-      {splitToggle}
+    <div className="shrink-0 border-b flex items-center bg-background" onDragOver={handleContainerDragOver} onDrop={handleDrop}>
+      <div ref={containerRef} className="flex flex-1 items-center overflow-x-auto scrollbar-none min-w-0">
+        {renderTabButton(tabs.tabs[0], activeTabId === "chat", () => setActiveTab("chat"), false)}
+        {nonChatTabs.map((tab, i) => (
+          <div key={tab.id} className="flex items-center">
+            {renderDropIndicator(i)}
+            {renderTabButton(tab, tab.id === activeTabId, () => setActiveTab(tab.id), true)}
+          </div>
+        ))}
+        {renderDropIndicator(nonChatTabs.length)}
+      </div>
+      {actionGroup}
     </div>
   );
 }

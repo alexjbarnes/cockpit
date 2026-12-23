@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { useSettings } from "@/hooks/use-settings";
 import { ISSUE_STATUSES, LABEL_COLORS, statusColor } from "@/lib/issue-display";
 import { cn } from "@/lib/utils";
-import type { CustomStatus, Issue, Project } from "@/types";
+import type { CustomStatus, Issue, Project, WorkflowStatusRule } from "@/types";
 
 interface FormState {
   id: string;
@@ -22,6 +22,9 @@ interface FormState {
   repoPath: string;
   disabledStatuses: string[];
   customStatuses: CustomStatus[];
+  baseBranch: string;
+  /** A reusable workflow id, or "" for the project's own workflow. */
+  reusableWorkflowId: string;
 }
 
 const emptyForm = (): FormState => ({
@@ -32,6 +35,8 @@ const emptyForm = (): FormState => ({
   repoPath: "",
   disabledStatuses: [],
   customStatuses: [],
+  baseBranch: "",
+  reusableWorkflowId: "",
 });
 
 function projectToForm(p: Project): FormState {
@@ -43,12 +48,40 @@ function projectToForm(p: Project): FormState {
     repoPath: p.repoPath || "",
     disabledStatuses: p.disabledStatuses ?? [],
     customStatuses: p.customStatuses ?? [],
+    baseBranch: p.baseBranch ?? "",
+    reusableWorkflowId: p.reusableWorkflowId ?? "",
   };
+}
+
+interface ReusableChoice {
+  id: string;
+  name: string;
+  statuses: Record<string, WorkflowStatusRule>;
+}
+
+/** Every status a workflow's rules name, for locking those rows in the editor. */
+function statusesNamedBy(rules: Record<string, WorkflowStatusRule>): Set<string> {
+  const names = new Set<string>();
+  for (const [status, rule] of Object.entries(rules)) {
+    names.add(status);
+    if (rule.kind === "agent") for (const target of rule.next) names.add(target);
+    else for (const choice of rule.next) names.add(choice.status);
+  }
+  return names;
 }
 
 /** Built-in enable/disable toggles + custom status add/remove for the project
  *  edit dialog. Purely edits the form; the page persists it on Save. */
-function StatusEditor({ form, setForm }: { form: FormState; setForm: (f: FormState) => void }) {
+function StatusEditor({
+  form,
+  setForm,
+  locked,
+}: {
+  form: FormState;
+  setForm: (f: FormState) => void;
+  /** Statuses the selected reusable workflow names; they cannot leave the board. */
+  locked: ReadonlySet<string>;
+}) {
   const [newName, setNewName] = useState("");
   const disabled = new Set(form.disabledStatuses);
   const takenLower = new Set([
@@ -74,6 +107,13 @@ function StatusEditor({ form, setForm }: { form: FormState; setForm: (f: FormSta
   function setColor(name: string, color: string): void {
     setForm({ ...form, customStatuses: form.customStatuses.map((s) => (s.name === name ? { ...s, color } : s)) });
   }
+  /** Whether the status counts as active on the issues page's Active filter. */
+  function setActive(name: string, active: boolean): void {
+    setForm({
+      ...form,
+      customStatuses: form.customStatuses.map((s) => (s.name === name ? { ...s, active: active ? undefined : false } : s)),
+    });
+  }
 
   return (
     <div className="space-y-3">
@@ -91,9 +131,11 @@ function StatusEditor({ form, setForm }: { form: FormState; setForm: (f: FormSta
             key={s}
             type="button"
             onClick={() => toggleBuiltin(s)}
+            disabled={locked.has(s)}
+            title={locked.has(s) ? "The selected reusable workflow uses this status" : undefined}
             className={cn(
               "flex items-center gap-2 rounded border px-2 py-1 text-xs transition-colors",
-              disabled.has(s) ? "opacity-40 hover:opacity-70" : "hover:bg-muted/50",
+              locked.has(s) ? "cursor-not-allowed opacity-60" : disabled.has(s) ? "opacity-40 hover:opacity-70" : "hover:bg-muted/50",
             )}
           >
             <span className={cn("h-2 w-2 shrink-0 rounded-full", statusColor(s))} />
@@ -120,8 +162,23 @@ function StatusEditor({ form, setForm }: { form: FormState; setForm: (f: FormSta
                 <span className="min-w-0 flex-1 truncate text-xs font-medium">{c.name}</span>
                 <button
                   type="button"
+                  aria-pressed={c.active !== false}
+                  data-testid={`custom-status-active-${c.name}`}
+                  title="Whether issues at this status count as active on the issues page"
+                  onClick={() => setActive(c.name, c.active === false)}
+                  className={cn(
+                    "shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium",
+                    c.active === false ? "text-muted-foreground" : "bg-secondary text-secondary-foreground",
+                  )}
+                >
+                  {c.active === false ? "Not active" : "Active"}
+                </button>
+                <button
+                  type="button"
                   onClick={() => removeCustom(c.name)}
-                  className="shrink-0 text-muted-foreground hover:text-destructive"
+                  disabled={locked.has(c.name)}
+                  title={locked.has(c.name) ? "The selected reusable workflow uses this status" : "Remove this status"}
+                  className="shrink-0 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:text-muted-foreground"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -164,8 +221,8 @@ function StatusEditor({ form, setForm }: { form: FormState; setForm: (f: FormSta
       {trimmed !== "" && !canAdd && <p className="text-xs text-destructive">That name is already a status.</p>}
       {form.customStatuses.length > 0 && (
         <p className="text-xs text-muted-foreground">
-          A custom status is added to the list as you type its name, and its colour is set here. Both are stored when the project is saved,
-          with the Save button below.
+          A custom status is added to the list as you type its name, and its colour and Active tag are set here. All of it is stored when
+          the project is saved, with the Save button below. A status tagged Not active files with the backlog on the issues page.
         </p>
       )}
     </div>
@@ -178,6 +235,7 @@ export default function ProjectsSettingsPage() {
   const { settings, loaded: settingsLoaded } = useSettings();
 
   const [projects, setProjects] = useState<Project[]>([]);
+  const [reusable, setReusable] = useState<ReusableChoice[]>([]);
   const [issueCounts, setIssueCounts] = useState<Map<string, number>>(new Map());
   const [loading, setLoading] = useState(true);
   const [editForm, setEditForm] = useState<FormState | null>(null);
@@ -188,7 +246,11 @@ export default function ProjectsSettingsPage() {
   const [deleting, setDeleting] = useState(false);
 
   const fetchAll = useCallback(async () => {
-    const [projectsRes, issuesRes] = await Promise.all([fetch("/api/projects"), fetch("/api/issues")]);
+    const [projectsRes, issuesRes, workflowsRes] = await Promise.all([
+      fetch("/api/projects"),
+      fetch("/api/issues"),
+      fetch("/api/workflows"),
+    ]);
     if (projectsRes.ok) {
       const data = await projectsRes.json();
       setProjects(data.projects || []);
@@ -200,6 +262,10 @@ export default function ProjectsSettingsPage() {
         counts.set(issue.projectId, (counts.get(issue.projectId) || 0) + 1);
       }
       setIssueCounts(counts);
+    }
+    if (workflowsRes.ok) {
+      const data = (await workflowsRes.json()) as { reusable?: ReusableChoice[] };
+      setReusable(data.reusable ?? []);
     }
     setLoading(false);
   }, []);
@@ -237,13 +303,26 @@ export default function ProjectsSettingsPage() {
       disabledStatuses: editForm.disabledStatuses,
       customStatuses: editForm.customStatuses,
     };
+    // The base branch and the workflow source are set by an update, so a new
+    // project is created first and given them second.
+    const flow = { baseBranch: editForm.baseBranch.trim(), reusableWorkflowId: editForm.reusableWorkflowId || null };
     try {
-      const res = await fetch(editForm.id ? `/api/projects/${editForm.id}` : "/api/projects", {
+      let res = await fetch(editForm.id ? `/api/projects/${editForm.id}` : "/api/projects", {
         method: editForm.id ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify(editForm.id ? { ...body, ...flow } : body),
       });
-      const data = await res.json();
+      let data = await res.json();
+      if (res.ok && !editForm.id && (flow.baseBranch || flow.reusableWorkflowId)) {
+        const created = data.project as Project;
+        setEditForm({ ...editForm, id: created.id });
+        res = await fetch(`/api/projects/${created.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(flow),
+        });
+        data = await res.json();
+      }
       if (!res.ok) {
         setFormError(data.error || "Failed to save project");
         return;
@@ -270,6 +349,10 @@ export default function ProjectsSettingsPage() {
   }
 
   const deleteCount = confirmDelete ? issueCounts.get(confirmDelete.id) || 0 : 0;
+  const selectedReusable = editForm?.reusableWorkflowId
+    ? reusable.find((workflow) => workflow.id === editForm.reusableWorkflowId)
+    : undefined;
+  const lockedStatuses = statusesNamedBy(selectedReusable?.statuses ?? {});
 
   if (!settingsLoaded || !settings.issuesEnabled) return null;
 
@@ -313,6 +396,11 @@ export default function ProjectsSettingsPage() {
                     <span className="text-xs text-muted-foreground">
                       {issueCounts.get(p.id) || 0} issue{(issueCounts.get(p.id) || 0) === 1 ? "" : "s"}
                     </span>
+                    {p.reusableWorkflowId && (
+                      <span className="text-xs text-muted-foreground">
+                        Shared: {reusable.find((workflow) => workflow.id === p.reusableWorkflowId)?.name ?? "missing workflow"}
+                      </span>
+                    )}
                   </div>
                   {p.repoPath && <div className="text-xs text-muted-foreground truncate font-mono mt-0.5">{p.repoPath}</div>}
                 </div>
@@ -394,7 +482,48 @@ export default function ProjectsSettingsPage() {
               </div>
 
               <div className="border-t pt-3">
-                <StatusEditor form={editForm} setForm={setEditForm} />
+                <StatusEditor form={editForm} setForm={setEditForm} locked={lockedStatuses} />
+              </div>
+
+              <div className="border-t pt-3">
+                <label className="text-xs text-muted-foreground" htmlFor="project-workflow">
+                  Workflow
+                </label>
+                <select
+                  id="project-workflow"
+                  data-testid="project-workflow"
+                  value={editForm.reusableWorkflowId}
+                  onChange={(e) => setEditForm({ ...editForm, reusableWorkflowId: e.target.value })}
+                  className="w-full rounded-md border bg-background px-2.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                >
+                  <option value="">Its own workflow</option>
+                  {reusable.map((workflow) => (
+                    <option key={workflow.id} value={workflow.id}>
+                      {workflow.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-muted-foreground mt-1">
+                  A reusable workflow is shared by several projects. Its statuses are added to this project's board when you save.
+                </p>
+              </div>
+
+              <div className="border-t pt-3">
+                <label className="text-xs text-muted-foreground" htmlFor="project-base-branch">
+                  Base branch (optional)
+                </label>
+                <Input
+                  id="project-base-branch"
+                  data-testid="project-base-branch"
+                  value={editForm.baseBranch}
+                  onChange={(e) => setEditForm({ ...editForm, baseBranch: e.target.value })}
+                  placeholder="The repo's default branch"
+                  className="font-mono"
+                />
+                <p className="text-xs text-muted-foreground mt-1">
+                  The branch an issue's work starts from when an agent works on it. What agents do with this project's issues is set in
+                  Settings, Workflows.
+                </p>
               </div>
 
               {formError && <p className="text-sm text-destructive">{formError}</p>}
@@ -410,7 +539,12 @@ export default function ProjectsSettingsPage() {
                 >
                   Cancel
                 </Button>
-                <Button size="sm" onClick={handleSave} disabled={saving || !editForm.name.trim() || !editForm.prefix.trim()}>
+                <Button
+                  size="sm"
+                  onClick={handleSave}
+                  disabled={saving || !editForm.name.trim() || !editForm.prefix.trim()}
+                  data-testid="project-save"
+                >
                   {saving ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : null}
                   Save
                 </Button>

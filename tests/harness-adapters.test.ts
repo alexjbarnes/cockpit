@@ -55,6 +55,9 @@ vi.mock("@/server/pty-runtime", () => {
     sendUserText = vi.fn().mockResolvedValue(undefined);
     interrupt = vi.fn();
     notifyPermissionDecision = vi.fn(() => true);
+    getRunningTaskIds = vi.fn((): string[] => ["agent-1"]);
+    noteAgentEvidence = vi.fn();
+    markAgentsKilled = vi.fn();
     opts: Record<string, unknown>;
     constructor(opts: Record<string, unknown>) {
       this.opts = opts;
@@ -205,6 +208,17 @@ describe("ClaudeStreamAdapter", () => {
     spawnHandle({ contextSize: "1m" });
     env = vi.mocked(spawn).mock.calls[0][2]!.env as Record<string, string>;
     expect(env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBeUndefined();
+  });
+
+  it("sets CLAUDE_CODE_AUTO_COMPACT_WINDOW from the session's window", () => {
+    spawnHandle({ autoCompactWindow: 1000000 });
+    let env = vi.mocked(spawn).mock.calls[0][2]!.env as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
+
+    vi.clearAllMocks();
+    spawnHandle();
+    env = vi.mocked(spawn).mock.calls[0][2]!.env as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined();
   });
 
   it("sets ANTHROPIC_SMALL_FAST_MODEL from subagentModel", () => {
@@ -430,6 +444,16 @@ describe("ClaudePtyAdapter", () => {
     expect(mockPtyInstances[0].opts.providerId).toBe("zen-go");
   });
 
+  it("sets CLAUDE_CODE_AUTO_COMPACT_WINDOW from the session's window", () => {
+    adapter.spawn(baseConfig({ autoCompactWindow: 1000000 }));
+    let env = mockPtyInstances[0].opts.extraEnv as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe("1000000");
+
+    adapter.spawn(baseConfig());
+    env = mockPtyInstances[1].opts.extraEnv as Record<string, string>;
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined();
+  });
+
   describe("permission mode", () => {
     it("asks for manual when neither plan nor bypass applies", () => {
       adapter.spawn(baseConfig());
@@ -602,6 +626,17 @@ describe("ClaudePtyAdapter", () => {
       expect(mockWatcherInstances[0].stop).toHaveBeenCalled();
     });
 
+    it("exposes the running-task set and the killed clear, so the agents_killed path reaches the runtime", () => {
+      // The session manager only knows what is running through this delegate;
+      // without it the marker finds an empty set and marks no row killed.
+      const handle = adapter.spawn(baseConfig());
+      const runtime = mockPtyInstances[0];
+      expect(handle.getRunningTaskIds?.()).toEqual(["agent-1"]);
+      expect(runtime.getRunningTaskIds).toHaveBeenCalled();
+      handle.markAgentsKilled?.();
+      expect(runtime.markAgentsKilled).toHaveBeenCalled();
+    });
+
     it("respondToPermission maps allow/deny onto notifyPermissionDecision", () => {
       const handle = adapter.spawn(baseConfig());
       const runtime = mockPtyInstances[0];
@@ -657,7 +692,7 @@ describe("ClaudePtyAdapter", () => {
       const config = baseConfig();
       adapter.spawn(config);
       mockWatcherInstances[0].onUpdate([{ id: "m1" }], { used: 100 });
-      expect(config.callbacks.onTranscriptUpdate).toHaveBeenCalledWith([{ id: "m1" }], { used: 100 });
+      expect(config.callbacks.onTranscriptUpdate).toHaveBeenCalledWith([{ id: "m1" }], { used: 100 }, undefined, undefined);
     });
   });
 });

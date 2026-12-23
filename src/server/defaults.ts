@@ -52,12 +52,30 @@ export interface AppDefaults {
    */
   issuesEnabled: boolean;
   /**
+   * Workflows: an issue reaching a status an agent works at starts a session
+   * that works on it, within the limits below. Off by default: it is
+   * experimental, and it needs the issue tracker on. See workflow-engine.ts.
+   */
+  workflowsEnabled: boolean;
+  /** Hold every workflow: no new run starts. Runs already going finish. */
+  workflowsPaused: boolean;
+  /** Stage runs at once, across every workflow and project. Each is a full
+   *  CLI process, so this is what a run costs the machine. */
+  workflowMaxParallel: number;
+  /**
    * Open the sidebar footer's pages (jobs, inbox, issues, insights, settings) in a modal
    * over the current page instead of navigating away from it. On by default;
    * turning it off restores navigating to the page itself. See
    * src/lib/page-modal.ts.
    */
   modalPagesEnabled: boolean;
+  /**
+   * When Claude proposes a plan, open it in the Plan tab beside the chat. On
+   * by default, and only ever on a wide screen: a phone gets the tab and a
+   * mark on it but is never switched to it. Off leaves the card in the chat
+   * as the only prompt, with the plan one tap away.
+   */
+  planReviewAutoOpen: boolean;
   /**
    * Record everything Claude Code reports over OpenTelemetry (metrics, events
    * and traces, prompt and tool content included) into cockpit's own
@@ -85,6 +103,16 @@ export interface AppDefaults {
    * ignored; opening its direct URL still works. Empty by default.
    */
   ignoredSessionFolders: string[];
+  /**
+   * Stop idle, finished PTY sessions after `hibernateIdleMinutes`, freeing the
+   * CLI process; the next open or message resumes the same transcript. On by
+   * default; the manual Sleep action works either way. See
+   * SessionManager.hibernateSession.
+   */
+  hibernateIdleSessions: boolean;
+  /** How long a session must be idle before the auto-hibernation sweep stops
+   *  it. One minute to a day. */
+  hibernateIdleMinutes: number;
 }
 
 function prefsDir(): string {
@@ -93,6 +121,9 @@ function prefsDir(): string {
 function defaultsFile(): string {
   return join(prefsDir(), "defaults.json");
 }
+
+/** The most agents working at once the setting will accept. */
+export const WORKFLOW_MAX_PARALLEL_LIMIT = 20;
 
 const fallback: AppDefaults = {
   thinkingLevel: "high",
@@ -110,11 +141,17 @@ const fallback: AppDefaults = {
   reviewsEnabled: true,
   sessionAlerts: false,
   issuesEnabled: false,
+  workflowsEnabled: false,
+  workflowsPaused: false,
+  workflowMaxParallel: 2,
   modalPagesEnabled: true,
+  planReviewAutoOpen: true,
   telemetryEnabled: false,
   allowSonnet1m: false,
   streamRuntimeEnabled: false,
   ignoredSessionFolders: [],
+  hibernateIdleSessions: true,
+  hibernateIdleMinutes: 30,
 };
 
 /**
@@ -126,6 +163,7 @@ const fallback: AppDefaults = {
  */
 const ENV_OVERRIDES = {
   issuesEnabled: "COCKPIT_ISSUES_ENABLED",
+  workflowsEnabled: "COCKPIT_WORKFLOWS_ENABLED",
   telemetryEnabled: "COCKPIT_TELEMETRY_ENABLED",
 } as const satisfies Partial<Record<keyof AppDefaults, string>>;
 
@@ -244,6 +282,19 @@ export function setDefaults(partial: Partial<AppDefaults> & { bypassAllPermissio
   if (next.ignoredSessionFolders !== undefined) {
     if (Array.isArray(next.ignoredSessionFolders)) next.ignoredSessionFolders = parseIgnoredFolders(next.ignoredSessionFolders, homedir());
     else delete next.ignoredSessionFolders;
+  }
+  // How many agents work at once is how many CLI processes at once, so a value
+  // that is not a sensible count is dropped rather than stored.
+  if (next.workflowMaxParallel !== undefined) {
+    const n = next.workflowMaxParallel;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > WORKFLOW_MAX_PARALLEL_LIMIT) delete next.workflowMaxParallel;
+  }
+  if (next.hibernateIdleSessions !== undefined && typeof next.hibernateIdleSessions !== "boolean") {
+    delete next.hibernateIdleSessions;
+  }
+  if (next.hibernateIdleMinutes !== undefined) {
+    const n = next.hibernateIdleMinutes;
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 1440) delete next.hibernateIdleMinutes;
   }
   const updated = { ...current, ...next } as AppDefaults;
   try {

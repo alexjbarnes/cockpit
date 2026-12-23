@@ -66,6 +66,50 @@ class ClaudePtyProcess implements HarnessProcess {
     return this.runtime.isAlive;
   }
 
+  getProgramStatus() {
+    return this.runtime.getProgramStatus();
+  }
+
+  getPid(): number {
+    return this.runtime.getPid();
+  }
+
+  attachTerminal(listener: (data: string) => void): () => void {
+    return this.runtime.subscribeOutput(listener);
+  }
+
+  getTerminalBuffer(): string {
+    return this.runtime.getOutputBuffer();
+  }
+
+  getTerminalSize(): { cols: number; rows: number } {
+    return this.runtime.getOutputSize();
+  }
+
+  writeTerminal(data: string): void {
+    this.runtime.writeRaw(data);
+  }
+
+  resizeTerminal(cols: number, rows: number): void {
+    this.runtime.resize(cols, rows);
+  }
+
+  restoreSize(cols: number, rows: number): void {
+    this.runtime.restoreSize(cols, rows);
+  }
+
+  noteAgentEvidence(agentId: string): void {
+    this.runtime.noteAgentEvidence(agentId);
+  }
+
+  getRunningTaskIds(): string[] {
+    return this.runtime.getRunningTaskIds();
+  }
+
+  markAgentsKilled(): void {
+    this.runtime.markAgentsKilled();
+  }
+
   stopWatcher(): void {
     this.watcher.stop();
   }
@@ -206,6 +250,12 @@ export class ClaudePtyAdapter implements HarnessAdapter {
 
     const extraEnv: Record<string, string> = {};
     if (config.providerEnvVars) Object.assign(extraEnv, config.providerEnvVars);
+    if (config.autoCompactWindow) {
+      // The CLI's own "auto" tuning can sit well below the model's window
+      // (400k for Opus 5.5 at 1M); the explicit window makes its auto-compact
+      // agree with the window cockpit shows.
+      extraEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(config.autoCompactWindow);
+    }
     const sizeKey = config.contextSize ?? DEFAULT_CONTEXT_SIZE;
     if (CONTEXT_SIZES[sizeKey].disableEnv) {
       extraEnv.CLAUDE_CODE_DISABLE_1M_CONTEXT = "1";
@@ -251,8 +301,8 @@ export class ClaudePtyAdapter implements HarnessAdapter {
       },
     });
 
-    const watcher = new TranscriptWatcher(config.cliSessionId, config.cwd, (messages, lastUsage) => {
-      config.callbacks.onTranscriptUpdate?.(messages, lastUsage);
+    const watcher = new TranscriptWatcher(config.cliSessionId, config.cwd, (messages, lastUsage, taskNotifications, agentsKilledAt) => {
+      config.callbacks.onTranscriptUpdate?.(messages, lastUsage, taskNotifications, agentsKilledAt);
     });
 
     const ready = runtime

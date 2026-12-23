@@ -3,6 +3,7 @@ import {
   actorHref,
   actorLabel,
   boardColumns,
+  commentsNewestFirst,
   describeActivity,
   describeActivityAction,
   dropIndex,
@@ -26,7 +27,7 @@ import {
   sortIssuesByOrder,
   statusColor,
 } from "@/lib/issue-display";
-import type { Issue, IssueActivity, IssueActor, Project } from "@/types";
+import type { Issue, IssueActivity, IssueActor, IssueComment, Project } from "@/types";
 
 function makeIssue(overrides: Partial<Issue> = {}): Issue {
   return {
@@ -63,6 +64,32 @@ function makeProject(overrides: Partial<Project> = {}): Project {
     statusOrder: overrides.statusOrder,
   };
 }
+
+describe("commentsNewestFirst", () => {
+  const comment = (id: string, body: string, createdAt: number): IssueComment => ({
+    id,
+    body,
+    author: { kind: "user" },
+    createdAt,
+  });
+
+  it("puts the last appended comment first and leaves the stored order alone", () => {
+    const comments = [comment("1", "oldest", 1), comment("2", "middle", 2), comment("3", "newest", 3)];
+
+    expect(commentsNewestFirst(comments).map((c) => c.body)).toEqual(["newest", "middle", "oldest"]);
+    expect(comments.map((c) => c.body)).toEqual(["oldest", "middle", "newest"]);
+  });
+
+  it("keeps append order for comments written in the same millisecond", () => {
+    const comments = [comment("a", "first", 5), comment("b", "second", 5)];
+
+    expect(commentsNewestFirst(comments).map((c) => c.body)).toEqual(["second", "first"]);
+  });
+
+  it("handles an issue with no comments", () => {
+    expect(commentsNewestFirst([])).toEqual([]);
+  });
+});
 
 describe("filterIssues", () => {
   const issues = [
@@ -153,6 +180,24 @@ describe("filterByQuickFilter", () => {
 
   it("active keeps started/unstarted work, excluding Backlog, Done, and Cancelled", () => {
     expect(filterByQuickFilter(issues, "active").map((i) => i.id)).toEqual(["b", "c"]);
+  });
+
+  it("a custom status tagged not active files with the backlog", () => {
+    const project = { id: "p1", customStatuses: [{ name: "Future", active: false }, { name: "Blocked" }] } as unknown as Project;
+    const withCustom = [
+      ...issues,
+      makeIssue({ id: "f", status: "Future", projectId: "p1" }),
+      makeIssue({ id: "g", status: "Blocked", projectId: "p1" }),
+    ];
+    expect(filterByQuickFilter(withCustom, "active", [project]).map((i) => i.id)).toEqual(["b", "c", "g"]);
+    expect(filterByQuickFilter(withCustom, "backlog", [project]).map((i) => i.id)).toEqual(["a", "f"]);
+  });
+
+  it("decides by the issue's own project", () => {
+    const one = { id: "p1", customStatuses: [{ name: "Future", active: false }] } as unknown as Project;
+    const two = { id: "p2", customStatuses: [{ name: "Future" }] } as unknown as Project;
+    const mixed = [makeIssue({ id: "x", status: "Future", projectId: "p1" }), makeIssue({ id: "y", status: "Future", projectId: "p2" })];
+    expect(filterByQuickFilter(mixed, "active", [one, two]).map((i) => i.id)).toEqual(["y"]);
   });
 });
 
@@ -337,6 +382,13 @@ describe("describeActivity", () => {
   it("describes an attachment", () => {
     const entry: IssueActivity = { id: "1", createdAt: 1, actor: user, kind: "attachment_added" };
     expect(describeActivity(entry)).toBe("You added an attachment");
+  });
+
+  it("describes asking and answering questions", () => {
+    const asked: IssueActivity = { id: "1", createdAt: 1, actor: { kind: "assistant" }, kind: "questions_asked" };
+    const answered: IssueActivity = { id: "2", createdAt: 1, actor: user, kind: "questions_answered" };
+    expect(describeActivity(asked)).toBe("Cockpit Assistant asked questions");
+    expect(describeActivity(answered)).toBe("You answered the questions");
   });
 
   it("describes a status change with from/to", () => {
@@ -632,6 +684,30 @@ describe("placeOptimistically", () => {
     const next = placeOptimistically(issues, { key: "A-3", status: "Backlog", index: 1, afterKey: "A-1", beforeKey: "A-2" });
 
     expect(sortIssuesByOrder(next.filter((i) => i.status === "Backlog")).map((i) => i.key)).toEqual(["A-1", "A-3", "A-2"]);
+  });
+
+  it("places by the visible neighbours when the group also holds hidden issues", () => {
+    // A filtered view dropped A-3 after A-4: its index counts only the shown
+    // issues, but this list also holds C issues between them. The neighbours
+    // are what the drop means.
+    const issues = [
+      makeIssue({ id: "c1", key: "C-1", order: 1000 }),
+      makeIssue({ id: "a1", key: "A-1", order: 2000 }),
+      makeIssue({ id: "c2", key: "C-2", order: 3000 }),
+      makeIssue({ id: "a2", key: "A-2", order: 4000 }),
+      makeIssue({ id: "c3", key: "C-3", order: 5000 }),
+      makeIssue({ id: "a4", key: "A-4", order: 6000 }),
+      makeIssue({ id: "a3", key: "A-3", order: 8000 }),
+    ];
+
+    const next = placeOptimistically(issues, { key: "A-3", status: "Backlog", index: 3, afterKey: "A-4" });
+
+    expect(sortIssuesByOrder(next.filter((i) => i.status === "Backlog" && i.key.startsWith("A-"))).map((i) => i.key)).toEqual([
+      "A-1",
+      "A-2",
+      "A-4",
+      "A-3",
+    ]);
   });
 
   it("numbers the group it landed in, so the sequence is the one dropped into", () => {

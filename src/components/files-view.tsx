@@ -4,6 +4,7 @@ import { AlertCircle, ChevronDown, ChevronUp, Eye, Loader2, Pencil, Save, Search
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CodeBlock, languageFromPath } from "@/components/code-block";
 import { CodeEditor } from "@/components/code-editor";
+import { ImageLightbox } from "@/components/image-lightbox";
 import { MarkdownRender } from "@/components/markdown-render";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -115,6 +116,7 @@ export function FilesView({ cwd, initialFile }: { cwd: string; initialFile?: str
   const [wrap, setWrap] = useState(false);
   const [preview, setPreview] = useState(false);
   const [imgError, setImgError] = useState(false);
+  const [imageOpen, setImageOpen] = useState(false);
   // Editing. The draft lives here rather than inside the editor, so the
   // watcher's re-renders cannot lose it.
   const [editing, setEditing] = useState(false);
@@ -593,12 +595,22 @@ export function FilesView({ cwd, initialFile }: { cwd: string; initialFile?: str
             {imgError ? (
               <div className="text-sm text-muted-foreground">Could not display image</div>
             ) : (
-              <img
-                src={`/api/filesystem/read?path=${encodeURIComponent(selectedFile)}&raw=true${fileData.mtimeMs ? `&t=${fileData.mtimeMs}` : ""}`}
-                alt={fileName}
-                className="max-w-full max-h-full object-contain"
-                onError={() => setImgError(true)}
-              />
+              <>
+                <img
+                  src={`/api/filesystem/read?path=${encodeURIComponent(selectedFile)}&raw=true${fileData.mtimeMs ? `&t=${fileData.mtimeMs}` : ""}`}
+                  alt={fileName}
+                  className="max-w-full max-h-full cursor-zoom-in object-contain"
+                  onClick={() => setImageOpen(true)}
+                  onError={() => setImgError(true)}
+                />
+                {imageOpen && (
+                  <ImageLightbox
+                    src={`/api/filesystem/read?path=${encodeURIComponent(selectedFile)}&raw=true${fileData.mtimeMs ? `&t=${fileData.mtimeMs}` : ""}`}
+                    alt={fileName}
+                    onClose={() => setImageOpen(false)}
+                  />
+                )}
+              </>
             )}
           </div>
         ) : fileData.binary ? (

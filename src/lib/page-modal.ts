@@ -1,7 +1,7 @@
 /**
- * The page modal: with the `modalPagesEnabled` setting on (its default), the
- * sidebar footer's pages (jobs, inbox, issues, insights, settings) open in a modal over
- * the current page instead of replacing it. The modal shows the real page in
+ * The page modal: with the `modalPagesEnabled` setting on (its default), a
+ * page opened from inside another (an issue from a session's list, a session's
+ * insights) opens in a modal over the current page instead of replacing it. The modal shows the real page in
  * an iframe, and the document inside talks to the one outside through
  * postMessage.
  */
@@ -17,6 +17,7 @@ const MODAL_SECTIONS = new Set([
   "jobs",
   "inbox",
   "issues",
+  "workflows",
   "insights",
   "settings",
   "agents",
@@ -32,13 +33,21 @@ export function isModalPath(pathname: string): boolean {
   return MODAL_SECTIONS.has(pathname.split("/")[1] ?? "");
 }
 
-/** From the embedded document to the window holding the modal. */
-export type PageModalMessage = { type: "ready" } | { type: "close" } | { type: "open-in-app"; url: string };
+/** From the embedded document to the window holding the modal. `expand` asks
+ *  for the large box while something inside needs the room, such as an
+ *  issue's plan under review, and for the page's own box again after. */
+export type PageModalMessage =
+  { type: "ready" } | { type: "close" } | { type: "open-in-app"; url: string } | { type: "expand"; expanded: boolean };
 
 const SOURCE = "cockpit-page-modal";
 
 export function pageModalMessage(msg: PageModalMessage): PageModalMessage & { source: string } {
   return { source: SOURCE, ...msg };
+}
+
+/** Send a message from the embedded document to the window holding it. */
+export function postToPageModal(msg: PageModalMessage): void {
+  window.parent.postMessage(pageModalMessage(msg), window.location.origin);
 }
 
 /** The message, or null for anything else a window might be sent. A url must
@@ -51,5 +60,6 @@ export function parsePageModalMessage(data: unknown): PageModalMessage | null {
   if (d.type === "open-in-app" && typeof d.url === "string" && d.url.startsWith("/") && !d.url.startsWith("//")) {
     return { type: "open-in-app", url: d.url };
   }
+  if (d.type === "expand" && typeof d.expanded === "boolean") return { type: "expand", expanded: d.expanded };
   return null;
 }

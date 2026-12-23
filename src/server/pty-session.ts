@@ -1,5 +1,7 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { type IPty, spawn } from "node-pty";
+import { userEnv } from "./child-env";
+import { appendToBuffer } from "./terminal-buffer";
 
 const TEXT_TO_ENTER_DELAY_MS = 300;
 // Pause between the "clear line" write and typing the text. Sent back-to-back they
@@ -49,7 +51,14 @@ export interface PtySessionOptions {
 
 export class PtySession {
   private pty: IPty | null = null;
-  private buffer = "";
+  /** The raw PTY stream, replayed to an attached Claude TUI tab. The same
+   *  2 MB cap and line-boundary trim as a shell terminal's buffer: a long
+   *  progress line spends most of its bytes on carriage returns for one
+   *  visible line, so a smaller window loses what came before it. */
+  private readonly replay = { buffer: "", detachOffset: 0 };
+  /** A second consumer of the output (the terminal view); the constructor
+   *  callback stays the runtime's own screen reader. */
+  private readonly outputListeners = new Set<(data: string) => void>();
   private cols: number;
   private rows: number;
   private exited = false;
@@ -67,12 +76,33 @@ export class PtySession {
     return this.pty?.pid ?? -1;
   }
 
+  /** The raw stream so far, for a terminal attaching mid-session. */
+  getBuffer(): string {
+    return this.replay.buffer;
+  }
+
+  /** The PTY's current size, which a terminal view changes while attached. */
+  getSize(): { cols: number; rows: number } {
+    return { cols: this.cols, rows: this.rows };
+  }
+
+  /** Follow raw output. The subscription is independent of the constructor
+   *  callback; returns an unsubscribe. */
+  subscribe(listener: (data: string) => void): () => void {
+    this.outputListeners.add(listener);
+    return () => {
+      this.outputListeners.delete(listener);
+    };
+  }
+
   async start(): Promise<void> {
     if (this.pty) throw new Error("PtySession already started");
 
     const bin = this.opts.bin ?? "claude";
     const args = ["--verbose", "--settings", this.opts.settingsPath, ...(this.opts.extraArgs ?? [])];
-    const env: Record<string, string> = { ...(process.env as Record<string, string>) };
+    // Not cockpit's whole environment: NODE_ENV, PORT and its own settings
+    // belong to the server, not to what the user runs in the session.
+    const env: Record<string, string> = userEnv();
     delete env.CLAUDECODE;
     delete env.CLAUDE_CODE_ENTRYPOINT;
     // Drop any inherited 1M-context override BEFORE applying the caller's env, so a
@@ -80,6 +110,9 @@ export class PtySession {
     // every session to 200k and defeat a 1m pick. The caller sets it per-session
     // via opts.env (200k → "1"; 1m → absent), which is applied on top here.
     delete env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+    // Same for the auto-compact window: the session's context size decides it,
+    // so an inherited value cannot pin every session to one window.
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     // The interactive CLI interposes a resume picker ("❯ Resume from summary
     // (recommended)" / "Resume full session as-is") when the transcript is older
     // than 70 minutes and estimated above 100k tokens. Cockpit types keystrokes
@@ -128,10 +161,12 @@ export class PtySession {
     }
 
     this.pty.onData((data) => {
-      this.buffer += data;
+      appendToBuffer(this.replay, data);
       this.lastDataAt = Date.now();
-      if (this.buffer.length > 64 * 1024) this.buffer = this.buffer.slice(-32 * 1024);
       this.opts.onData?.(data);
+      // Copy before iterating: an unsubscribe during a chunk must not make
+      // the Set skip the listener after it.
+      for (const listener of [...this.outputListeners]) listener(data);
     });
 
     this.pty.onExit((info) => {
@@ -199,7 +234,7 @@ export class PtySession {
     const ansi = /\x1b\[[0-9;]*[a-zA-Z]/g;
     // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI extras
     const extras = /\x1b[>=?][^\x1b]*/g;
-    return this.buffer.replace(ansi, "").replace(extras, "");
+    return this.replay.buffer.replace(ansi, "").replace(extras, "");
   }
 
   /**

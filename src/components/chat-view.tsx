@@ -3,6 +3,10 @@
 import { AlertTriangle, ArrowDown, Loader2, RotateCcw, ShieldCheck, Square } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { usePlanBridgePublisher } from "@/contexts/plan-bridge";
+import { useTabContext } from "@/contexts/tab-context";
+import { useIsDesktop } from "@/hooks/use-is-desktop";
+import { IssueKeysProvider, useIssueKeyMatcher } from "@/hooks/use-issue-keys";
 import { useMessageSelection } from "@/hooks/use-message-selection";
 import { useSession } from "@/hooks/use-session";
 import { useSettings } from "@/hooks/use-settings";
@@ -15,7 +19,7 @@ import { pairQuestionBlocks, splitAtQuestion } from "@/lib/split-question-blocks
 import { turnStartAnchor } from "@/lib/turn-anchor";
 import { cn } from "@/lib/utils";
 import type { Provider } from "@/types";
-import { useShell, useShellSessionModel } from "./app-shell";
+import { useShell, useShellProcessAlive, useShellSessionModel } from "./app-shell";
 import { ConfigProposalCard } from "./chat/config-proposal-card";
 import { InputArea } from "./input-area";
 import { MessageBubble } from "./message-bubble";
@@ -108,6 +112,7 @@ export function ChatView({
     retry,
     currentRuntime,
     setRuntime,
+    processAlive,
     notifications,
     setNotifications,
     restartSession,
@@ -116,10 +121,14 @@ export function ChatView({
     cancelThinkingCheck,
   } = useSession(sessionId, cwd, historyView);
   const { settings } = useSettings();
+  // Issue keys in the chat (CK-141) become links that open the issue over it.
+  const issueKeys = useIssueKeyMatcher(settings.issuesEnabled);
   const router = useRouter();
   const { setHeader, setBackgroundTasks, setInitData: setShellInitData, setRuntime: setShellRuntime } = useShell();
-  // Header widgets (the usage indicator) follow this session's provider.
+  // Header widgets (the usage indicator) follow this session's provider, and
+  // the Claude TUI control follows whether its process is attachable.
   useShellSessionModel(historyView ? undefined : currentModel);
+  useShellProcessAlive(historyView ? false : processAlive);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const [showScrollDown, setShowScrollDown] = useState(false);
@@ -174,6 +183,10 @@ export function ChatView({
   // One card per pending question: each unanswered question block gets the
   // request at its own position, rather than every block getting the first.
   const unansweredQuestions = useMemo(() => pendingQuestions.filter((q) => !q.answered), [pendingQuestions]);
+  // Only a question the parent itself asked has a block in this transcript. A
+  // child's question is never inline, so pairing skips agent-tagged requests;
+  // otherwise the parent's block would render the child's question and agent.
+  const inlineQuestions = useMemo(() => unansweredQuestions.filter((q) => !q.agent), [unansweredQuestions]);
   const questionPairing = useMemo(() => pairQuestionBlocks(visibleMessages), [visibleMessages]);
 
   // "Worked for" duration, keyed by the assistant message that ENDS a turn:
@@ -439,6 +452,27 @@ export function ChatView({
     };
   }, [isTouch, scrollToBottom]);
 
+  // The Plan tab is a sibling of this view, so the plan waiting for an answer
+  // and the means of answering it are published for it to pick up.
+  const publishPlan = usePlanBridgePublisher();
+  const tabContext = useTabContext();
+  const isDesktopLayout = useIsDesktop();
+  const planCallbacks = useRef({ respondToPermission, sendMessage, setBypassAll, setPlanMode });
+  planCallbacks.current = { respondToPermission, sendMessage, setBypassAll, setPlanMode };
+  const pendingPlan = pendingPermissions.find((p) => p.toolName === "ExitPlanMode") ?? null;
+  useEffect(() => {
+    publishPlan?.({
+      pending: pendingPlan,
+      bypassActive,
+      respond: (requestId, allowed, extras) =>
+        planCallbacks.current.respondToPermission(requestId, allowed, allowed ? "allow" : "deny", undefined, extras),
+      sendMessage: (text) => planCallbacks.current.sendMessage(text),
+      setBypass: (enabled) => planCallbacks.current.setBypassAll(enabled),
+      setPlanMode: (enabled) => planCallbacks.current.setPlanMode(enabled),
+    });
+  }, [publishPlan, pendingPlan, bypassActive]);
+  useEffect(() => () => publishPlan?.(null), [publishPlan]);
+
   // Escape key: modal → queued message → interrupt.
   // Input area also handles Escape with stopPropagation when textarea has focus,
   // so this only fires when focus is elsewhere.
@@ -518,224 +552,231 @@ export function ChatView({
         className="flex-1 min-h-0 overflow-y-auto p-4 outline-none"
         onScroll={handleScroll}
       >
-        <div className="mx-auto max-w-3xl lg:max-w-4xl xl:max-w-5xl 2xl:max-w-6xl space-y-4">
-          {uniqueMessages.length === 0 && (
-            <div className="flex flex-col items-center pt-20 text-sm text-muted-foreground">
-              {historyLoaded ? <p>Send a message to start the conversation.</p> : <Loader2 className="h-5 w-5 animate-spin" />}
-            </div>
-          )}
-          {(hasMoreAbove || loadingMore) && (
-            <div className="flex justify-center py-2">
-              <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-            </div>
-          )}
-          {visibleMessages.map((msg, i) => {
-            const collapsedByDefault = i > 0 && visibleMessages[i - 1].content === "__compacted__";
+        <IssueKeysProvider value={issueKeys}>
+          <div className="mx-auto max-w-3xl lg:max-w-4xl xl:max-w-5xl 2xl:max-w-6xl space-y-4">
+            {uniqueMessages.length === 0 && (
+              <div className="flex flex-col items-center pt-20 text-sm text-muted-foreground">
+                {historyLoaded ? <p>Send a message to start the conversation.</p> : <Loader2 className="h-5 w-5 animate-spin" />}
+              </div>
+            )}
+            {(hasMoreAbove || loadingMore) && (
+              <div className="flex justify-center py-2">
+                <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+              </div>
+            )}
+            {visibleMessages.map((msg, i) => {
+              const collapsedByDefault = i > 0 && visibleMessages[i - 1].content === "__compacted__";
 
-            // Split any assistant message at AskUserQuestion so the question
-            // renders as a standalone element between content before and after it.
-            // Works for both streaming and finalized messages.
-            if (msg.role === "assistant") {
-              const { before, questionBlock, after } = splitAtQuestion(msg.blocks || []);
+              // Split any assistant message at AskUserQuestion so the question
+              // renders as a standalone element between content before and after it.
+              // Works for both streaming and finalized messages.
+              if (msg.role === "assistant") {
+                const { before, questionBlock, after } = splitAtQuestion(msg.blocks || []);
 
-              if (questionBlock) {
-                // Pair this block with its OWN pending request by position (see
-                // pairQuestionBlocks). Taking the first unanswered one for every
-                // block rendered a single request as several identical cards.
-                const slot = questionPairing.get(msg.id);
-                const pending = slot === undefined ? undefined : unansweredQuestions[slot];
-                const hasOutput = !!questionBlock.toolUse.output;
+                if (questionBlock) {
+                  // Pair this block with its OWN pending request by position (see
+                  // pairQuestionBlocks). Taking the first unanswered one for every
+                  // block rendered a single request as several identical cards.
+                  const slot = questionPairing.get(msg.id);
+                  const pending = slot === undefined ? undefined : inlineQuestions[slot];
+                  const hasOutput = !!questionBlock.toolUse.output;
 
-                return (
-                  <div key={msg.id} data-message-id={msg.id} className="space-y-4">
-                    {before.length > 0 && (
-                      <MessageBubble
-                        message={{ ...msg, blocks: before, content: "" }}
-                        collapsedByDefault={collapsedByDefault}
-                        expandedToolIds={expandedToolIdsRef}
-                        selectionMode={selectionMode}
-                        selected={selectedIds.has(msg.id)}
-                        onEnterSelection={enterSelection}
-                        onToggleSelect={toggleSelect}
-                      />
-                    )}
-                    <div className="flex w-full justify-start">
-                      <div className="max-w-[85%]">
-                        {hasOutput ? (
-                          <QuestionCard tool={questionBlock.toolUse} />
-                        ) : pending ? (
-                          <QuestionPrompt
-                            questions={parseQuestionsFromInput(pending.questions)}
-                            onSubmit={respondToQuestion}
-                            requestId={pending.requestId}
-                          />
-                        ) : null}
+                  return (
+                    <div key={msg.id} data-message-id={msg.id} className="space-y-4">
+                      {before.length > 0 && (
+                        <MessageBubble
+                          message={{ ...msg, blocks: before, content: "" }}
+                          collapsedByDefault={collapsedByDefault}
+                          expandedToolIds={expandedToolIdsRef}
+                          selectionMode={selectionMode}
+                          selected={selectedIds.has(msg.id)}
+                          onEnterSelection={enterSelection}
+                          onToggleSelect={toggleSelect}
+                        />
+                      )}
+                      <div className="flex w-full justify-start">
+                        <div className="max-w-[85%]">
+                          {hasOutput ? (
+                            <QuestionCard tool={questionBlock.toolUse} />
+                          ) : pending ? (
+                            <QuestionPrompt
+                              questions={parseQuestionsFromInput(pending.questions)}
+                              onSubmit={respondToQuestion}
+                              requestId={pending.requestId}
+                              agent={pending.agent}
+                            />
+                          ) : null}
+                        </div>
                       </div>
+                      {after.length > 0 && (
+                        <MessageBubble
+                          message={{ ...msg, blocks: after, content: "" }}
+                          collapsedByDefault={false}
+                          expandedToolIds={expandedToolIdsRef}
+                          selectionMode={selectionMode}
+                          selected={selectedIds.has(msg.id)}
+                          onEnterSelection={enterSelection}
+                          onToggleSelect={toggleSelect}
+                          workedMs={workedByMessageId.get(msg.id)}
+                        />
+                      )}
                     </div>
-                    {after.length > 0 && (
-                      <MessageBubble
-                        message={{ ...msg, blocks: after, content: "" }}
-                        collapsedByDefault={false}
-                        expandedToolIds={expandedToolIdsRef}
-                        selectionMode={selectionMode}
-                        selected={selectedIds.has(msg.id)}
-                        onEnterSelection={enterSelection}
-                        onToggleSelect={toggleSelect}
-                        workedMs={workedByMessageId.get(msg.id)}
-                      />
-                    )}
-                  </div>
-                );
+                  );
+                }
               }
-            }
 
-            return (
-              <div key={msg.id} data-message-id={msg.id} className="space-y-4">
-                <MessageBubble
-                  message={msg}
-                  collapsedByDefault={collapsedByDefault}
-                  expandedToolIds={expandedToolIdsRef}
-                  selectionMode={selectionMode}
-                  selected={selectedIds.has(msg.id)}
-                  onEnterSelection={enterSelection}
-                  onToggleSelect={toggleSelect}
-                  workedMs={workedByMessageId.get(msg.id)}
-                />
-              </div>
-            );
-          })}
-          {(isResponding || errorActive) && pendingPermissions.length === 0 && !pendingQuestions.some((q) => !q.answered) && (
-            <div className="flex items-center gap-2 text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              {elapsedMs != null && (
-                <span className="text-xs tabular-nums" data-testid="turn-elapsed">
-                  {formatDuration(elapsedMs)}
-                </span>
-              )}
-              {errorActive && !isResponding && <span className="text-xs text-red-500">API error, retrying...</span>}
-              {rateLimitStatus && <span className="text-xs">Rate limited, retrying...</span>}
-            </div>
-          )}
-          {untrustedDir && !isResponding && (
-            <div className="flex w-full justify-start" data-testid="untrusted-dir-card">
-              <div className="max-w-[85%] rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3">
-                <div className="mb-1 flex items-center gap-2 text-amber-500">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span className="text-sm font-medium">Directory not trusted</span>
+              return (
+                <div key={msg.id} data-message-id={msg.id} className="space-y-4">
+                  <MessageBubble
+                    message={msg}
+                    collapsedByDefault={collapsedByDefault}
+                    expandedToolIds={expandedToolIdsRef}
+                    selectionMode={selectionMode}
+                    selected={selectedIds.has(msg.id)}
+                    onEnterSelection={enterSelection}
+                    onToggleSelect={toggleSelect}
+                    workedMs={workedByMessageId.get(msg.id)}
+                  />
                 </div>
-                <p className="mb-1 text-xs text-muted-foreground">
-                  The Claude CLI will not open <span className="font-mono break-all">{untrustedDir}</span> until you say you trust it. It
-                  asks in the terminal, which cockpit cannot answer for you.
-                </p>
-                <p className="mb-3 text-xs text-muted-foreground">Only trust a directory whose contents you know.</p>
-                <button
-                  type="button"
-                  disabled={trusting}
-                  onClick={grantTrust}
-                  className="flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs transition-colors hover:bg-muted disabled:opacity-60"
-                >
-                  {trusting ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3" />}
-                  Trust this directory and start
-                </button>
-                {trustError && <p className="mt-2 text-xs text-red-500">{trustError}</p>}
+              );
+            })}
+            {(isResponding || errorActive) && pendingPermissions.length === 0 && !pendingQuestions.some((q) => !q.answered) && (
+              <div className="flex items-center gap-2 text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                {elapsedMs != null && (
+                  <span className="text-xs tabular-nums" data-testid="turn-elapsed">
+                    {formatDuration(elapsedMs)}
+                  </span>
+                )}
+                {errorActive && !isResponding && <span className="text-xs text-red-500">API error, retrying...</span>}
+                {rateLimitStatus && <span className="text-xs">Rate limited, retrying...</span>}
               </div>
-            </div>
-          )}
-          {apiError && !isResponding && !errorActive && (
-            <div className="flex w-full justify-start">
-              <div className="max-w-[85%] rounded-lg border border-red-500/30 bg-red-500/5 px-4 py-3">
-                <div className="flex items-center gap-2 text-red-500 mb-1">
-                  <AlertTriangle className="h-4 w-4 shrink-0" />
-                  <span className="text-sm font-medium">API Error</span>
-                </div>
-                <p className="text-xs text-muted-foreground mb-3">{apiError}</p>
-                <div className="flex flex-wrap items-center gap-2">
+            )}
+            {untrustedDir && !isResponding && (
+              <div className="flex w-full justify-start" data-testid="untrusted-dir-card">
+                <div className="max-w-[85%] rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+                  <div className="mb-1 flex items-center gap-2 text-amber-500">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span className="text-sm font-medium">Directory not trusted</span>
+                  </div>
+                  <p className="mb-1 text-xs text-muted-foreground">
+                    The Claude CLI will not open <span className="font-mono break-all">{untrustedDir}</span> until you say you trust it. It
+                    asks in the terminal, which cockpit cannot answer for you.
+                  </p>
+                  <p className="mb-3 text-xs text-muted-foreground">Only trust a directory whose contents you know.</p>
                   <button
-                    onClick={retry}
-                    className="flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-muted transition-colors"
+                    type="button"
+                    disabled={trusting}
+                    onClick={grantTrust}
+                    className="flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs transition-colors hover:bg-muted disabled:opacity-60"
                   >
-                    <RotateCcw className="h-3 w-3" />
-                    Retry
+                    {trusting ? <Loader2 className="h-3 w-3 animate-spin" /> : <ShieldCheck className="h-3 w-3" />}
+                    Trust this directory and start
                   </button>
-                  {/* The composer's Stop button only exists while a turn runs, and an
+                  {trustError && <p className="mt-2 text-xs text-red-500">{trustError}</p>}
+                </div>
+              </div>
+            )}
+            {apiError && !isResponding && !errorActive && (
+              <div className="flex w-full justify-start">
+                <div className="max-w-[85%] rounded-lg border border-red-500/30 bg-red-500/5 px-4 py-3">
+                  <div className="flex items-center gap-2 text-red-500 mb-1">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span className="text-sm font-medium">API Error</span>
+                  </div>
+                  <p className="text-xs text-muted-foreground mb-3">{apiError}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={retry}
+                      className="flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-muted transition-colors"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Retry
+                    </button>
+                    {/* The composer's Stop button only exists while a turn runs, and an
                       error like "the CLI is waiting on a dialog" arrives with the
                       session already idle — so this is the only way to reach the
                       interrupt that clears the CLI screen. */}
-                  <button
-                    onClick={() => {
-                      interrupt();
-                      setClearingCli(true);
-                      setTimeout(() => setClearingCli(false), 2500);
-                    }}
-                    disabled={clearingCli}
-                    data-testid="btn-clear-cli"
-                    title="Stop the CLI and clear whatever dialog is on its screen"
-                    className="flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-muted transition-colors disabled:opacity-60"
-                  >
-                    {clearingCli ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
-                    {clearingCli ? "Clearing..." : "Clear the CLI"}
-                  </button>
+                    <button
+                      onClick={() => {
+                        interrupt();
+                        setClearingCli(true);
+                        setTimeout(() => setClearingCli(false), 2500);
+                      }}
+                      disabled={clearingCli}
+                      data-testid="btn-clear-cli"
+                      title="Stop the CLI and clear whatever dialog is on its screen"
+                      className="flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-muted transition-colors disabled:opacity-60"
+                    >
+                      {clearingCli ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
+                      {clearingCli ? "Clearing..." : "Clear the CLI"}
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
-          {pendingPermissions.map((p) =>
-            p.toolName === "ExitPlanMode" ? (
-              <PlanApprovalPrompt
-                key={p.requestId}
-                permission={p}
-                bypassActive={bypassActive}
-                onRespond={respondToPermission}
-                onSendMessage={sendMessage}
-                onSetBypass={setBypassAll}
-                onSetPlanMode={setPlanMode}
-              />
-            ) : p.configProposal ? (
-              <ConfigProposalCard key={p.requestId} permission={p} onRespond={respondToPermission} />
-            ) : (
-              <PermissionPrompt key={p.requestId} permission={p} onRespond={respondToPermission} />
-            ),
-          )}
-          {pendingQuestions.some((q) => !q.answered) &&
-            (() => {
-              // Only an UNANSWERED inline block (no output) means Place1 is
-              // already showing the prompt. An answered block (output set)
-              // renders as a QuestionCard and must NOT suppress a new question's
-              // standalone prompt — that stranded follow-up questions.
-              const hasUnansweredInline = visibleMessages.some(
-                (m) =>
-                  m.role === "assistant" &&
-                  (m.blocks || []).some((b) => b.type === "tool_use" && b.toolUse.name === "AskUserQuestion" && !b.toolUse.output),
-              );
-              return !hasUnansweredInline;
-            })() &&
-            pendingQuestions
-              .filter((q) => !q.answered)
-              .map((q) => (
+            )}
+            {pendingPermissions.map((p) =>
+              p.toolName === "ExitPlanMode" ? (
+                <PlanApprovalPrompt
+                  key={p.requestId}
+                  permission={p}
+                  bypassActive={bypassActive}
+                  onRespond={respondToPermission}
+                  onSendMessage={sendMessage}
+                  onSetBypass={setBypassAll}
+                  onSetPlanMode={setPlanMode}
+                  onReview={tabContext ? () => tabContext.openPlan({ beside: isDesktopLayout }) : undefined}
+                />
+              ) : p.configProposal ? (
+                <ConfigProposalCard key={p.requestId} permission={p} onRespond={respondToPermission} />
+              ) : (
+                <PermissionPrompt key={p.requestId} permission={p} onRespond={respondToPermission} />
+              ),
+            )}
+            {pendingQuestions.some((q) => !q.answered) &&
+              (() => {
+                // Only an UNANSWERED inline block (no output) means Place1 is
+                // already showing the prompt. An answered block (output set)
+                // renders as a QuestionCard and must NOT suppress a new question's
+                // standalone prompt — that stranded follow-up questions. A child's
+                // question has no block here, so it is never covered by one.
+                const hasUnansweredInline = visibleMessages.some(
+                  (m) =>
+                    m.role === "assistant" &&
+                    (m.blocks || []).some((b) => b.type === "tool_use" && b.toolUse.name === "AskUserQuestion" && !b.toolUse.output),
+                );
+                return pendingQuestions.filter((q) => !q.answered && (q.agent || !hasUnansweredInline));
+              })().map((q) => (
                 <div key={q.requestId} className="flex w-full justify-start">
                   <div className="max-w-[85%]">
-                    <QuestionPrompt questions={parseQuestionsFromInput(q.questions)} onSubmit={respondToQuestion} requestId={q.requestId} />
+                    <QuestionPrompt
+                      questions={parseQuestionsFromInput(q.questions)}
+                      onSubmit={respondToQuestion}
+                      requestId={q.requestId}
+                      agent={q.agent}
+                    />
                   </div>
                 </div>
               ))}
-          {modelPicker !== null && (
-            <ModelPicker
-              currentModel={modelPicker}
-              currentContextSize={currentContextSize}
-              activeModelId={activeModelId}
-              onSelect={(model, contextSize) => setModel(model, contextSize)}
-              providers={providers}
+            {modelPicker !== null && (
+              <ModelPicker
+                currentModel={modelPicker}
+                currentContextSize={currentContextSize}
+                activeModelId={activeModelId}
+                onSelect={(model, contextSize) => setModel(model, contextSize)}
+                providers={providers}
+              />
+            )}
+            <ThinkingStripDialog
+              open={thinkingCheck !== null}
+              models={thinkingCheck?.models ?? []}
+              onStrip={confirmThinkingStrip}
+              onNewSession={handleThinkingNewSession}
+              onCancel={cancelThinkingCheck}
             />
-          )}
-          <ThinkingStripDialog
-            open={thinkingCheck !== null}
-            models={thinkingCheck?.models ?? []}
-            onStrip={confirmThinkingStrip}
-            onNewSession={handleThinkingNewSession}
-            onCancel={cancelThinkingCheck}
-          />
-          <div />
-        </div>
+            <div />
+          </div>
+        </IssueKeysProvider>
       </div>
       {selectionMode && <SelectionToolbar count={selectedIds.size} onCopy={handleCopySelected} onCancel={clearSelection} />}
       {showScrollDown && (

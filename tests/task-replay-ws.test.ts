@@ -28,6 +28,10 @@ import { TerminalManager } from "@/server/terminal-manager";
 import { createWebSocketHandler } from "@/server/ws-handler";
 import type { BackgroundTask } from "@/types";
 
+// These tests start a server per test; under a fully parallel run the first
+// connect in a file can take seconds on a loaded machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 beforeAll(async () => {
   await setupPassword("test-password");
 });
@@ -95,7 +99,7 @@ describe("background tasks on connect", () => {
       () => {
         expect(messages.some((m) => m.type === "history")).toBe(true);
       },
-      { timeout: 5000, interval: 20 },
+      { timeout: 15_000, interval: 20 },
     );
     return messages.filter((m) => m.type === "session:task_sync");
   }
@@ -111,6 +115,46 @@ describe("background tasks on connect", () => {
     const syncs = await syncsIn(messages);
     expect(syncs, "without this the page waits for the next Stop hook").toHaveLength(1);
     expect(syncs[0].tasks).toEqual([running]);
+    ws.close();
+  });
+
+  it("hands the new notification fields and the user-turn clear through one sync", async () => {
+    // A completed row's outcome, summary and usage are remembered from the
+    // transcript and must survive to a page that connects later.
+    const finished: BackgroundTask = {
+      taskId: "a448e42d3ccb6c397",
+      toolUseId: "call_f61e50ab6aee48babfa60d47",
+      status: "completed",
+      title: "Explore",
+      description: "Review the README",
+      activity: "Bash",
+      summary: 'Agent "Review" finished',
+      startedAt: 10,
+      lastActivityAt: 20,
+      tokens: 138002,
+      toolUses: 95,
+      durationMs: 312503,
+    };
+    const session = manager.createSession(sandbox);
+    recordTasks(session.id, [finished]);
+
+    const ws = await connectWs();
+    const messages = collect(ws);
+    ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id, cwd: sandbox }));
+
+    const syncs = await syncsIn(messages);
+    expect(syncs).toHaveLength(1);
+    expect(syncs[0].tasks).toEqual([finished]);
+
+    // The user-turn clear is a task_sync of its own, flagged so every open
+    // page drops its terminal rows instead of merging them back.
+    const s = (manager as unknown as { sessions: Map<string, { emitter: EventEmitter }> }).sessions.get(session.id)!;
+    s.emitter.emit("event", session.id, { type: "task_sync", tasks: [], clearFinished: true });
+    await vi.waitFor(() => {
+      const cleared = messages.filter((m) => m.type === "session:task_sync" && m.clearFinished === true);
+      expect(cleared).toHaveLength(1);
+      expect(cleared[0].tasks).toEqual([]);
+    });
     ws.close();
   });
 

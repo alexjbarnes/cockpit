@@ -1,4 +1,4 @@
-import type { Issue, IssueActivity, IssueActor, Project } from "@/types";
+import type { Issue, IssueActivity, IssueActor, IssueComment, Project } from "@/types";
 import { ISSUE_STATUSES } from "@/types";
 
 // Re-exported for this module's existing consumers (the detail page's status
@@ -7,6 +7,15 @@ import { ISSUE_STATUSES } from "@/types";
 // alongside IssueStatus itself, so it can't drift into a second hand-written
 // copy the way it already had once.
 export { ISSUE_STATUSES };
+
+/**
+ * The issue page shows comments newest first. Storage is append-only
+ * chronological, so reversing is the whole rule; sorting by `createdAt`
+ * would reorder comments written in the same millisecond.
+ */
+export function commentsNewestFirst(comments: IssueComment[]): IssueComment[] {
+  return [...comments].reverse();
+}
 
 export interface IssueFilter {
   projectId?: string;
@@ -136,7 +145,13 @@ export function placeOptimistically(issues: Issue[], placement: IssuePlacement):
   if (!moved) return issues;
 
   const group = sortIssuesByOrder(issues.filter((issue) => issue.status === placement.status && issue.key !== placement.key));
-  const index = placement.index ?? group.length;
+  // Prefer the rows the user saw either side of the drop. The numeric index
+  // comes from the list as drawn, which can be a filtered subset of this
+  // group; applied here it names a different slot, so the issue would land
+  // elsewhere for one frame until the server's answer corrected it.
+  const beforeIndex = placement.beforeKey ? group.findIndex((issue) => issue.key === placement.beforeKey) : -1;
+  const afterIndex = placement.afterKey ? group.findIndex((issue) => issue.key === placement.afterKey) : -1;
+  const index = beforeIndex >= 0 ? beforeIndex : afterIndex >= 0 ? afterIndex + 1 : (placement.index ?? group.length);
   const ordered = [...group.slice(0, index), moved, ...group.slice(index)];
   const numbers = new Map(ordered.map((issue, i) => [issue.id, (i + 1) * ORDER_STEP]));
 
@@ -224,12 +239,21 @@ export type QuickFilter = "active" | "backlog" | "all";
  * no-op passthrough. There's no Linear "Triage" equivalent in cockpit's
  * ISSUE_STATUSES, so Backlog is the whole backlog-type set.
  */
-export function filterByQuickFilter(issues: Issue[], filter: QuickFilter): Issue[] {
-  if (filter === "backlog") return issues.filter((issue) => issue.status === "Backlog");
-  if (filter === "active") {
-    return issues.filter((issue) => issue.status !== "Backlog" && issue.status !== "Done" && issue.status !== "Cancelled");
+export function filterByQuickFilter(issues: Issue[], filter: QuickFilter, projects?: readonly Project[]): Issue[] {
+  if (filter === "all") return issues;
+  // A custom status marked not active files with the backlog, so a column like
+  // Future is not counted as started. Without the projects to consult, only the
+  // built-in names decide, as before.
+  const inactiveByProject = new Map<string, Set<string>>();
+  for (const project of projects ?? []) {
+    const names = new Set((project.customStatuses ?? []).filter((s) => s.active === false).map((s) => s.name));
+    if (names.size > 0) inactiveByProject.set(project.id, names);
   }
-  return issues;
+  const inactive = (issue: Issue) => inactiveByProject.get(issue.projectId)?.has(issue.status) ?? false;
+  if (filter === "backlog") return issues.filter((issue) => issue.status === "Backlog" || inactive(issue));
+  return issues.filter(
+    (issue) => issue.status !== "Backlog" && issue.status !== "Done" && issue.status !== "Cancelled" && !inactive(issue),
+  );
 }
 
 export interface IssueLabelGroup {
@@ -493,6 +517,10 @@ export function actorLabel(actor: IssueActor): string {
       // adds nothing. The label links to the session (actorHref), which is
       // the real disambiguator.
       return "Session";
+    case "workflow":
+      // The skill it ran is what a reader knows it by; the link is to its
+      // session. A record from before workflows ran skills carries a stage's name.
+      return trimName(actor.skill || (actor as { stageName?: string }).stageName || "Workflow");
     case "user":
       return "You";
     default:
@@ -526,6 +554,18 @@ export function describeActivityAction(entry: IssueActivity): string {
       return "commented";
     case "attachment_added":
       return "added an attachment";
+    case "questions_asked":
+      return "asked questions";
+    case "questions_answered":
+      return "answered the questions";
+    case "plan_written":
+      return `wrote plan version ${entry.planVersion ?? "?"}`;
+    case "plan_reviewed": {
+      const version = `plan version ${entry.planVersion ?? "?"}`;
+      if (entry.planOutcome === "approved") return `approved ${version}`;
+      if (entry.planOutcome === "changes_requested") return `asked for changes to ${version}`;
+      return `reviewed ${version}`;
+    }
     case "field_changed": {
       if (entry.field === "status") return `changed status from ${entry.from} to ${entry.to}`;
       if (entry.field === "priority") {
@@ -547,7 +587,8 @@ export function describeActivityAction(entry: IssueActivity): string {
 export function actorHref(actor: IssueActor): string | undefined {
   switch (actor.kind) {
     case "session":
-      return `/sessions/${actor.sessionId}?historyView=true`;
+    case "workflow":
+      return actor.sessionId ? `/sessions/${actor.sessionId}?historyView=true` : undefined;
     case "job":
       return `/jobs/${actor.jobId}`;
     default:

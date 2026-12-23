@@ -1,12 +1,15 @@
 "use client";
 
 import {
+  type CollisionDetection,
   closestCorners,
   DndContext,
   type DragEndEvent,
   DragOverlay,
   type DragStartEvent,
   PointerSensor,
+  pointerWithin,
+  useDndContext,
   useDroppable,
   useSensor,
   useSensors,
@@ -16,11 +19,31 @@ import { CSS } from "@dnd-kit/utilities";
 import { ChevronRight, GripVertical, MessageSquarePlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CopyIssueKey } from "@/components/issues/copy-issue-key";
+import { IssueFlowBadge, StatusStageTag } from "@/components/issues/issue-flow";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
-import { dropIndex, type IssueStatusGroup, priorityLabel, sortIssuesByOrder, statusColor } from "@/lib/issue-display";
+import {
+  dropIndex,
+  type IssuePlacement,
+  type IssueStatusGroup,
+  placementAt,
+  priorityLabel,
+  sortIssuesByOrder,
+  statusColor,
+} from "@/lib/issue-display";
 import { cn } from "@/lib/utils";
 import type { Issue, Project } from "@/types";
+
+/**
+ * The item under the pointer decides the target. A row is wider than the list
+ * beside it, and closestCorners compares every corner of that row, so a chip
+ * or row directly under the pointer lost to one further right. In the gaps
+ * between droppables, the corners still give the nearest group.
+ */
+const collisionDetection: CollisionDetection = (args) => {
+  const hits = pointerWithin(args);
+  return hits.length > 0 ? hits : closestCorners(args);
+};
 
 export function timeAgo(ts: number): string {
   const diff = Date.now() - ts;
@@ -96,6 +119,7 @@ export function IssueRow({ issue, projectName, onClick, handle, className, copya
       <div className="flex-1 min-w-0">
         <div className="truncate text-sm font-medium">{issue.title}</div>
         <div className="flex items-center gap-2 mt-0.5 text-xs text-muted-foreground">
+          <IssueFlowBadge issueKey={issue.key} />
           {projectName && <span>{projectName}</span>}
           {priority !== "No priority" && <span>{priority}</span>}
           {issue.labels && issue.labels.length > 0 && <span className="truncate">{issue.labels.join(", ")}</span>}
@@ -157,7 +181,6 @@ function StatusGroup({
   projectNames,
   onIssueClick,
   dragging,
-  showEmpty,
   copyable,
   onInsert,
   collapsible,
@@ -169,7 +192,6 @@ function StatusGroup({
   projectNames: Map<string, string>;
   onIssueClick: (issue: Issue) => void;
   dragging: boolean;
-  showEmpty: boolean;
   copyable?: boolean;
   onInsert?: (issue: Issue) => void;
   collapsible?: boolean;
@@ -177,7 +199,7 @@ function StatusGroup({
   onToggleGroup?: (status: string) => void;
 }) {
   const { setNodeRef, isOver } = useDroppable({ id: group.status, data: { status: group.status } });
-  if (group.issues.length === 0 && !showEmpty) return null;
+  if (group.issues.length === 0) return null;
   const closed = !!collapsible && !!collapsedGroups?.has(group.status);
 
   const heading = (
@@ -185,6 +207,7 @@ function StatusGroup({
       <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", statusColor(group.status, project))} />
       <h2 className="text-sm font-semibold">{group.status}</h2>
       <Badge variant="secondary">{group.issues.length}</Badge>
+      <StatusStageTag status={group.status} projectId={project?.id} />
     </>
   );
 
@@ -221,11 +244,6 @@ function StatusGroup({
                 />
               ))}
             </SortableContext>
-            {group.issues.length === 0 && (
-              <div className="px-4 py-6 text-center text-xs text-muted-foreground" data-testid={`issue-group-empty-${group.status}`}>
-                Drop here
-              </div>
-            )}
           </CardContent>
         </Card>
       )}
@@ -233,17 +251,67 @@ function StatusGroup({
   );
 }
 
+/** One empty status a dragged row can be dropped into. */
+function EmptyStatusTarget({ status, project }: { status: string; project?: Project }) {
+  const { setNodeRef, isOver } = useDroppable({ id: status, data: { status } });
+  return (
+    <div
+      ref={setNodeRef}
+      data-testid={`issue-empty-target-${status}`}
+      className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs", isOver && "border-primary bg-accent")}
+    >
+      <span className={cn("h-2 w-2 shrink-0 rounded-full", statusColor(status, project))} />
+      {status}
+    </div>
+  );
+}
+
+/**
+ * Empty statuses while a row is dragged, as one compact block after the last
+ * group. Inserting each as a full group moved every row below it by the height
+ * of all the empty groups, so a row aimed at the group it could see landed
+ * somewhere else entirely. Adding it at the end changes no existing row's
+ * position, and it costs one short row instead of a screenful.
+ */
+function EmptyStatusTargets({ statuses, project }: { statuses: string[]; project?: Project }) {
+  if (statuses.length === 0) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-dashed px-2.5 py-2" data-testid="issue-empty-targets">
+      <span className="mr-0.5 text-xs text-muted-foreground">Move to</span>
+      {statuses.map((status) => (
+        <EmptyStatusTarget key={status} status={status} project={project} />
+      ))}
+    </div>
+  );
+}
+
+/**
+ * The empty targets mount with the drag, so their rectangles are not in the
+ * set dnd-kit measured when it started. Measure them once they are in the DOM;
+ * without this the pointers over them are never recognised and a drop there
+ * does nothing.
+ */
+function MeasureEmptyTargets({ ids, active }: { ids: string[]; active: boolean }) {
+  const { measureDroppableContainers } = useDndContext();
+  useEffect(() => {
+    if (active && ids.length > 0) measureDroppableContainers(ids);
+  }, [active, ids, measureDroppableContainers]);
+  return null;
+}
+
 export interface IssueListProps {
   /** Every issue the list is allowed to show, any status. */
   issues: Issue[];
-  /** Statuses to render, in order. Empty statuses are dropped unless a drag is
-   *  in flight, when they become drop targets. */
+  /** Statuses to render, in order. Empty ones are not groups: while a row is
+   *  dragged they appear as drop targets in a bar of their own. */
   statusGroups: IssueStatusGroup[];
   project?: Project;
   projectNames: Map<string, string>;
   onIssueClick: (issue: Issue) => void;
-  /** Resolved drop: where it goes and what the list should look like meanwhile. */
-  onDrop: (activeKey: string, targetStatus: string, targetIndex: number) => void;
+  /** The neighbours the user saw around the drop. Resolved here, from the
+   *  issues this list was given, so a filtered view cannot be read against the
+   *  unfiltered list by the caller. */
+  onDrop: (placement: IssuePlacement) => void;
   /** Shown while the server is being told; the row is dragged either way. */
   className?: string;
   /** Give every row a button that copies its key. */
@@ -281,6 +349,10 @@ export function IssueList({
   const draggingRef = useRef(false);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { delay: 150, tolerance: 5 } }));
   const byId = useMemo(() => new Map(issues.map((issue) => [issue.id, issue])), [issues]);
+  const emptyStatuses = useMemo(
+    () => statusGroups.filter((group) => group.issues.length === 0).map((group) => group.status),
+    [statusGroups],
+  );
 
   // Some browsers (notably Safari) do not scroll an overflow container from
   // the wheel while a pointer drag is active, which strands a row near the
@@ -323,7 +395,17 @@ export function IssueList({
       const overIndex = dropIndex(issues, targetStatus, String(over.id));
       const targetIndex = overIndex ?? group.length;
 
-      onDrop(activeIssue.key, targetStatus, targetIndex);
+      // Read the neighbours off this list's own issues. The caller's state can
+      // hold issues from other projects the filter hid, and the same index in
+      // that longer group names a different pair of neighbours.
+      onDrop(
+        placementAt(
+          targetStatus,
+          activeIssue.key,
+          targetIndex,
+          group.map((issue) => issue.key),
+        ),
+      );
     },
     [byId, issues, onDrop],
   );
@@ -331,7 +413,12 @@ export function IssueList({
   return (
     <DndContext
       sensors={sensors}
-      collisionDetection={closestCorners}
+      collisionDetection={collisionDetection}
+      // No edge auto-scroll: dragging a row near the top of a long list made
+      // the list keep scrolling under the pointer, moving the row the user was
+      // aiming at and dropping it somewhere else. The list's own wheel handler
+      // scrolls it during a drag instead.
+      autoScroll={false}
       onDragStart={(event: DragStartEvent) => {
         draggingRef.current = true;
         setDraggingId(String(event.active.id));
@@ -346,24 +433,35 @@ export function IssueList({
       }}
     >
       <div ref={rootRef} className={cn("space-y-4", className)} data-testid="issue-list">
-        {statusGroups.map((group) => (
-          <StatusGroup
-            key={group.status}
-            group={group}
-            project={project}
-            projectNames={projectNames}
-            onIssueClick={onIssueClick}
-            dragging={draggingId !== null}
-            showEmpty={draggingId !== null}
-            copyable={copyable}
-            onInsert={onInsert}
-            collapsible={collapsible}
-            collapsedGroups={collapsedGroups}
-            onToggleGroup={onToggleGroup}
-          />
-        ))}
+        {statusGroups
+          // An empty StatusGroup would still register its useDroppable under
+          // the status name with no node behind it, shadowing the matching
+          // empty-target chip that exists to receive that drop.
+          .filter((group) => group.issues.length > 0)
+          .map((group) => (
+            <StatusGroup
+              key={group.status}
+              group={group}
+              project={project}
+              projectNames={projectNames}
+              onIssueClick={onIssueClick}
+              dragging={draggingId !== null}
+              copyable={copyable}
+              onInsert={onInsert}
+              collapsible={collapsible}
+              collapsedGroups={collapsedGroups}
+              onToggleGroup={onToggleGroup}
+            />
+          ))}
+        {draggingId !== null && <EmptyStatusTargets statuses={emptyStatuses} project={project} />}
       </div>
-      <DragOverlay>
+      <MeasureEmptyTargets ids={emptyStatuses} active={draggingId !== null} />
+      {/* No drop animation: dnd-kit aims the overlay at the slot its own
+        sorted preview computed, which can be the neighbouring row while the
+        placement resolved here (and the list that settles) is the one under
+        the pointer. The overlay used to fly to that neighbouring slot and
+        snap to the real one. */}
+      <DragOverlay dropAnimation={null}>
         {draggingId && byId.get(draggingId) ? (
           <div className="rounded-md border bg-card shadow-lg">
             <IssueRow

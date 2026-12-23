@@ -60,20 +60,22 @@ describe("versionsForAlias", () => {
 
   it("returns sonnet versions", () => {
     const versions = versionsForAlias("sonnet");
-    expect(versions).toHaveLength(3);
+    expect(versions).toHaveLength(4);
     expect(versions[0].version).toBe("4.6");
     expect(versions[1].version).toBe("5");
     expect(versions[2].version).toBe("5.5");
+    expect(versions[3].version).toBe("5.6");
   });
 
   it("returns multiple opus versions", () => {
     const versions = versionsForAlias("opus");
-    expect(versions).toHaveLength(5);
+    expect(versions).toHaveLength(6);
     expect(versions[0].version).toBe("4.6");
     expect(versions[1].version).toBe("4.7");
     expect(versions[2].version).toBe("4.8");
     expect(versions[3].version).toBe("5");
     expect(versions[4].version).toBe("5.5");
+    expect(versions[5].version).toBe("5.6");
   });
 
   it("returns empty array for non-existent alias", () => {
@@ -101,17 +103,17 @@ describe("defaultForAlias", () => {
     expect(model?.isDefault).toBe(true);
   });
 
-  it("returns default opus model (5.5)", () => {
+  it("returns default opus model (5.6)", () => {
     const model = defaultForAlias("opus");
     expect(model).toBeDefined();
-    expect(model?.version).toBe("5.5");
+    expect(model?.version).toBe("5.6");
     expect(model?.isDefault).toBe(true);
   });
 
   it("returns the default-flagged entry even if not first in array", () => {
     const result = defaultForAlias("opus");
     expect(result?.isDefault).toBe(true);
-    expect(result?.modelId).toBe("claude-opus-5-5");
+    expect(result?.modelId).toBe("claude-opus-5-6");
   });
 });
 
@@ -142,7 +144,7 @@ describe("resolveModel", () => {
   it("resolves 'opus' alias to default opus", () => {
     const model = resolveModel("opus");
     expect(model?.alias).toBe("opus");
-    expect(model?.version).toBe("5.5");
+    expect(model?.version).toBe("5.6");
   });
 
   it("strips [bracket] suffix from alias", () => {
@@ -351,7 +353,7 @@ describe("describeModelSelection", () => {
   it("labels a built-in opus, keeps an allowed thinking level, and reports the context size", () => {
     expect(describeModelSelection("opus", "max", "200k", undefined)).toEqual({
       provider: null,
-      label: "Opus 5.5",
+      label: "Opus 5.6",
       thinking: "max",
       context: "200k",
     });
@@ -360,7 +362,7 @@ describe("describeModelSelection", () => {
   it("reports 1M context when selected on a multi-size model", () => {
     expect(describeModelSelection("opus", "high", "1m", undefined)).toEqual({
       provider: null,
-      label: "Opus 5.5",
+      label: "Opus 5.6",
       thinking: "high",
       context: "1m",
     });
@@ -405,7 +407,7 @@ describe("describeModelSelection", () => {
   it("strips a [context] suffix before resolving", () => {
     expect(describeModelSelection("sonnet[1m]", "medium", "200k", undefined)).toEqual({
       provider: null,
-      label: "Sonnet 5.5",
+      label: "Sonnet 5.6",
       thinking: "medium",
       context: "200k",
     });
@@ -473,7 +475,7 @@ describe("describeProviderModel", () => {
   ];
 
   it("names Anthropic for an alias and for an exact model id", () => {
-    expect(describeProviderModel("sonnet", undefined)).toEqual({ provider: "Anthropic", model: "Sonnet 5.5" });
+    expect(describeProviderModel("sonnet", undefined)).toEqual({ provider: "Anthropic", model: "Sonnet 5.6" });
     expect(describeProviderModel("claude-opus-4-7", undefined)).toEqual({ provider: "Anthropic", model: "Opus 4.7" });
   });
 
@@ -485,7 +487,7 @@ describe("describeProviderModel", () => {
   });
 
   it("strips a [1m] suffix before resolving", () => {
-    expect(describeProviderModel("sonnet[1m]", undefined)).toEqual({ provider: "Anthropic", model: "Sonnet 5.5" });
+    expect(describeProviderModel("sonnet[1m]", undefined)).toEqual({ provider: "Anthropic", model: "Sonnet 5.6" });
   });
 
   // A job outlives the provider it was set up against, and a card that goes
@@ -526,12 +528,34 @@ describe("Fable 5.2", () => {
   });
 });
 
-describe("Sonnet 5.5", () => {
+describe("Sonnet 5.6", () => {
   it("is the default sonnet, resolvable by alias and modelId", () => {
-    expect(resolveModel("sonnet")?.modelId).toBe("claude-sonnet-5-5");
-    expect(resolveModel("claude-sonnet-5-5")?.alias).toBe("sonnet");
+    expect(resolveModel("sonnet")?.modelId).toBe("claude-sonnet-5-6");
+    expect(resolveModel("claude-sonnet-5-6")?.alias).toBe("sonnet");
+    expect(findModelById("claude-sonnet-5-6")?.displayName).toBe("Sonnet 5.6");
+    expect(defaultForAlias("sonnet")?.modelId).toBe("claude-sonnet-5-6");
+  });
+
+  // Sessions pinned to the older id keep running on it; only the bare alias moves.
+  it("leaves Sonnet 5.5 selectable but no longer the default", () => {
     expect(findModelById("claude-sonnet-5-5")?.displayName).toBe("Sonnet 5.5");
-    expect(defaultForAlias("sonnet")?.modelId).toBe("claude-sonnet-5-5");
+    expect(findModelById("claude-sonnet-5-5")?.description).toBe("Previous generation");
+    expect(findModelById("claude-sonnet-5-5")?.isDefault).toBeUndefined();
+    expect(versionsForAlias("sonnet").map((m) => m.version)).toEqual(["4.6", "5", "5.5", "5.6"]);
+  });
+
+  it("supports the full effort range, with an included 1M window", () => {
+    expect(allowedEffortLevels(resolveModel("claude-sonnet-5-6"))).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(recommendedEffort(resolveModel("claude-sonnet-5-6"))).toBe("xhigh");
+    expect(modelOneMRequiresCredits("claude-sonnet-5-6")).toBe(false);
+    expect(cliModelWithContext("claude-sonnet-5-6", "1m", true)).toBe("claude-sonnet-5-6");
+  });
+});
+
+describe("Sonnet 5.5", () => {
+  it("resolves by modelId", () => {
+    expect(resolveModel("claude-sonnet-5-5")?.alias).toBe("sonnet");
+    expect(resolveModel("claude-sonnet-5-5")?.modelId).toBe("claude-sonnet-5-5");
   });
 
   // Sonnet 5's id is a prefix of it, so a loose match would take one for the other.
@@ -569,12 +593,33 @@ describe("Haiku 5.5", () => {
   });
 });
 
-describe("Opus 5.5", () => {
+describe("Opus 5.6", () => {
   it("is the default opus, resolvable by alias and modelId", () => {
-    expect(resolveModel("opus")?.modelId).toBe("claude-opus-5-5");
+    expect(resolveModel("opus")?.modelId).toBe("claude-opus-5-6");
+    expect(resolveModel("claude-opus-5-6")?.alias).toBe("opus");
+    expect(findModelById("claude-opus-5-6")?.displayName).toBe("Opus 5.6");
+    expect(defaultForAlias("opus")?.modelId).toBe("claude-opus-5-6");
+  });
+
+  it("leaves Opus 5.5 selectable but no longer the default", () => {
+    expect(findModelById("claude-opus-5-5")?.displayName).toBe("Opus 5.5");
+    expect(findModelById("claude-opus-5-5")?.description).toBe("Previous generation");
+    expect(findModelById("claude-opus-5-5")?.isDefault).toBeUndefined();
+    expect(versionsForAlias("opus").map((m) => m.version)).toEqual(["4.6", "4.7", "4.8", "5", "5.5", "5.6"]);
+  });
+
+  it("supports the full effort range, with an included 1M window", () => {
+    expect(allowedEffortLevels(resolveModel("claude-opus-5-6"))).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(recommendedEffort(resolveModel("claude-opus-5-6"))).toBe("xhigh");
+    expect(modelOneMRequiresCredits("claude-opus-5-6")).toBe(false);
+    expect(cliModelWithContext("claude-opus-5-6", "1m", true)).toBe("claude-opus-5-6");
+  });
+});
+
+describe("Opus 5.5", () => {
+  it("resolves by modelId", () => {
     expect(resolveModel("claude-opus-5-5")?.alias).toBe("opus");
     expect(findModelById("claude-opus-5-5")?.displayName).toBe("Opus 5.5");
-    expect(defaultForAlias("opus")?.modelId).toBe("claude-opus-5-5");
   });
 
   it("supports the full effort range including xhigh and max", () => {

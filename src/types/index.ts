@@ -1,4 +1,6 @@
 import type { ContextSize } from "@/lib/models";
+import type { PlanAnnotation, PlanReviewOutcome } from "@/lib/plan-review/types";
+import type { ProgramStatusRecord } from "@/lib/program-status";
 
 export interface SessionInfo {
   id: string;
@@ -18,6 +20,16 @@ export interface SessionInfo {
   /** Subagents the session launched that are still running. A session can be
    *  idle and accepting input while these work on. */
   agentCount?: number;
+  /** Claude is blocked on a TUI dialog that raised no hook request (OSC 7501).
+   *  A real hook request is still surfaced by pendingRequestCount, which wins. */
+  blocked?: { kind?: "permission" | "question" | "auth"; msg?: string };
+  /** The CLI process is up and ready to be attached to (the Claude TUI tab).
+   *  Set when the spawn's ready promise resolves, cleared on exit and kill. */
+  processAlive?: boolean;
+  /** Cockpit stopped the idle CLI to free its memory. The transcript, tabs and
+   *  scrollback remain; opening or sending to the session respawns it with
+   *  --resume. Status stays "idle" so jobs and workflows keep their meaning. */
+  sleeping?: boolean;
   /** What this session sends out when it finishes, asks, or waits for
    *  approval. Absent means silent, which is the default. */
   notifications?: SessionNotifications;
@@ -46,12 +58,17 @@ export interface ToolUse {
 export interface ImageAttachment {
   mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
   data: string; // base64
+  /** Where the page fetches it instead. The socket sends a large attachment as
+   *  a link (attachment-links), and `data` is then "". */
+  url?: string;
 }
 
 export interface DocumentAttachment {
   mediaType: "application/pdf";
   data: string; // base64
   name: string;
+  /** As on ImageAttachment: a link sent in place of `data`. */
+  url?: string;
 }
 
 export interface TextFileAttachment {
@@ -111,11 +128,29 @@ export interface ContextUsage {
 export interface BackgroundTask {
   taskId: string;
   toolUseId: string;
-  status: "running" | "completed";
+  status: "running" | "blocked" | "completed" | "failed" | "killed" | "stopped";
   title?: string;
   description: string;
   activity?: string;
   summary?: string;
+  startedAt?: number;
+  lastActivityAt?: number;
+  /** What a blocked row is waiting on. Set while the child's own permission
+   *  or question request is up, cleared when it resolves. */
+  blockedKind?: "permission" | "question";
+  /** Usage the CLI reported for a finished task. */
+  tokens?: number;
+  toolUses?: number;
+  durationMs?: number;
+}
+
+/** The subagent a pending request belongs to, when a child raised it. The
+ *  description is always present on such a request (the runtime falls back to
+ *  the agent type, then "Subagent"), so a card never shows a blank name. */
+export interface RequestAgent {
+  id: string;
+  type?: string;
+  description?: string;
 }
 
 export interface ModelInfo {
@@ -383,6 +418,11 @@ export interface JobRun {
 // Inbox
 export type InboxPriority = "info" | "warning" | "error";
 
+export interface InboxImage {
+  id: string;
+  mime: string;
+}
+
 export interface InboxMessage {
   id: string;
   jobId?: string;
@@ -392,9 +432,13 @@ export interface InboxMessage {
    *  the assistant) posted this via add_inbox_message. */
   sessionId?: string;
   sessionName?: string;
+  /** A page this message is about, such as an issue waiting for the user. */
+  url?: string;
   title: string;
   body: string;
   priority: InboxPriority;
+  /** Pictures attached when the message was posted, served by cockpit. */
+  images?: InboxImage[];
   createdAt: number;
   read: boolean;
 }
@@ -485,6 +529,10 @@ export interface NotificationSettings {
 export interface CustomStatus {
   name: string;
   color?: string;
+  /** Whether issues at this status count as active on the issues page's
+   *  Active filter. Absent means active; a not-active status files with the
+   *  backlog instead, so a column like Future does not read as started. */
+  active?: boolean;
 }
 
 export interface Project {
@@ -506,6 +554,12 @@ export interface Project {
   // default position after the named ones, so a partial list is a prefix
   // rather than a filter. Applied by resolveProjectStatuses.
   statusOrder?: string[];
+  /** The branch an issue's work starts from. Absent: the repo's default. */
+  baseBranch?: string;
+  /** The reusable workflow this project uses, when it is not using its own.
+   *  Set only by the workflow module, which also syncs the workflow's statuses
+   *  onto this project. The project's own workflow is kept while this is set. */
+  reusableWorkflowId?: string;
 }
 
 /**
@@ -553,13 +607,37 @@ export type IssueActor =
   | { kind: "assistant" }
   | { kind: "job"; jobId: string; jobName: string; runId: string }
   | { kind: "session"; sessionId: string; sessionName: string }
+  | { kind: "workflow"; workStatus: string; skill: string; runId: string; sessionId: string }
   | { kind: "user" };
+
+/** One option in an agent's question, in the same shape a session's
+ *  AskUserQuestion uses so the two render alike. */
+export interface IssueQuestionOption {
+  label: string;
+  description?: string;
+}
+
+/** A question an agent posted in an issue comment for a person to answer in
+ *  place. `question` is the key answers are stored under. */
+export interface IssueQuestion {
+  question: string;
+  header?: string;
+  options: IssueQuestionOption[];
+  multiSelect?: boolean;
+}
 
 export interface IssueComment {
   id: string;
   body: string; // markdown
   author: IssueActor;
   createdAt: number;
+  /** Present on a comment that asks questions rather than only saying
+   *  something: rendered as a question card the reader answers in place. */
+  questions?: IssueQuestion[];
+  /** The person's answers, keyed by question text. Set once the card has
+   *  been saved; its presence is what makes the card read only. */
+  answers?: Record<string, string>;
+  answeredAt?: number;
 }
 
 /** A file the ui-reviewer agent (or a human) attaches to an issue — a
@@ -570,6 +648,12 @@ export interface IssueAttachment {
   title: string;
   url: string;
   createdAt: number;
+  /** A picture shown inside a comment or the plan, where it was written as a
+   *  markdown image. It is not listed again under Attachments. */
+  inline?: boolean;
+  /** SHA-256 of an inline picture's file, so the same picture written twice
+   *  is stored once. */
+  hash?: string;
 }
 
 /** The Issue field names an activity entry can carry a before/after diff for. */
@@ -578,16 +662,30 @@ export type IssueActivityField = "title" | "description" | "status" | "priority"
 /**
  * One append-only audit entry. `kind` covers the non-field events (creation,
  * comments, attachments) alongside "field_changed", which is the only kind
- * that populates `field`/`from`/`to`. Never mutated or removed once appended.
+ * that populates `field`/`from`/`to`, and the two plan kinds, which say which
+ * version of the issue's plan was written or reviewed. Never mutated or
+ * removed once appended.
  */
 export interface IssueActivity {
   id: string;
   createdAt: number;
   actor: IssueActor;
-  kind: "created" | "field_changed" | "commented" | "attachment_added";
+  kind:
+    | "created"
+    | "field_changed"
+    | "commented"
+    | "attachment_added"
+    | "questions_asked"
+    | "questions_answered"
+    | "plan_written"
+    | "plan_reviewed";
   field?: IssueActivityField;
   from?: unknown;
   to?: unknown;
+  /** plan_written and plan_reviewed: which version of the issue's plan. */
+  planVersion?: number;
+  /** plan_reviewed: what the reviewer decided. */
+  planOutcome?: "approved" | "changes_requested" | "dismissed";
 }
 
 export interface Issue {
@@ -595,7 +693,7 @@ export interface Issue {
   key: string; // "CK-12", what humans and branches use
   projectId: string;
   title: string;
-  description: string; // markdown, the refine skill overwrites this wholesale
+  description: string; // markdown: the requirement as a person wrote it. The plan is kept apart (issue-plan.ts)
   // A built-in IssueStatus, or one of the issue's project customStatuses. Typed
   // as string because custom statuses are runtime values validated per project;
   // IssueStatus stays the union the automation (skills, onIssueStatus) keys off.
@@ -613,12 +711,164 @@ export interface Issue {
   comments: IssueComment[];
   attachments: IssueAttachment[];
   activity: IssueActivity[]; // append-only, who changed what
+  /** Set when the issue's workflow cannot carry on by itself: a stage failed,
+   *  stalled or was stopped. It holds the issue out of the queue until a
+   *  person retries it or moves it. */
+  attention?: IssueAttention;
+  /** The issue's own checkout, once a stage that works in one has run. */
+  workspace?: IssueWorkspace;
+}
+
+/** A git worktree of the project's repository that the stages of one issue work in. */
+export interface IssueWorkspace {
+  path: string;
+  branch: string;
+  /** What the branch was started from. */
+  base: string;
+  createdAt: number;
+}
+
+export interface IssueAttention {
+  /** The status an agent was to work the issue in when it was held. */
+  workStatus: string;
+  runId?: string;
+  reason: string;
+  at: number;
+  /** The hold is waiting for a person to answer questions posted on the
+   *  issue. Saving the answers releases it and starts the stage again. */
+  kind?: "answers";
+}
+
+// Workflows: what happens to a project's issues at each of its statuses.
+
+export const WORKFLOW_PERMISSIONS = ["bypass", "allowlist", "ask"] as const;
+/** How an agent gets permission for a tool: all of them, only those on its
+ *  lists, or by asking the user through the session. */
+export type WorkflowPermission = (typeof WORKFLOW_PERMISSIONS)[number];
+
+/** An agent works on the issue while it is in this status, by running a skill
+ *  from the project's repo, and ends by moving it to one of `next`. The status
+ *  is also where the issue waits for an agent: there is no separate queue. */
+export interface WorkflowAgentRule {
+  kind: "agent";
+  /** The skill's folder name under the repo's .claude/skills. */
+  skill: string;
+  /** The only statuses the agent may move the issue to. */
+  next: string[];
+  model?: string;
+  contextSize?: string;
+  thinkingLevel?: ThinkingLevel;
+  runtime?: "stream" | "pty";
+  permission?: WorkflowPermission;
+  allowedTools?: string[];
+  mcpServers?: string[];
+  mcpToolFilters?: Record<string, string[]>;
+  sandbox?: boolean;
+  maxDurationMinutes?: number;
+  /** Extra attempts after a run that failed. */
+  maxRetries?: number;
+  /** Issues worked in this status at once. */
+  maxParallel?: number;
+  /** Where the run works: the project's checkout, or a worktree of its own per issue. */
+  workspace?: "repo" | "worktree";
+  /** When an issue comes back to this status, carry on in the session that
+   *  worked on it last time, which still knows what it found. */
+  continueSession?: boolean;
+  /** Who is told when an issue is held here. */
+  notifyProviders?: string[];
+}
+
+/** One thing a person can decide at a status that waits for them. */
+export interface WorkflowChoice {
+  /** The status the issue is moved to. */
+  status: string;
+  /** What the button says. */
+  label: string;
+  /** On a plan review: which choice an approval is, and which a send-back. */
+  role?: "approve" | "sendBack";
+}
+
+/** The issue waits here for a person. */
+export interface WorkflowHumanRule {
+  kind: "human";
+  /** Show the issue's plan for review; approving or sending it back is the move. */
+  review?: "plan";
+  next: WorkflowChoice[];
+  /** Who is told the issue is waiting. */
+  notifyProviders?: string[];
+}
+
+export type WorkflowStatusRule = WorkflowAgentRule | WorkflowHumanRule;
+
+/** A project's workflow: its statuses, and what happens at each. One per project. */
+export interface Workflow {
+  projectId: string;
+  /** Off: no new runs start for it. Runs already going finish. */
+  enabled: boolean;
+  /** Issues worked at once in this project. */
+  maxParallel: number;
+  /** By status name. A status that is not here is one where nothing happens. */
+  statuses: Record<string, WorkflowStatusRule>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** A workflow defined outside any project and selected by projects. It has its
+ *  own identity, so one definition can drive several projects; its limits count
+ *  per project, as a project workflow's do. */
+export interface ReusableWorkflow {
+  kind: "reusable";
+  id: string;
+  name: string;
+  /** Off: no project using it starts a run. Runs already going finish. */
+  enabled: boolean;
+  /** Issues worked at once in each project using it. */
+  maxParallel: number;
+  statuses: Record<string, WorkflowStatusRule>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorkflowRunStatus = "running" | "success" | "failure" | "timeout" | "stopped";
+
+/** One run of an agent on an issue. */
+export interface WorkflowRun {
+  id: string;
+  /** The status the agent worked the issue in. With `skill`, what the run was of. */
+  workStatus: string;
+  skill: string;
+  issueKey: string;
+  projectId: string;
+  sessionId: string;
+  status: WorkflowRunStatus;
+  startedAt: number;
+  completedAt?: number;
+  durationMs?: number;
+  error?: string;
+  /** The status the issue was in when the run claimed it, and where the run left it. */
+  from: string;
+  to?: string;
+  model?: string;
+  toolsUsed: JobRunToolUse[];
+  messageCount: number;
+  cwd: string;
+  /** How many times Cockpit restarted and carried this same run on. Two in a
+   *  row means the run is not brought back a third time. */
+  restartCount?: number;
+  /** The run stopped because it posted questions on the issue. That is a
+   *  hand-off, not a failure: when the answers release the stage, a rule with
+   *  continueSession carries on in this same session. */
+  stoppedForAnswers?: boolean;
 }
 
 /** How a message sent while Claude is working is delivered. */
 export interface SendOptions {
   /** Hold it in cockpit's queue until the turn ends, instead of handing it to Claude mid-turn. */
   afterTurn?: boolean;
+  /** The user sent this from a page, so it opens a real user turn: finished
+   *  task rows from the previous turn clear. Engine nudges and queue flushes
+   *  leave it unset. */
+  userTurn?: boolean;
 }
 
 // Client -> Server messages
@@ -642,6 +892,16 @@ export type ClientMessage =
       allowed: boolean;
       permissionMode?: PermissionMode;
       suggestionIndex?: number;
+      /** What the model is told when the answer is no. Plan review sends its
+       *  feedback here, so it arrives as the answer to the plan itself. */
+      denyMessage?: string;
+      /** ExitPlanMode only: the plan as the user approved it, when they edited
+       *  it or added notes. Replaces the text the model proposed. */
+      planText?: string;
+      /** ExitPlanMode only: what the answer means for the plan, and the
+       *  markup behind it, kept with the plan's version. An approval that
+       *  clears the context is sent as a no, so the outcome is stated. */
+      plan?: { outcome?: PlanReviewOutcome; annotations?: PlanAnnotation[] };
     }
   | { type: "permission:set_bypass"; sessionId: string; enabled: boolean }
   | { type: "permission:set_mode"; sessionId: string; mode: SessionPermissionMode }
@@ -657,6 +917,7 @@ export type ClientMessage =
    *  the user is already watching. Null when it has navigated away from every
    *  session; `visible` is the document's own visibility. */
   | { type: "session:set_viewing"; sessionId: string | null; visible: boolean }
+  | { type: "session:set_peeking"; sessionId: string; peeking: boolean }
   | { type: "session:subscribe"; sessionIds: string[] }
   | { type: "question:response"; sessionId: string; requestId: string; answers: Record<string, string> }
   | { type: "message:cancel_queued"; sessionId: string }
@@ -665,7 +926,7 @@ export type ClientMessage =
   | { type: "message:delete_queued"; sessionId: string; messageId: string }
   | { type: "message:edit_queued"; sessionId: string; messageId: string }
   | { type: "history:request_more"; sessionId: string; beforeMessageId: string }
-  | { type: "watch:cwd"; cwd: string }
+  | { type: "watch:dirs"; cwd: string; dirs: string[] }
   | { type: "ping" };
 
 // Server -> Client messages
@@ -680,6 +941,7 @@ export type ServerMessage =
   | { type: "session:status"; sessionId: string; status: "idle" | "running" }
   | { type: "session:pending"; sessionId: string; count: number }
   | { type: "session:agents"; sessionId: string; count: number }
+  | { type: "session:program_status"; sessionId: string; root: ProgramStatusRecord | null; children: ProgramStatusRecord[] }
   | { type: "session:fs_changed"; cwd: string }
   | { type: "session:error"; sessionId: string; error: string }
   | {
@@ -691,9 +953,13 @@ export type ServerMessage =
       suggestions?: PermissionSuggestion[];
       planFilePath?: string;
       planContent?: string;
+      /** Which stored version of the session's plan this request is about. */
+      planVersion?: number;
       configProposal?: { toolName: string; domain: string; action: string; displayName?: string; idNames?: Record<string, string> };
+      /** Set when a subagent raised the request, so the card names it. */
+      agent?: RequestAgent;
     }
-  | { type: "question:request"; sessionId: string; requestId: string; questions: string }
+  | { type: "question:request"; sessionId: string; requestId: string; questions: string; agent?: RequestAgent }
   /** A pending request is gone — answered here, answered from a push, or
    *  dropped when the turn ended. Anything still showing its card or banner
    *  clears it. */
@@ -713,6 +979,8 @@ export type ServerMessage =
       /** A finished turn's last message, so the banner can be read without
        *  opening the session. */
       summary?: string;
+      /** Set when a subagent raised the request, so the banner names it. */
+      agent?: RequestAgent;
     }
   | { type: "session:clear"; sessionId: string }
   | { type: "session:system"; sessionId: string; text: string }
@@ -721,8 +989,10 @@ export type ServerMessage =
   | { type: "assistant:tool_progress"; sessionId: string; toolId: string; content: string }
   | { type: "session:rate_limit"; sessionId: string; status: string; retryAfterMs?: number }
   | { type: "session:suggestions"; sessionId: string; suggestions: string[] }
-  | { type: "session:task_update"; sessionId: string; task: BackgroundTask }
-  | { type: "session:task_sync"; sessionId: string; tasks: BackgroundTask[] }
+  /** `clearBlocked` is set only by the request's resolution, so an ordinary
+   *  activity update cannot take a blocked row off blocked. */
+  | { type: "session:task_update"; sessionId: string; task: BackgroundTask; clearBlocked?: boolean }
+  | { type: "session:task_sync"; sessionId: string; tasks: BackgroundTask[]; clearFinished?: boolean }
   | { type: "session:init"; sessionId: string; data: InitData }
   | {
       type: "history";

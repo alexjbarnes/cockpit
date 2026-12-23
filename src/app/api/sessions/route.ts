@@ -2,14 +2,18 @@ import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import { isCwdIgnored } from "@/lib/ignored-folders";
 import { CONTEXT_SIZES, type ContextSize } from "@/lib/models";
+import { blockedFromSnapshot } from "@/lib/session-blocked";
+import { isUserSetName, scannedSessionName } from "@/lib/session-name";
 import { validateSession } from "@/server/auth";
 import { debugLog } from "@/server/debug-logger";
 import { getDefaults, isPermissionMode, parseSandbox } from "@/server/defaults";
 import { getJobSessionIds } from "@/server/job-storage";
 import { parseSessionNotifications } from "@/server/notification-settings";
 import { getCockpitDir } from "@/server/paths";
+import { getSessionPrefs } from "@/server/session-prefs";
 import { getSessionManager } from "@/server/singleton";
 import { scanAllSessions } from "@/server/transcript";
+import { getWorkflowSessionIds } from "@/server/workflow-storage";
 import type { SandboxConfig, SessionNotifications, SessionPermissionMode, ThinkingLevel } from "@/types";
 import { THINKING_LEVELS } from "@/types";
 
@@ -49,10 +53,27 @@ export async function GET(req: NextRequest) {
         // sidebar's poll overwrite the count the websocket had just delivered,
         // so the background-agent dot vanished within seconds of appearing.
         session.agentCount = running.agentCount;
+        // Same for the blocked dot: the scan cannot know about a TUI dialog.
+        const blocked = blockedFromSnapshot(manager.getProgramStatus(session.id));
+        if (blocked) session.blocked = blocked;
+        else delete session.blocked;
       }
+      const prefs = getSessionPrefs(session.id);
       const mem = knownMap.get(session.id);
       if (mem) {
-        session.name = mem.name;
+        // The scan has the stored title (or the first prompt); the memory
+        // entry is often still the folder's basename. A name the user set in
+        // Cockpit's /rename is in prefs and wins over both.
+        const folder = path.basename(session.cwd) || session.cwd;
+        const prefsName = prefs?.name;
+        session.name = scannedSessionName(session.name, mem.name, isUserSetName(prefsName, folder) ? prefsName : null);
+        // A sleeping session has no process, so it is absent from the live
+        // merge above; the flag rides in prefs so the sidebar shows it after a
+        // reload (or a server restart) too.
+        if (mem.sleeping) session.sleeping = true;
+        else delete session.sleeping;
+      } else if (prefs?.sleeping) {
+        session.sleeping = true;
       }
     }
   }
@@ -85,7 +106,8 @@ export async function GET(req: NextRequest) {
   // sessionId (a job spawns a real session whose transcript looks like any other);
   // the name checks remain as a fallback for sessions whose run record was pruned.
   const JOB_TITLE_PREFIX = "You are running as an autonomous scheduled job";
-  const jobSessionIds = getJobSessionIds();
+  // A workflow's run is hidden the same way: it is reached from its issue.
+  const jobSessionIds = new Set([...getJobSessionIds(), ...getWorkflowSessionIds()]);
   for (const group of groups) {
     group.sessions = group.sessions.filter(
       (s) => !jobSessionIds.has(s.id) && !s.name?.startsWith("[job] ") && !s.name?.startsWith(JOB_TITLE_PREFIX),

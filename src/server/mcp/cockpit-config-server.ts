@@ -5,13 +5,18 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { resolveProjectStatuses, sortIssuesByOrder } from "@/lib/issue-display";
 import { CONTEXT_SIZES } from "@/lib/models";
+import type { PlanVersion } from "@/lib/plan-review/types";
 import { rememberClaudeConfig } from "@/server/claude-config-guard";
 import { readClaudeUserConfig, updateClaudeUserConfig } from "@/server/claude-user-config";
 import { getDefaults, setDefaults } from "@/server/defaults";
 import { addInboxMessage } from "@/server/inbox";
+import { downloadInboxImages, removeInboxImages } from "@/server/inbox-images";
+import { embedImages, imagesForAgent } from "@/server/issue-images";
+import { readIssuePlan, writeIssuePlan } from "@/server/issue-plan";
 import {
-  addIssueAttachment,
+  addIssueAttachments,
   addIssueComment,
+  addIssueQuestions,
   allowedStatusesFor,
   applyIssueUpdate,
   applyProjectUpdate,
@@ -31,9 +36,34 @@ import { buildJob, deleteJob, getJob, getLatestRun, getRun, loadJobs, saveJob } 
 import { discoverMcpServerNames } from "@/server/mcp-discovery";
 import { getNotificationSettings, setNotificationSettings, updateNotificationSettings } from "@/server/notification-settings";
 import { addProvider, deleteProvider, getProviders, updateProvider } from "@/server/providers";
-import { getJobScheduler } from "@/server/singleton";
+import { getJobScheduler, getWorkflowEngine } from "@/server/singleton";
 import { findSessionCwd, loadTranscript } from "@/server/transcript";
-import type { InboxPriority, Issue, IssueActor, JobRun, NotificationProviderEntry, Project, ScheduledJob } from "@/types";
+import {
+  assignReusableWorkflow,
+  deleteReusableWorkflow,
+  deleteWorkflow,
+  loadReusableWorkflows,
+  type ReusableWorkflowInput,
+  reusableForProject,
+  ruleAt,
+  setProjectWorkflow,
+  setReusableWorkflow,
+  type WorkflowInput,
+  workflowForProject,
+} from "@/server/workflow-storage";
+import { reusableWorkflowView, workflowView } from "@/server/workflow-view";
+import type {
+  InboxPriority,
+  Issue,
+  IssueActor,
+  IssueQuestion,
+  JobRun,
+  NotificationProviderEntry,
+  Project,
+  ReusableWorkflow,
+  ScheduledJob,
+  WorkflowStatusRule,
+} from "@/types";
 import { ISSUE_STATUSES, SIMPLE_SCHEDULE_FREQUENCIES } from "@/types";
 import { isValidToken, lookupCaller, type McpCaller } from "./run-context";
 
@@ -141,11 +171,11 @@ function restoreRedacted<T>(incoming: T, stored: unknown): T {
  * job, or by a plain session that often runs with bypass permissions and
  * reads arbitrary repo content.
  */
-type McpScope = "assistant" | "job" | "session";
+type McpScope = "assistant" | "job" | "session" | "workflow";
 
 const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
-  add_inbox_message: ["job", "session"],
-  list_notify_targets: ["job", "session"],
+  add_inbox_message: ["job", "session", "workflow"],
+  list_notify_targets: ["job", "session", "workflow"],
   // Scheduled-job tools are open to interactive sessions by user decision
   // (2026-08-08): a session already runs with the user's shell, so it could
   // write a real crontab entry anyway — the MCP gate was inconvenience, not a
@@ -165,17 +195,72 @@ const TOOL_SCOPES: Record<string, readonly McpScope[]> = {
   // Phase 2.3: the native issue tracker. A plain session gets no cockpit
   // system prompt (see run-context.ts's McpCaller doc), so these tool
   // descriptions are its only affordance for using the tracker at all.
-  list_projects: ["assistant", "job", "session"],
+  // A workflow stage's run ("workflow") works on issues, so it has the issue and
+  // plan tools, but not the ones that create projects or rearrange a board:
+  // the order of a status is the user's.
+  list_projects: ["assistant", "job", "session", "workflow"],
   create_project: ["assistant", "job", "session"],
-  list_issues: ["assistant", "job", "session"],
-  get_issue: ["assistant", "job", "session"],
-  create_issue: ["assistant", "job", "session"],
-  update_issue: ["assistant", "job", "session"],
+  list_issues: ["assistant", "job", "session", "workflow"],
+  get_issue: ["assistant", "job", "session", "workflow"],
+  create_issue: ["assistant", "job", "session", "workflow"],
+  update_issue: ["assistant", "job", "session", "workflow"],
   reorder_issue: ["assistant", "job", "session"],
   reorder_issue_statuses: ["assistant", "job", "session"],
-  add_issue_comment: ["assistant", "job", "session"],
-  add_issue_attachment: ["assistant", "job", "session"],
+  add_issue_comment: ["assistant", "job", "session", "workflow"],
+  add_issue_questions: ["assistant", "job", "session", "workflow"],
+  add_issue_attachment: ["assistant", "job", "session", "workflow"],
+  set_issue_plan: ["assistant", "job", "session", "workflow"],
+  get_issue_plan: ["assistant", "job", "session", "workflow"],
+  // Workflows decide what runs unattended and with which permissions, so
+  // they are the user's to change: through the assistant or a session of
+  // theirs, never from a job or a workflow's own run, which would be rewriting its own rules.
+  list_workflows: ["assistant", "session"],
+  get_workflow: ["assistant", "session"],
+  update_workflow: ["assistant", "session"],
+  delete_workflow: ["assistant", "session"],
+  list_reusable_workflows: ["assistant", "session"],
+  get_reusable_workflow: ["assistant", "session"],
+  update_reusable_workflow: ["assistant", "session"],
+  delete_reusable_workflow: ["assistant", "session"],
 };
+
+/** A plan version as an agent reads it: the text, who wrote it, and what the
+ *  reviewer said. The reviewer's markup is left out, since `feedback` is that
+ *  markup already written out for an agent. */
+function planForAgent(version: PlanVersion, issue: Issue | undefined) {
+  return {
+    version: version.n,
+    content: issue ? imagesForAgent(issue, version.content) : version.content,
+    createdAt: version.createdAt,
+    author: version.author ?? null,
+    review: version.review
+      ? { outcome: version.review.outcome, feedback: version.review.feedback, reviewedAt: version.review.reviewedAt }
+      : null,
+  };
+}
+
+/**
+ * Why a workflow's run may not move an issue to `status`, or undefined when
+ * it may. An agent's work ends by moving its own issue to one of the statuses
+ * the workflow lists for where it works, and that list is the whole of what
+ * it can do to any issue's status: the workflow, not the agent, decides what
+ * follows what. Read from the stored workflow at the moment of the call, so an
+ * edit to the workflow applies to a run already going. Every other caller is
+ * unaffected.
+ */
+function stageMoveRefusal(caller: McpCaller, issue: Issue, status: string): string | undefined {
+  if (caller.kind !== "workflow" || status === issue.status) return undefined;
+  const { work } = caller;
+  if (issue.key.toUpperCase() !== work.issueKey.toUpperCase()) {
+    return `This run is working on ${work.issueKey} and can only change that issue's status. Comment on ${issue.key} instead.`;
+  }
+  const workflow = workflowForProject(getProject(work.projectId));
+  const rule = workflow ? ruleAt(workflow, work.workStatus) : undefined;
+  const moves = rule?.kind === "agent" ? rule.next : [];
+  if (moves.includes(status)) return undefined;
+  const listed = moves.map((m) => `"${m}"`).join(", ");
+  return `An agent working on ${issue.key} in "${work.workStatus}" cannot move it to "${status}". It can move it to: ${listed || "nothing"}.`;
+}
 
 function scopesFor(name: string): readonly McpScope[] {
   return TOOL_SCOPES[name] ?? ["assistant"];
@@ -198,7 +283,18 @@ const ISSUE_TOOLS = new Set([
   "reorder_issue",
   "reorder_issue_statuses",
   "add_issue_comment",
+  "add_issue_questions",
   "add_issue_attachment",
+  "set_issue_plan",
+  "get_issue_plan",
+  "list_workflows",
+  "get_workflow",
+  "update_workflow",
+  "delete_workflow",
+  "list_reusable_workflows",
+  "get_reusable_workflow",
+  "update_reusable_workflow",
+  "delete_reusable_workflow",
 ]);
 
 const ISSUES_DISABLED_ERROR = "The issue tracker is disabled. Turn it on in Settings → Appearance to use this tool.";
@@ -275,6 +371,14 @@ function actorFromCaller(caller: McpCaller): IssueActor {
       return { kind: "assistant" };
     case "job":
       return { kind: "job", jobId: caller.run.jobId, jobName: caller.run.jobName, runId: caller.run.runId };
+    case "workflow":
+      return {
+        kind: "workflow",
+        workStatus: caller.work.workStatus,
+        skill: caller.work.skill,
+        runId: caller.work.runId,
+        sessionId: caller.work.sessionId,
+      };
     case "session":
       return { kind: "session", sessionId: caller.sessionId, sessionName: caller.sessionName };
     default: {
@@ -296,6 +400,26 @@ function resolveProject(idOrPrefix: string): Project | undefined {
   const projects = loadProjects();
   const normalized = idOrPrefix.trim().toUpperCase();
   return projects.find((p) => p.id === idOrPrefix) ?? projects.find((p) => p.prefix.toUpperCase() === normalized);
+}
+
+/** A reusable workflow by id, then by name (case-insensitive). */
+function resolveReusable(idOrName: string): ReusableWorkflow | undefined {
+  const ref = idOrName.trim();
+  if (!ref) return undefined;
+  const all = loadReusableWorkflows();
+  return all.find((w) => w.id === ref) ?? all.find((w) => w.name.toLowerCase() === ref.toLowerCase());
+}
+
+/** One line per status with a rule, for the list tools. */
+function describeWorkflowStatuses(statuses: Record<string, WorkflowStatusRule>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(statuses).map(([status, rule]) => [
+      status,
+      rule.kind === "agent"
+        ? `agent runs ${rule.skill}, then ${rule.next.join(" or ")}`
+        : `waits for the user${rule.review ? " (plan review)" : ""}`,
+    ]),
+  );
 }
 
 /**
@@ -375,6 +499,57 @@ const JOB_SCHEDULE_SCHEMA = {
       required: ["type", "jobIds"],
     },
   ],
+};
+
+/** The rule shape shared by update_workflow and update_reusable_workflow, so
+ *  the two cannot drift. The server validates it in workflow-storage; this is
+ *  the model-facing description. */
+const WORKFLOW_STATUSES_SCHEMA = {
+  type: "object",
+  description: "By status name: a rule, or null to clear the status.",
+  additionalProperties: {
+    type: ["object", "null"],
+    properties: {
+      kind: { type: "string", enum: ["agent", "human"] },
+      skill: {
+        type: "string",
+        description: "agent: the skill's folder name under .claude/skills in a project's repo, or under ~/.claude/skills.",
+      },
+      next: {
+        type: "array",
+        description:
+          "agent: status names, the only ones it may move the issue to (at least one). human: {status, label, role?} objects, one per choice.",
+        items: {},
+      },
+      review: { type: "string", enum: ["plan"], description: "human: the issue's plan is reviewed here." },
+      model: { type: "string", description: "agent: a model id as get_job_options lists them. Omit for the default model." },
+      contextSize: { type: "string", enum: [...Object.keys(CONTEXT_SIZES)] },
+      thinkingLevel: { type: "string" },
+      runtime: { type: "string", enum: ["pty", "stream"] },
+      permission: {
+        type: "string",
+        enum: ["bypass", "allowlist", "ask"],
+        description:
+          "agent: bypass allows every tool; allowlist allows only allowedTools and mcpServers (the Skill tool and the cockpit issue tools always work); ask puts each prompt to the user.",
+      },
+      allowedTools: { type: "array", items: { type: "string" } },
+      mcpServers: { type: "array", items: { type: "string" } },
+      sandbox: { type: "boolean" },
+      maxDurationMinutes: { type: "number" },
+      maxRetries: { type: "number", description: "agent: extra attempts after a failed run, 0 to 5." },
+      maxParallel: { type: "number", description: "agent: issues worked in this status at once, per project using the workflow." },
+      workspace: {
+        type: "string",
+        enum: ["repo", "worktree"],
+        description: "agent: work in the project's folder, or in a git worktree and branch of the issue's own that Cockpit makes.",
+      },
+      continueSession: {
+        type: "boolean",
+        description: "agent: when an issue comes back to this status, carry on in the session that worked on it before.",
+      },
+      notifyProviders: { type: "array", items: { type: "string" } },
+    },
+  },
 };
 
 const TOOL_DEFINITIONS = [
@@ -547,7 +722,17 @@ const TOOL_DEFINITIONS = [
         messageStitching: { type: "boolean" },
         reviewsEnabled: { type: "boolean" },
         issuesEnabled: { type: "boolean" },
+        workflowsEnabled: {
+          type: "boolean",
+          description: "Let workflows start agent sessions on issues. Needs issuesEnabled. Turning it on is the user's decision.",
+        },
+        workflowsPaused: { type: "boolean", description: "Hold every workflow: no new run starts, and runs already going finish." },
+        workflowMaxParallel: {
+          type: "number",
+          description: "Agents working on issues at once across every project's workflow, 1 to 20. Each is a full CLI process.",
+        },
         modalPagesEnabled: { type: "boolean" },
+        planReviewAutoOpen: { type: "boolean", description: "Open a proposed plan in the Plan tab beside the chat (wide screens only)." },
         streamRuntimeEnabled: {
           type: "boolean",
           description: "Offer the deprecated Stream (headless) runtime. Existing Stream sessions and jobs keep working either way.",
@@ -727,6 +912,12 @@ const TOOL_DEFINITIONS = [
           description:
             "Provider ids to push this report to (e.g. Telegram) in addition to the inbox. Omit for inbox-only, no push. Resolve a name to an id with list_notify_targets first.",
         },
+        imageUrls: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Image URLs to attach to the message, up to 3. Cockpit downloads them itself: http or https, public hosts only, png/jpeg/gif/webp, 20 MB each. Use the site's own embed image URL when it has one. A failed download fails the call, so omit the image rather than retrying blindly.",
+        },
       },
       required: ["title", "body"],
     },
@@ -792,7 +983,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "get_issue",
     description:
-      'Get one issue by its key (e.g. "CK-12"): full title and description, every comment, every attachment, and its full activity/audit trail. Errors if the key does not resolve to a real issue.',
+      'Get one issue by its key (e.g. "CK-12"): full title and description, every comment, every attachment, and its full activity/audit trail, plus `plan`: the newest version of the issue\'s plan with the review of it, if it has been reviewed (null when the issue has no plan). The description is the requirement; the plan is how it will be done. A picture in a comment or in the plan is a markdown image whose target is the file it is stored in, which you can read. Errors if the key does not resolve to a real issue.',
     inputSchema: {
       type: "object",
       properties: { key: { type: "string", description: 'Issue key, e.g. "CK-12".' } },
@@ -802,13 +993,17 @@ const TOOL_DEFINITIONS = [
   {
     name: "create_issue",
     description:
-      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one, and every new issue starts in the "Backlog" status.',
+      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one. It starts in the "Backlog" status unless `status` names another status on the project\'s board.',
     inputSchema: {
       type: "object",
       properties: {
         project: { type: "string", description: 'Project id or prefix (e.g. "CK") to create the issue under.' },
         title: { type: "string" },
         description: { type: "string", description: "Markdown body. Optional." },
+        status: {
+          type: "string",
+          description: "A status on the project's board (from list_projects), e.g. Backlog or Refine Ready. Omit for Backlog.",
+        },
         priority: { type: "number", enum: [...PRIORITIES], description: "Linear's 0 (urgent) - 4 (low) scale. Optional." },
         labels: { type: "array", items: { type: "string" }, description: "Optional." },
       },
@@ -882,7 +1077,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "add_issue_comment",
     description:
-      "Add a comment to an issue, found by its key. The author is attributed automatically from your session/job/assistant identity — there is no author field to set.",
+      "Add a comment to an issue, found by its key. The author is attributed automatically from your session/job/assistant identity — there is no author field to set. To show a picture in it, write a markdown image whose target is the absolute path of the file, with a caption that says what it shows: `![Settings at phone width](/tmp/shots/settings-phone.png)`. The file is copied into the issue and shown where you wrote it, and the reader can open it full size. PNG, JPEG, GIF or WebP. Screenshots of what you built belong in the comment that hands the work over, so it can be judged from the issue.",
     inputSchema: {
       type: "object",
       properties: {
@@ -893,17 +1088,193 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "add_issue_questions",
+    description:
+      "Ask a person a set of questions on an issue, as a comment they answer in place. It renders like the questions a session asks: two to four options per question, each with an optional description, and the reader can write their own answer. Up to ten questions. The answers are saved on the comment, so read the issue again with get_issue to see them. `body` is the markdown lead-in above the card and may be empty. A workflow run that asks this way should stop without moving the issue: Cockpit holds that stage out of the queue and starts it again when the answers are saved.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
+        body: { type: "string", description: "Markdown shown above the questions. Optional." },
+        questions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          items: {
+            type: "object",
+            properties: {
+              question: { type: "string", description: "The question itself." },
+              header: { type: "string", description: "A short label shown above the question. Optional." },
+              options: {
+                type: "array",
+                minItems: 2,
+                maxItems: 4,
+                items: {
+                  type: "object",
+                  properties: {
+                    label: { type: "string", description: "The choice." },
+                    description: { type: "string", description: "A line explaining the choice. Optional." },
+                  },
+                  required: ["label"],
+                },
+              },
+            },
+            required: ["question", "options"],
+          },
+        },
+      },
+      required: ["key", "questions"],
+    },
+  },
+  {
     name: "add_issue_attachment",
     description:
-      "Attach a file to an issue, found by its key — the ui-reviewer agent's screenshots are the main use. `url` may be a remote URL or a local/cockpit-served path.",
+      "Attach files to an issue, found by its key — the ui-reviewer agent's screenshots are the main use. Give one file as `url` and `title`, or several as `attachments`, which are recorded as one activity entry rather than one each. A url may be a remote URL or a local/cockpit-served path.",
     inputSchema: {
       type: "object",
       properties: {
         key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
         url: { type: "string", description: "A remote URL or a local/cockpit-served path." },
         title: { type: "string" },
+        attachments: {
+          type: "array",
+          description: "Several files in one call. Ignored when `url` is given.",
+          items: {
+            type: "object",
+            properties: {
+              url: { type: "string", description: "A remote URL or a local/cockpit-served path." },
+              title: { type: "string" },
+            },
+            required: ["url", "title"],
+          },
+        },
       },
-      required: ["key", "url", "title"],
+      required: ["key"],
+    },
+  },
+  {
+    name: "set_issue_plan",
+    description:
+      "Write an issue's plan: how the work will be done, as markdown. The plan is kept apart from the description, which stays the requirement as the user wrote it, so never put the plan in the description. Each call with new text becomes the next numbered version and the earlier ones are kept; a person reviews the newest version and either approves it or sends it back with notes. When revising after a review, send the whole revised plan, not a patch. The author is attributed automatically. To show a picture in it, write a markdown image whose target is the absolute path of the file, with a caption that says what it shows: `![Settings at phone width](/tmp/shots/settings-phone.png)`. The file is copied into the issue and shown where you wrote it, and the reader can open it full size. PNG, JPEG, GIF or WebP. Use this to offer designs to choose between: one captioned picture for each, so the reviewer can say which.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
+        content: { type: "string", description: "The whole plan, as markdown. Open with a top-level heading that names it." },
+      },
+      required: ["key", "content"],
+    },
+  },
+  {
+    name: "get_issue_plan",
+    description:
+      "Read an issue's plan: one version in full (the newest unless `version` is given) with the review of it, and a list of every version with its author and outcome. A review with outcome \"changes_requested\" carries `feedback`, the reviewer's notes to address in the next version.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
+        version: { type: "number", description: "A version number. Omit for the newest." },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "list_workflows",
+    description:
+      "List every project and its workflow. A workflow says what happens to an issue at each of the project's statuses: nothing, an agent works on it by running a skill, or it waits for the user. A project uses either its own workflow or a reusable one it selects. For each project: whether it has a workflow, where it comes from (own, reusable, or missing when a selected reusable workflow has been removed), whether it is on, and its statuses that have a rule. Use list_reusable_workflows for the shared definitions themselves.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "get_workflow",
+    description:
+      "Get one project's effective workflow in full, with what is needed to change it: where it comes from (its own, or a reusable one with its name), the project's statuses in board order, the skills a run could use (the repo's .claude/skills/<name>/SKILL.md, or your ~/.claude/skills/<name>/SKILL.md), and `problems` listing anything that stops an agent starting, such as a skill a status names that neither place has. `workflow` is null when the project has none yet, and `source.kind` is \"missing\" when it selects a reusable workflow that no longer exists.",
+    inputSchema: {
+      type: "object",
+      properties: { project: { type: "string", description: "Project id or prefix, from list_projects." } },
+      required: ["project"],
+    },
+  },
+  {
+    name: "update_workflow",
+    description:
+      "Create or change a project's own workflow, or select a reusable one. Give only what changes. `reusable` selects a reusable workflow by name or id, and null returns the project to its own workflow. While a reusable one is selected, this tool cannot change `statuses`, `enabled` or `maxParallel`: change those with update_reusable_workflow, or set reusable: null first. The project's own workflow is kept while a reusable one is selected, so switching back restores it. " +
+      "`statuses` is keyed by status name and merges into the workflow: a status you name is set, null clears it (nothing happens there), and the rest are left as they are. A status the project does not have yet is added to its board. " +
+      'Two kinds of rule. {"kind":"agent","skill":"plan-issue","next":["Plan Review","Needs Detail"]}: while the issue is in this status an agent runs that skill and ends by moving the issue to one of `next`, the only statuses it may move it to. The status is also where its issues wait for an agent, so a stage is one status: there is no separate queue status, and an issue in it starts as soon as a slot is free. {"kind":"human","review":"plan","next":[{"status":"Implementation","label":"Approve","role":"approve"},{"status":"Refinement","label":"Send back","role":"sendBack"}]}: the issue waits for the user; with review "plan" they review the issue\'s plan and the two roles are required, without it each `next` entry is a button. ' +
+      "An agent's `next` may not name its own status. Done and Cancelled cannot have an agent. " +
+      "The skill must exist in the repo at .claude/skills/<skill>/SKILL.md, or in your user skills at ~/.claude/skills/<skill>/SKILL.md; the repo's copy wins. When the rule uses the issue's own worktree (the default is the project folder), a repo skill must be committed and on the project's base branch, since the worktree is cut from it; a user skill is always available. " +
+      "What such a skill must do, since it runs with nobody watching: it is told the issue's key; it reads the issue with get_issue (the description is the requirement, `plan` the approved plan with any review feedback, the comments what came before); it does its work in the directory it is given and makes no worktree or branch of its own; a planning skill writes the plan with set_issue_plan and leaves the description alone; it asks with add_issue_questions only when the outcome depends on the answer, posts them and stops; the stage is held until they are answered, then starts again; and its last action is update_issue moving the issue to one of the statuses it is told it may use. " +
+      "Turning a workflow on lets agents start by themselves and widening an agent's permissions lets them do more unattended: both are the user's decision. Returns the saved workflow and any statuses added to the project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string", description: "Project id or prefix, from list_projects." },
+        reusable: {
+          type: ["string", "null"],
+          description:
+            "A reusable workflow's name or id to select for this project, or null to return to the project's own workflow. Omit to leave the source alone.",
+        },
+        enabled: { type: "boolean", description: "Off: no new run starts for it. Runs already going finish." },
+        maxParallel: { type: "number", description: "Issues worked at once in this project, 1 to 50." },
+        replace: { type: "boolean", description: "With statuses: they are the whole workflow, and every status not named is cleared." },
+        statuses: WORKFLOW_STATUSES_SCHEMA,
+      },
+      required: ["project"],
+    },
+  },
+  {
+    name: "delete_workflow",
+    description:
+      "Remove a project's own workflow. Agents working on its issues are stopped and nothing of it stays held. The project's issues, statuses and run history are not touched. A project using a reusable workflow is refused: set reusable: null with update_workflow first.",
+    inputSchema: {
+      type: "object",
+      properties: { project: { type: "string", description: "Project id or prefix, from list_projects." } },
+      required: ["project"],
+    },
+  },
+  {
+    name: "list_reusable_workflows",
+    description:
+      "List every reusable workflow: a workflow defined outside any project and selected by one or more projects. For each: its id, name, whether it is on, its per-project limits, its statuses that have a rule, and the projects using it.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "get_reusable_workflow",
+    description:
+      "Get one reusable workflow in full: the workflow, the projects using it with any per-project problems (such as a skill missing from one project's repo), every skill it could name across those repos and your ~/.claude/skills, and the statuses it can be given rules for. Address it by id or name.",
+    inputSchema: {
+      type: "object",
+      properties: { reusable: { type: "string", description: "A reusable workflow's name or id, from list_reusable_workflows." } },
+      required: ["reusable"],
+    },
+  },
+  {
+    name: "update_reusable_workflow",
+    description:
+      "Create a reusable workflow, or change one. Omit `reusable` and give a `name` to create; give `reusable` (name or id) to change that one. Changes reach every project using it: a status it names that a project lacks is added to that project's board, and a hidden built-in it names is shown again. A project whose custom status differs only by case from the workflow's spelling is refused, because the shared spelling cannot be changed for one project. " +
+      "`statuses` is keyed by status name and merges: a status you name is set, null clears it, and the rest stay. The rule kinds are the same as update_workflow's: an agent running a skill with the statuses it may move to (its issues wait in the same status), or a status that waits for a person. `maxParallel` is issues worked at once in each project using it; a rule's `maxParallel` is the same within that status. " +
+      "A skill may be in a project's repo at .claude/skills/<skill>/SKILL.md or in your user skills at ~/.claude/skills/<skill>/SKILL.md; the repo's copy wins. A skill missing from one project's repo but present in your user directory still runs there. " +
+      "Removing a status here does not remove it from a project's board; issues in it are never orphaned. Returns the saved workflow and the projects whose boards gained statuses.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reusable: { type: "string", description: "A reusable workflow's name or id. Omit to create one." },
+        name: { type: "string", description: "Its name, unique among reusable workflows. Required when creating." },
+        enabled: { type: "boolean", description: "Off: no project using it starts a run. Runs already going finish." },
+        maxParallel: { type: "number", description: "Issues worked at once in each project using it, 1 to 50." },
+        replace: { type: "boolean", description: "With statuses: they are the whole workflow, and every status not named is cleared." },
+        statuses: WORKFLOW_STATUSES_SCHEMA,
+      },
+      required: [],
+    },
+  },
+  {
+    name: "delete_reusable_workflow",
+    description:
+      "Remove a reusable workflow that no project selects. While any project uses it the call is refused and the projects are named; set reusable: null with update_workflow for each first. Its runs are not a concern: a workflow nobody selects has none.",
+    inputSchema: {
+      type: "object",
+      properties: { reusable: { type: "string", description: "A reusable workflow's name or id, from list_reusable_workflows." } },
+      required: ["reusable"],
     },
   },
 ];
@@ -1003,6 +1374,15 @@ async function handleToolCall(
           // in which case dispatchNotification's default per-provider filter
           // decides, unchanged from today's behaviour.
           notifyProviders = explicitNotify ?? caller.run.notifyProviders;
+        } else if (caller.kind === "workflow") {
+          // A workflow's run reports like a job's: nobody is watching it, so its
+          // own configured targets apply unless it names others.
+          sessionId = caller.work.sessionId;
+          sessionName = `${caller.work.issueKey} ${caller.work.skill}`;
+          // The status's Notify setting is the whole answer for a workflow:
+          // no setting means no push (the inbox entry is still written), not
+          // dispatchNotification's "every enabled provider" default.
+          notifyProviders = explicitNotify ?? caller.work.notifyProviders ?? [];
         } else if (caller.kind === "session") {
           sessionId = caller.sessionId;
           sessionName = caller.sessionName;
@@ -1031,17 +1411,44 @@ async function handleToolCall(
           };
         }
 
-        const { entry, outcome } = addInboxMessage({
-          title,
-          body,
-          priority,
-          jobId,
-          jobName,
-          runId,
-          sessionId,
-          sessionName,
-          notifyProviders,
-        });
+        const imageUrls = Array.isArray(args.imageUrls)
+          ? (args.imageUrls as unknown[]).filter((url): url is string => typeof url === "string")
+          : [];
+        const messageId = imageUrls.length > 0 ? randomUUID() : undefined;
+        let images: Awaited<ReturnType<typeof downloadInboxImages>> | undefined;
+        if (messageId) {
+          try {
+            images = await downloadInboxImages(messageId, imageUrls);
+          } catch (err) {
+            return {
+              content: [
+                { type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : "Could not attach the image" }) },
+              ],
+              isError: true,
+            };
+          }
+        }
+
+        let entry: ReturnType<typeof addInboxMessage>["entry"];
+        let outcome: ReturnType<typeof addInboxMessage>["outcome"];
+        try {
+          ({ entry, outcome } = addInboxMessage({
+            id: messageId,
+            title,
+            body,
+            priority,
+            jobId,
+            jobName,
+            runId,
+            sessionId,
+            sessionName,
+            notifyProviders,
+            images,
+          }));
+        } catch (err) {
+          if (messageId) removeInboxImages(messageId);
+          throw err;
+        }
 
         if (rateLimitedNote) {
           return {
@@ -1245,7 +1652,11 @@ async function handleToolCall(
           "messageStitching",
           "reviewsEnabled",
           "issuesEnabled",
+          "workflowsEnabled",
+          "workflowsPaused",
+          "workflowMaxParallel",
           "modalPagesEnabled",
+          "planReviewAutoOpen",
           "streamRuntimeEnabled",
           "ignoredSessionFolders",
           "permissionMode",
@@ -1256,6 +1667,8 @@ async function handleToolCall(
           Object.entries(args).filter(([k]) => allowed.includes(k as (typeof allowed)[number])),
         ) as Parameters<typeof setDefaults>[0];
         const after = setDefaults(safe);
+        // Workflows switched on, unpaused or given more room: issues may be waiting.
+        getWorkflowEngine()?.kick();
         return { content: [{ type: "text", text: JSON.stringify({ before, after }, null, 2) }] };
       }
       case "list_providers":
@@ -1621,7 +2034,298 @@ async function handleToolCall(
         if (!issue) {
           return { content: [{ type: "text", text: JSON.stringify({ error: `Issue not found: ${key}` }) }], isError: true };
         }
-        return { content: [{ type: "text", text: JSON.stringify(issue, null, 2) }] };
+        const plan = readIssuePlan(issue.key).versions.at(-1);
+        // Pictures in the text are named by the files they are stored in,
+        // which an agent can open.
+        const comments = issue.comments.map((c) => ({ ...c, body: imagesForAgent(issue, c.body) }));
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...issue, comments, plan: plan ? planForAgent(plan, issue) : null }, null, 2) }],
+        };
+      }
+      case "list_workflows": {
+        const list = loadProjects()
+          .filter((p) => !p.archived)
+          .map((p) => {
+            const workflow = workflowForProject(p);
+            const shared = reusableForProject(p);
+            return {
+              project: p.prefix,
+              name: p.name,
+              hasWorkflow: !!workflow,
+              source: shared
+                ? { kind: "reusable", id: shared.id, name: shared.name }
+                : p.reusableWorkflowId
+                  ? { kind: "missing", id: p.reusableWorkflowId }
+                  : workflow
+                    ? { kind: "own" }
+                    : { kind: "none" },
+              ...(workflow
+                ? {
+                    enabled: workflow.enabled,
+                    maxParallel: workflow.maxParallel,
+                    statuses: describeWorkflowStatuses(workflow.statuses),
+                  }
+                : {}),
+            };
+          });
+        return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
+      }
+      case "get_workflow":
+      case "update_workflow":
+      case "delete_workflow": {
+        const ref = typeof args.project === "string" ? args.project.trim() : "";
+        const project = ref ? resolveProject(ref) : undefined;
+        if (!project) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ error: `Project not found: ${ref || "(none given)"}. Use list_projects.` }) }],
+            isError: true,
+          };
+        }
+        if (name === "get_workflow") {
+          return { content: [{ type: "text", text: JSON.stringify(workflowView(project), null, 2) }] };
+        }
+        if (name === "delete_workflow") {
+          if (project.reusableWorkflowId) {
+            const shared = reusableForProject(project);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    error: `${project.name} uses the reusable workflow "${shared?.name ?? project.reusableWorkflowId}". Set reusable: null with update_workflow first.`,
+                  }),
+                },
+              ],
+              isError: true,
+            };
+          }
+          // Its runs are stopped before it goes, while the engine can still tell whose they are.
+          getWorkflowEngine()?.forget(project.id);
+          const deleted = deleteWorkflow(project.id);
+          return { content: [{ type: "text", text: JSON.stringify({ deleted }) }] };
+        }
+
+        // update_workflow: resolve the resulting source first, then apply rules
+        // only to the project's own workflow.
+        let current = project;
+        let sourceChanged = false;
+        const ruleFields = ["enabled", "maxParallel", "statuses", "replace"].filter((key) => args[key] !== undefined);
+        if (args.reusable !== undefined) {
+          if (args.reusable !== null && typeof args.reusable !== "string") {
+            return {
+              content: [{ type: "text", text: JSON.stringify({ error: "reusable must be a workflow name or id, or null" }) }],
+              isError: true,
+            };
+          }
+          if (args.reusable === null) {
+            if (current.reusableWorkflowId !== undefined) {
+              current = assignReusableWorkflow(current, null);
+              sourceChanged = true;
+            }
+          } else {
+            const shared = resolveReusable(args.reusable);
+            if (!shared) {
+              const names = loadReusableWorkflows().map((w) => w.name);
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      error: `Reusable workflow not found: ${args.reusable}.${names.length > 0 ? ` Known: ${names.join(", ")}.` : ""} Use list_reusable_workflows.`,
+                    }),
+                  },
+                ],
+                isError: true,
+              };
+            }
+            if (ruleFields.length > 0) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      error: `${current.name} would use the reusable workflow "${shared.name}", whose rules are changed with update_reusable_workflow. Set reusable: null to change its own workflow instead.`,
+                    }),
+                  },
+                ],
+                isError: true,
+              };
+            }
+            if (current.reusableWorkflowId !== shared.id) {
+              current = assignReusableWorkflow(current, shared.id);
+              sourceChanged = true;
+            }
+          }
+        }
+        const sharedNow = reusableForProject(current);
+        if (sharedNow && ruleFields.length > 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  error: `${current.name} uses the reusable workflow "${sharedNow.name}". Change it with update_reusable_workflow, or set reusable: null first.`,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        if (sourceChanged) getWorkflowEngine()?.forget(project.id);
+
+        let addedStatuses: string[] = [];
+        if (!sharedNow) {
+          // Only the fields the schema names, so nothing else a caller sends
+          // can ride into the stored workflow.
+          const patch: WorkflowInput = {};
+          if (args.enabled !== undefined) patch.enabled = args.enabled as boolean;
+          if (args.maxParallel !== undefined) patch.maxParallel = args.maxParallel as number;
+          if (args.statuses !== undefined) patch.statuses = args.statuses;
+          if (args.replace === true) patch.replace = true;
+          const saved = setProjectWorkflow(current, patch);
+          addedStatuses = saved.added;
+        }
+        getWorkflowEngine()?.kick();
+        const view = workflowView(getProject(current.id) ?? current);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ workflow: view.workflow, source: view.source, addedStatuses, problems: view.problems }, null, 2),
+            },
+          ],
+        };
+      }
+      case "list_reusable_workflows": {
+        const projects = loadProjects();
+        const list = loadReusableWorkflows().map((workflow) => ({
+          id: workflow.id,
+          name: workflow.name,
+          enabled: workflow.enabled,
+          maxParallel: workflow.maxParallel,
+          statuses: describeWorkflowStatuses(workflow.statuses),
+          usedBy: projects.filter((p) => p.reusableWorkflowId === workflow.id).map((p) => p.prefix),
+        }));
+        return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
+      }
+      case "get_reusable_workflow":
+      case "update_reusable_workflow":
+      case "delete_reusable_workflow": {
+        const ref = typeof args.reusable === "string" ? args.reusable.trim() : "";
+        if (name === "update_reusable_workflow" && !ref) {
+          if (args.name === undefined) {
+            return {
+              content: [
+                { type: "text", text: JSON.stringify({ error: "Give name to create a reusable workflow, or reusable to change one" }) },
+              ],
+              isError: true,
+            };
+          }
+          const input: ReusableWorkflowInput = { name: args.name };
+          if (args.enabled !== undefined) input.enabled = args.enabled;
+          if (args.maxParallel !== undefined) input.maxParallel = args.maxParallel;
+          if (args.statuses !== undefined) input.statuses = args.statuses;
+          if (args.replace === true) input.replace = true;
+          const saved = setReusableWorkflow(input);
+          getWorkflowEngine()?.kick();
+          const view = reusableWorkflowView(saved.workflow);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ workflow: view.workflow, usedBy: view.usedBy, projects: saved.projects }, null, 2),
+              },
+            ],
+          };
+        }
+        const existing = ref ? resolveReusable(ref) : undefined;
+        if (!existing) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ error: `Reusable workflow not found: ${ref || "(none given)"}. Use list_reusable_workflows.` }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        if (name === "get_reusable_workflow") {
+          return { content: [{ type: "text", text: JSON.stringify(reusableWorkflowView(existing), null, 2) }] };
+        }
+        if (name === "delete_reusable_workflow") {
+          try {
+            const deleted = deleteReusableWorkflow(existing.id);
+            return { content: [{ type: "text", text: JSON.stringify({ deleted }) }] };
+          } catch (err) {
+            return {
+              content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }) }],
+              isError: true,
+            };
+          }
+        }
+        const input: ReusableWorkflowInput = { id: existing.id };
+        if (args.name !== undefined) input.name = args.name;
+        if (args.enabled !== undefined) input.enabled = args.enabled;
+        if (args.maxParallel !== undefined) input.maxParallel = args.maxParallel;
+        if (args.statuses !== undefined) input.statuses = args.statuses;
+        if (args.replace === true) input.replace = true;
+        const saved = setReusableWorkflow(input);
+        getWorkflowEngine()?.kick();
+        const view = reusableWorkflowView(saved.workflow);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ workflow: view.workflow, usedBy: view.usedBy, projects: saved.projects }, null, 2),
+            },
+          ],
+        };
+      }
+      case "set_issue_plan": {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        if (!key) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: "key is required" }) }], isError: true };
+        }
+        const written = writeIssuePlan(key, args.content, actorFromCaller(caller), Date.now(), { embedImages: true });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                written.created
+                  ? { written: { version: written.version.n } }
+                  : {
+                      unchanged: { version: written.version.n },
+                      note: "This is the same text as the newest version, so no new version was made.",
+                    },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      }
+      case "get_issue_plan": {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        if (!key) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: "key is required" }) }], isError: true };
+        }
+        const { versions } = readIssuePlan(key);
+        const wanted = typeof args.version === "number" ? versions.find((v) => v.n === args.version) : versions.at(-1);
+        if (!wanted) {
+          const error = versions.length === 0 ? `${key} has no plan yet` : `${key} has no plan version ${args.version}`;
+          return { content: [{ type: "text", text: JSON.stringify({ error }) }], isError: true };
+        }
+        const list = versions.map((v) => ({
+          version: v.n,
+          createdAt: v.createdAt,
+          author: v.author ?? null,
+          outcome: v.review?.outcome ?? null,
+        }));
+        return {
+          content: [{ type: "text", text: JSON.stringify({ plan: planForAgent(wanted, getIssue(key)), versions: list }, null, 2) }],
+        };
       }
       case "create_issue": {
         const projectArg = typeof args.project === "string" ? args.project.trim() : "";
@@ -1642,6 +2346,7 @@ async function handleToolCall(
         }
 
         const description = typeof args.description === "string" ? args.description : undefined;
+        const status = typeof args.status === "string" ? args.status.trim() : undefined;
 
         let priority: 0 | 1 | 2 | 3 | 4 | undefined;
         if (args.priority !== undefined) {
@@ -1662,13 +2367,13 @@ async function handleToolCall(
           labels = args.labels as string[];
         }
 
-        // buildIssue's IssueInput type has no key/id/createdAt/activity/status
-        // field at all (see issue-storage.ts), so nothing the caller put in
-        // args under those names — however plausible-looking — ever reaches
-        // the stored issue. Only the five fields picked out above are read,
-        // and the actor comes from the token, never from args.
+        // buildIssue's IssueInput type has no key/id/createdAt/activity field
+        // at all (see issue-storage.ts), so nothing the caller put in args
+        // under those names — however plausible-looking — ever reaches the
+        // stored issue. Only the fields picked out above are read, and the
+        // actor comes from the token, never from args.
         const actor = actorFromCaller(caller);
-        const issue = buildIssue({ projectId: project.id, title, description, priority, labels }, actor);
+        const issue = buildIssue({ projectId: project.id, title, description, status, priority, labels }, actor);
         saveIssue(issue);
         return { content: [{ type: "text", text: JSON.stringify({ created: issue }, null, 2) }] };
       }
@@ -1708,6 +2413,8 @@ async function handleToolCall(
               isError: true,
             };
           }
+          const refusal = stageMoveRefusal(caller, issue, args.status);
+          if (refusal) return { content: [{ type: "text", text: JSON.stringify({ error: refusal }) }], isError: true };
           patch.status = args.status;
         }
         if (args.priority !== undefined) {
@@ -1866,18 +2573,25 @@ async function handleToolCall(
         }
 
         const actor = actorFromCaller(caller);
-        const updated = addIssueComment(issue, body, actor);
+        // A picture named by its file is copied into the issue and shown in
+        // the comment. Throws for one that is missing or not an image, which
+        // the outer catch turns into an isError response.
+        const embedded = embedImages(issue, body);
+        const updated = addIssueComment(embedded.issue, embedded.markdown, actor);
         saveIssue(updated);
         const comment = updated.comments[updated.comments.length - 1];
         return { content: [{ type: "text", text: JSON.stringify({ added: comment, issue: updated }, null, 2) }] };
       }
-      case "add_issue_attachment": {
+      case "add_issue_questions": {
         const key = typeof args.key === "string" ? args.key.trim() : "";
-        const url = typeof args.url === "string" ? args.url.trim() : "";
-        const title = typeof args.title === "string" ? args.title.trim() : "";
-        if (!key || !url || !title) {
+        const body = typeof args.body === "string" ? args.body : "";
+        const questions = Array.isArray(args.questions) ? (args.questions as IssueQuestion[]) : [];
+        if (!key) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: "key is required" }) }], isError: true };
+        }
+        if (questions.length === 0) {
           return {
-            content: [{ type: "text", text: JSON.stringify({ error: "key, url and title are all required and must be non-empty" }) }],
+            content: [{ type: "text", text: JSON.stringify({ error: "questions must be a non-empty array" }) }],
             isError: true,
           };
         }
@@ -1887,16 +2601,67 @@ async function handleToolCall(
         }
 
         const actor = actorFromCaller(caller);
-        // Copies a local file into the issue-attachments root, because the
+        // The body is a lead-in, so it goes through the same image embedding
+        // as a comment; storage validates the questions themselves.
+        const embedded = embedImages(issue, body);
+        let updated: Issue;
+        try {
+          updated = addIssueQuestions(embedded.issue, embedded.markdown, questions, actor);
+          saveIssue(updated);
+        } catch (err) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ error: err instanceof Error ? err.message : "Failed to add questions" }) }],
+            isError: true,
+          };
+        }
+        const comment = updated.comments[updated.comments.length - 1];
+        return { content: [{ type: "text", text: JSON.stringify({ added: comment, issue: updated }, null, 2) }] };
+      }
+      case "add_issue_attachment": {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        const singleUrl = typeof args.url === "string" ? args.url.trim() : "";
+        const singleTitle = typeof args.title === "string" ? args.title.trim() : "";
+        const rawList = Array.isArray(args.attachments) ? args.attachments : [];
+        const wanted: { url: string; title: string }[] = [];
+        if (singleUrl) {
+          wanted.push({ url: singleUrl, title: singleTitle });
+        } else {
+          for (const entry of rawList) {
+            const url = typeof (entry as { url?: unknown })?.url === "string" ? (entry as { url: string }).url.trim() : "";
+            const title = typeof (entry as { title?: unknown })?.title === "string" ? (entry as { title: string }).title.trim() : "";
+            wanted.push({ url, title });
+          }
+        }
+        if (!key || wanted.length === 0 || wanted.some((a) => !a.url || !a.title)) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ error: "key is required, and every attachment needs a non-empty url and title" }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const issue = getIssue(key);
+        if (!issue) {
+          return { content: [{ type: "text", text: JSON.stringify({ error: `Issue not found: ${key}` }) }], isError: true };
+        }
+
+        const actor = actorFromCaller(caller);
+        // Copies local files into the issue-attachments root, because the
         // caller's path is usually one it does not own the lifetime of (a
         // chat attachment the PTY adapter deletes on the next message, a
         // screenshot in a temp dir). Throws for a missing file, which the
         // outer catch turns into an isError response.
-        const storedUrl = persistAttachmentFile(issue.key, url);
-        const updated = addIssueAttachment(issue, { title, url: storedUrl }, actor);
+        const stored = wanted.map((a) => ({ title: a.title, url: persistAttachmentFile(issue.key, a.url) }));
+        const updated = addIssueAttachments(issue, stored, actor);
         saveIssue(updated);
-        const attachment = updated.attachments[updated.attachments.length - 1];
-        return { content: [{ type: "text", text: JSON.stringify({ added: attachment, issue: updated }, null, 2) }] };
+        const added = updated.attachments.slice(issue.attachments.length);
+        // One file reads as one attachment, as it always has; a batch is a list.
+        return {
+          content: [{ type: "text", text: JSON.stringify({ added: singleUrl ? added[0] : added, issue: updated }, null, 2) }],
+        };
       }
       default:
         return { content: [{ type: "text", text: JSON.stringify({ error: `Unknown tool: ${name}` }) }], isError: true };

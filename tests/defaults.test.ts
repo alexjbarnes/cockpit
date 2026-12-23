@@ -37,12 +37,18 @@ describe("defaults", () => {
       messageStitching: true,
       reviewsEnabled: true,
       issuesEnabled: false,
+      workflowsEnabled: false,
+      workflowsPaused: false,
+      workflowMaxParallel: 2,
       modalPagesEnabled: true,
+      planReviewAutoOpen: true,
       telemetryEnabled: false,
       allowSonnet1m: false,
       sessionAlerts: false,
       streamRuntimeEnabled: false,
       ignoredSessionFolders: [],
+      hibernateIdleSessions: true,
+      hibernateIdleMinutes: 30,
     });
   });
 
@@ -73,12 +79,18 @@ describe("defaults", () => {
       messageStitching: true,
       reviewsEnabled: true,
       issuesEnabled: false,
+      workflowsEnabled: false,
+      workflowsPaused: false,
+      workflowMaxParallel: 2,
       modalPagesEnabled: true,
+      planReviewAutoOpen: true,
       telemetryEnabled: false,
       allowSonnet1m: false,
       sessionAlerts: false,
       streamRuntimeEnabled: false,
       ignoredSessionFolders: [],
+      hibernateIdleSessions: true,
+      hibernateIdleMinutes: 30,
     });
   });
 

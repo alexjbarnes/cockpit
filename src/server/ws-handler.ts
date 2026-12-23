@@ -2,17 +2,19 @@ import { existsSync } from "node:fs";
 import type { Server as HTTPServer, IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import { splitFrame } from "@/lib/ws-frames";
 import type { ClientMessage, ServerMessage } from "@/types";
+import { linkAttachments } from "./attachment-links";
 import { extractTokenFromQuery, validateSession } from "./auth";
 // loadLastUsage no longer needed - usage is returned by loadTranscript
 import { debugLog, logClientMessage, logDiag, logParsedEvent, logServerMessage, logStatus } from "./debug-logger";
+import { watchDirectories } from "./dir-watcher";
 import type { ParsedEvent } from "./event-parser";
-import { watchCwd } from "./fs-watcher";
-import { findLatestPlanFile, readPlanFile } from "./plans";
+import { permissionAnswerExtras, recordSessionPlanAnswer } from "./plans";
 import { onSessionAttention, onSessionRequestResolved } from "./session-attention";
 import { SessionManager } from "./session-manager";
 import { getSessionPrefs } from "./session-prefs";
-import { forgetViewer, setViewer } from "./session-viewers";
+import { forgetViewer, setPeeking, setViewer } from "./session-viewers";
 import type { TerminalManager } from "./terminal-manager";
 import { findSessionCwd, readTranscriptCwd } from "./transcript";
 
@@ -122,7 +124,11 @@ export function createWebSocketHandler(
   sessionManager: SessionManager,
   terminalManager: TerminalManager,
 ): WebSocketServer {
-  const wss = new WebSocketServer({ noServer: true });
+  // Compressed (permessage-deflate; browsers negotiate it themselves). With
+  // pictures sent as links, what the chat socket carries is JSON text, which
+  // shrinks about five times, and a slow link feels that on every history and
+  // every transcript update. The terminal socket is unchanged.
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
   const terminalWss = new WebSocketServer({ noServer: true });
 
   setupTerminalWebSocket(terminalWss, terminalManager);
@@ -133,9 +139,10 @@ export function createWebSocketHandler(
   // on screen. Subscribed once per handler, not per socket, or every open
   // socket would multiply the events by the number of sockets.
   const broadcast = (message: ServerMessage) => {
-    const payload = JSON.stringify(message);
+    const parts = splitFrame(JSON.stringify(message), nextFrameId());
     for (const client of wss.clients) {
-      if (client.readyState === client.OPEN) client.send(payload);
+      if (client.readyState !== client.OPEN) continue;
+      for (const part of parts) client.send(part);
     }
   };
 
@@ -213,8 +220,8 @@ export function createWebSocketHandler(
     const sessionCleanups = new Map<string, Array<() => void>>();
     // Lightweight status-only subscriptions for sidebar
     let watchCleanups: Array<() => void> = [];
-    // Explicit cwd watches requested by pages (e.g. changes view)
-    let cwdWatchCleanups: Array<() => void> = [];
+    // Folder watches requested by the Files tree for the folders it has open
+    let dirWatchCleanups: Array<() => void> = [];
 
     function subscribeSession(sessionId: string): void {
       const prev = sessionCleanups.get(sessionId);
@@ -223,15 +230,6 @@ export function createWebSocketHandler(
       }
       const cleanups: Array<() => void> = [];
       sessionCleanups.set(sessionId, cleanups);
-
-      const cwd = sessionManager.getSessionCwd(sessionId);
-      if (cwd) {
-        cleanups.push(
-          watchCwd(cwd, () => {
-            send(ws, { type: "session:fs_changed", cwd });
-          }),
-        );
-      }
 
       const unsubEvent = sessionManager.subscribe(sessionId, (event: ParsedEvent) => {
         logParsedEvent(sessionId, event);
@@ -255,6 +253,11 @@ export function createWebSocketHandler(
         send(ws, { type: "session:agents", sessionId, count });
       });
       if (unsubAgents) cleanups.push(unsubAgents);
+
+      const unsubProgramStatus = sessionManager.onProgramStatus(sessionId, (snapshot) => {
+        send(ws, { type: "session:program_status", sessionId, root: snapshot.root, children: snapshot.children });
+      });
+      if (unsubProgramStatus) cleanups.push(unsubProgramStatus);
 
       const unsubError = sessionManager.onError(sessionId, (error) => {
         send(ws, { type: "session:error", sessionId, error });
@@ -448,6 +451,7 @@ export function createWebSocketHandler(
                   sessionId: msg.sessionId,
                   requestId: req.requestId,
                   questions: req.toolInput,
+                  ...(req.agent ? { agent: req.agent } : {}),
                 });
               } else {
                 const permMsg: ServerMessage & { type: "permission:request" } = {
@@ -457,9 +461,11 @@ export function createWebSocketHandler(
                   toolName: req.toolName,
                   input: req.toolInput,
                 };
-                if (req.planFilePath) {
+                if (req.agent) permMsg.agent = req.agent;
+                if (req.planFilePath || req.planContent) {
                   permMsg.planFilePath = req.planFilePath;
                   permMsg.planContent = req.planContent;
+                  permMsg.planVersion = req.planVersion;
                 }
                 if (req.configProposal) {
                   permMsg.configProposal = req.configProposal;
@@ -477,7 +483,6 @@ export function createWebSocketHandler(
             if (tasksOnConnect.length > 0) {
               send(ws, { type: "session:task_sync", sessionId: msg.sessionId, tasks: tasksOnConnect });
             }
-
             // A page arriving mid-turn resumes the turn counter from the user's
             // message instead of restarting it from now, which is what leaving
             // a long turn and coming back used to do.
@@ -531,6 +536,18 @@ export function createWebSocketHandler(
                 ...turnTiming,
               });
             }
+
+            // Claude's own state too, so a reloaded page knows a TUI dialog is
+            // waiting even though the reports that said so were sent before it
+            // connected. After history: a reconnect's first message must stay
+            // the history+status snapshot.
+            const programStatusOnConnect = sessionManager.getProgramStatus(msg.sessionId);
+            send(ws, {
+              type: "session:program_status",
+              sessionId: msg.sessionId,
+              root: programStatusOnConnect.root,
+              children: programStatusOnConnect.children,
+            });
 
             // Send in-progress streaming message if the CLI is mid-response.
             // Skip for PTY sessions - the transcript watcher provides message content.
@@ -686,7 +703,9 @@ export function createWebSocketHandler(
           if (!sessionCleanups.has(msg.sessionId)) {
             subscribeSession(msg.sessionId);
           }
-          const opts = { afterTurn: msg.afterTurn };
+          // A page's message is a real user turn, unlike an engine nudge or a
+          // queue flush: it clears the previous turn's finished task rows.
+          const opts = { afterTurn: msg.afterTurn, userTurn: true };
           const sent = sessionManager.sendMessage(msg.sessionId, msg.text, msg.images, msg.documents, opts);
           if (!sent) {
             sessionManager.recoverSession(msg.sessionId, { cwd: msg.cwd, pinExact: msg.historyView }).then((recovered) => {
@@ -798,18 +817,14 @@ export function createWebSocketHandler(
               suggestions = pending.permissionSuggestions;
             }
           }
-          sessionManager.respondToPermission(msg.sessionId, msg.requestId, msg.allowed, pending?.rawToolInput, suggestions);
+          const answer = permissionAnswerExtras(pending?.toolName, pending?.rawToolInput, msg);
+          if (pending?.toolName === "ExitPlanMode") recordSessionPlanAnswer(msg.sessionId, pending, msg);
+          sessionManager.respondToPermission(msg.sessionId, msg.requestId, msg.allowed, answer.toolInput, suggestions, answer.denyReason);
           break;
         }
 
         case "question:response": {
-          const pending = sessionManager.getPendingRequest(msg.sessionId, msg.requestId);
-          sessionManager.removePendingRequest(msg.sessionId, msg.requestId);
-          const originalQuestions = pending?.rawToolInput?.questions;
-          sessionManager.respondToPermission(msg.sessionId, msg.requestId, true, {
-            questions: originalQuestions || [],
-            answers: msg.answers,
-          });
+          sessionManager.answerQuestion(msg.sessionId, msg.requestId, msg.answers);
           break;
         }
 
@@ -865,6 +880,11 @@ export function createWebSocketHandler(
           break;
         }
 
+        case "session:set_peeking": {
+          setPeeking(wsId, msg.sessionId, msg.peeking);
+          break;
+        }
+
         case "session:restart": {
           sessionManager.restartSession(msg.sessionId);
           break;
@@ -883,9 +903,10 @@ export function createWebSocketHandler(
           for (const fn of watchCleanups) fn();
           watchCleanups = [];
 
-          const watchedCwds = new Set<string>();
-
           for (const id of msg.sessionIds) {
+            // An open session already holds a full subscription (session:connect);
+            // watching it again would send every change twice to this socket.
+            if (sessionCleanups.has(id)) continue;
             const unsubStatus = sessionManager.onStatus(id, (status) => {
               console.log(`[ws] onStatus (watch) fired: ${id.slice(0, 8)} -> ${status}`);
               send(ws, { type: "session:status", sessionId: id, status });
@@ -906,36 +927,28 @@ export function createWebSocketHandler(
             });
             if (unsubAgents) watchCleanups.push(unsubAgents);
 
+            // The sidebar shows a blocked dot for a session it is not open on,
+            // so it must hear about the report the session page would receive.
+            const unsubProgramStatus = sessionManager.onProgramStatus(id, (snapshot) => {
+              send(ws, { type: "session:program_status", sessionId: id, root: snapshot.root, children: snapshot.children });
+            });
+            if (unsubProgramStatus) watchCleanups.push(unsubProgramStatus);
+
             const unsubInfo = sessionManager.onInfoUpdated(id, (info) => {
               send(ws, { type: "session:info_updated", sessionId: id, info });
             });
             if (unsubInfo) watchCleanups.push(unsubInfo);
-
-            const cwd = sessionManager.getSessionCwd(id);
-            // A cockpit-agent session lives in the cockpit dir itself, where
-            // debug.jsonl, job runs and inbox writes land constantly; a
-            // recursive watch there would fire fs_changed for every write.
-            if (cwd && !watchedCwds.has(cwd) && !sessionManager.isCockpitAgentSession(id)) {
-              watchedCwds.add(cwd);
-              watchCleanups.push(
-                watchCwd(cwd, () => {
-                  send(ws, { type: "session:fs_changed", cwd });
-                }),
-              );
-            }
           }
           break;
         }
 
-        case "watch:cwd": {
-          // One watched cwd per socket. Every session switch sends this, and
-          // without dropping the previous watcher they accumulated for the
-          // life of the connection — so a socket that had visited five
-          // sessions kept reporting changes from all five, and each stale
-          // watcher drove a refetch in views that do not filter on cwd.
-          for (const fn of cwdWatchCleanups) fn();
-          cwdWatchCleanups = [
-            watchCwd(msg.cwd, () => {
+        case "watch:dirs": {
+          // The page sends the folders it has expanded. Replacing the set on
+          // every change means a socket that has moved to another session
+          // cannot keep reporting changes from the one before.
+          for (const fn of dirWatchCleanups) fn();
+          dirWatchCleanups = [
+            watchDirectories(msg.cwd, msg.dirs, () => {
               send(ws, { type: "session:fs_changed", cwd: msg.cwd });
             }),
           ];
@@ -954,8 +967,8 @@ export function createWebSocketHandler(
       sessionCleanups.clear();
       for (const fn of watchCleanups) fn();
       watchCleanups = [];
-      for (const fn of cwdWatchCleanups) fn();
-      cwdWatchCleanups = [];
+      for (const fn of dirWatchCleanups) fn();
+      dirWatchCleanups = [];
     });
   });
 
@@ -1108,14 +1121,25 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
         send(ws, {
           type: "session:task_update",
           sessionId,
+          ...(event.taskInfo.clearBlocked ? { clearBlocked: true } : {}),
           task: {
             taskId: event.taskInfo.taskId,
             toolUseId: event.taskInfo.toolUseId,
-            status: isProgress ? "running" : (event.taskInfo.status as "running" | "completed"),
+            status: event.taskInfo.status === "progress" ? "running" : event.taskInfo.status,
             title: isProgress ? undefined : event.taskInfo.title || event.taskInfo.description,
             description: event.taskInfo.description,
-            activity: isProgress ? event.taskInfo.description : undefined,
+            // "" clears the row's current tool on the client; an omitted field
+            // leaves it alone (JSON drops undefined).
+            activity: isProgress ? event.taskInfo.description : event.taskInfo.activity,
             summary: event.taskInfo.summary,
+            startedAt: event.taskInfo.startedAt,
+            lastActivityAt: event.taskInfo.lastActivityAt,
+            // What a blocked row waits on. Omitted when the update says
+            // nothing about it (JSON drops undefined).
+            blockedKind: event.taskInfo.blockedKind,
+            tokens: event.taskInfo.tokens,
+            toolUses: event.taskInfo.toolUses,
+            durationMs: event.taskInfo.durationMs,
           },
         });
       }
@@ -1123,7 +1147,12 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
 
     case "task_sync":
       if (event.tasks) {
-        send(ws, { type: "session:task_sync", sessionId, tasks: event.tasks });
+        send(ws, {
+          type: "session:task_sync",
+          sessionId,
+          tasks: event.tasks.map((task) => ({ ...task, status: task.status === "progress" ? ("running" as const) : task.status })),
+          ...(event.clearFinished ? { clearFinished: true } : {}),
+        });
       }
       break;
 
@@ -1133,7 +1162,8 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
       // synchronously in applyProcessedResult before this event is emitted,
       // which deletes their pendingRequests entry. Forward a prompt only for
       // a request the server is still waiting on.
-      if (!sessionManager.getPendingRequest(sessionId, requestId)) break;
+      const pending = sessionManager.getPendingRequest(sessionId, requestId);
+      if (!pending) break;
       const toolName = event.toolName || "";
 
       if (toolName === "AskUserQuestion") {
@@ -1142,6 +1172,7 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
           sessionId,
           requestId,
           questions: event.toolInput || "",
+          ...(pending.agent ? { agent: pending.agent } : {}),
         });
       } else {
         const permMsg: ServerMessage & { type: "permission:request" } = {
@@ -1152,15 +1183,15 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
           input: event.toolInput || "",
           suggestions: event.permissionSuggestions as import("@/types").PermissionSuggestion[] | undefined,
         };
-        if (toolName === "ExitPlanMode") {
-          const planPath = findLatestPlanFile();
-          if (planPath) {
-            permMsg.planFilePath = planPath;
-            permMsg.planContent = readPlanFile(planPath);
-          }
+        if (pending.agent) permMsg.agent = pending.agent;
+        // The plan is the one stored with the request when it arrived, so a
+        // client connecting later is shown the same text as one already here.
+        if (pending.planFilePath || pending.planContent) {
+          permMsg.planFilePath = pending.planFilePath;
+          permMsg.planContent = pending.planContent;
+          permMsg.planVersion = pending.planVersion;
         }
-        const pending = sessionManager.getPendingRequest(sessionId, requestId);
-        if (pending?.configProposal) {
+        if (pending.configProposal) {
           permMsg.configProposal = pending.configProposal;
         }
         send(ws, permMsg);
@@ -1170,9 +1201,22 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
   }
 }
 
+let frameId = 0;
+
+function nextFrameId(): number {
+  frameId = (frameId + 1) % Number.MAX_SAFE_INTEGER;
+  return frameId;
+}
+
 function send(ws: WebSocket, msg: ServerMessage): void {
-  if (ws.readyState === WebSocket.OPEN) {
-    logServerMessage(msg);
-    ws.send(JSON.stringify(msg));
-  }
+  if (ws.readyState !== WebSocket.OPEN) return;
+  // Pictures and documents go by link: inline, a few screenshots made every
+  // history and transcript update megabytes (attachment-links).
+  const out =
+    "messages" in msg && (msg.type === "history" || msg.type === "history:more" || msg.type === "session:transcript")
+      ? { ...msg, messages: linkAttachments(msg.messages) }
+      : msg;
+  logServerMessage(out);
+  // In parts when large, so a slow link shows progress (ws-frames).
+  for (const part of splitFrame(JSON.stringify(out), nextFrameId())) ws.send(part);
 }

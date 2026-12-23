@@ -27,7 +27,7 @@ Sections:
 
 - **Sessions.** Pinned and active sessions. Click any row to switch. Drag to reorder pinned sessions.
 - **Reviews.** Pinned PR reviews. Each row shows repo, PR number, title, and a status beacon. Hide this section entirely with the Reviews toggle in Settings.
-- **Files & changes.** One panel for the active session's working directory, with a Changes/Files switch at the top. Changes lists the working tree's modified, added and deleted files with their status colours and line counts; clicking one opens its diff. Files is the directory's file tree, with changed files still marked; clicking one opens the file. The chosen view is remembered. Git-ignored files are shown muted, generated folders such as `node_modules` and `dist` are left out, and the Open File button opens the same tree to reach anything it does not list. Commit checkboxes live in the full Changes tab.
+- **Files & changes.** One panel for the active session's working directory, with a Changes/Files switch at the top. Changes lists the working tree's modified, added and deleted files with their status colours and line counts; clicking one opens its diff. Files is the directory's file tree, with changed files still marked; clicking one opens the file. The chosen view is remembered. Git-ignored files are shown muted, generated folders such as `node_modules` and `dist` are left out, and the Open File button opens the same tree to reach anything it does not list. Commit checkboxes live in the full Changes tab. At 1280px or wider this panel is the session's [right rail](#tabbed-layout) and is not in the sidebar; between 768px and 1279px it stays here, and on a phone it is in the drawer.
 
 Status beacons on session and review rows:
 
@@ -60,6 +60,8 @@ Long histories use windowed rendering. The initial view loads 50 messages, with 
 ## Tabbed layout
 
 A session view is a set of tabs. Alongside the chat you can open file, diff, and changes tabs, plus an [embedded terminal](terminal.md). On wider screens you can split into two panes and drag tabs between them. Tabs and the split persist across page refreshes, so your layout comes back when you return.
+
+At 1280px or wider, Files & changes is a right-hand rail beside the tabs rather than a sidebar section. It is open by default, and the tab bar's Files & changes toggle (present even when Chat is the only tab) is the one control that opens and closes it. Drag its left edge to resize it between 220px and a quarter of the window (320px at 1280px, 400px at 1600px, at most 480px). Whether it is open and how wide it is are remembered per session in the browser. Below 1280px, including tablets and phones, there is no rail: the panel stays in the left sidebar, or the drawer on a phone, which still closes after you open a row.
 
 When Claude Code moves into a git worktree (the `EnterWorktree` tool), the session follows it: a Worktree tag above the tabs names it, and the file tree, diffs, changes view and new terminals read from the worktree. The last reported worktree is stored with the session, so a page reload keeps pointing there instead of falling back to the original checkout. A session opened for the first time since the value was introduced recovers it from its transcript, whose newest entry names the directory Claude last wrote from. The session itself keeps the directory it was created in, and a restarted CLI resumes in the worktree it was in, which its next hook reports.
 
@@ -97,14 +99,22 @@ Attached files appear as chips above the input. Remove them with the X.
 
 ## Plan mode
 
-When Claude proposes a plan, Cockpit detects it (writes to `~/.claude/plans/`) and shows a modal preview instead of inline tool output.
+When Claude proposes a plan, a card in the chat offers the ways to answer it, and the plan opens in a **Plan tab**: beside the chat on a wide screen, one tap away on a phone (Settings → Appearance turns the automatic opening off).
 
-Approval options:
+In the Plan tab:
 
-- Accept and continue. Claude executes the plan in the same session.
-- Accept and clear context. Cockpit clears the conversation, then runs the plan in a fresh context. The previous transcript is preserved (see Session linking below).
-- Reject with feedback. Provide notes; Claude revises before proposing again.
-- Reject. Claude stops.
+- Select text to comment on it, mark it for removal or suggest a replacement. On a phone, **Tap** selects a whole paragraph in one touch. Quick labels cover the common notes.
+- Add a note on the whole plan, or **Edit** the plan's text directly.
+- **Send to Claude** sends your markup back as the answer to the plan. Claude revises and proposes again in the same turn.
+- **Approve** as it stands, or with your notes and edits carried into the plan.
+- Every proposal is kept as a version. A revision shows what changed since the last one, **Changes** compares any two, and an earlier version opens with the notes you made on it. A plan for something else starts its own history.
+
+Ways to approve:
+
+- Continue. Claude executes the plan in the same session.
+- Clear context. Cockpit clears the conversation, then runs the plan in a fresh context. The previous transcript is preserved (see Session linking below).
+
+Typing in the card's box and sending it is the short way to send a plan back. Dismiss puts the plan aside without answering it.
 
 ## Permissions
 

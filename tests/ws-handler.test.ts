@@ -17,17 +17,24 @@ vi.mock("node:child_process", () => ({
   }),
 }));
 
-vi.mock("@/server/plans", () => ({
-  findLatestPlanFile: () => "/tmp/plan.md",
-  readPlanFile: () => "plan content",
+const recordSessionPlanAnswer = vi.hoisted(() => vi.fn());
+vi.mock("@/server/plans", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/plans")>()),
+  recordSessionPlanAnswer,
 }));
 
+import { FRAME_PART_CHARS, FrameAssembler } from "@/lib/ws-frames";
 import { createSession as createAuthSession, setupPassword } from "@/server/auth";
 import type { ParsedEvent } from "@/server/event-parser";
 import { SessionManager } from "@/server/session-manager";
 import { appendToBuffer, MAX_BUFFER } from "@/server/terminal-buffer";
 import { TerminalManager } from "@/server/terminal-manager";
 import { createWebSocketHandler } from "@/server/ws-handler";
+import type { ChatMessage } from "@/types";
+
+// A server starts per test; under a fully parallel run the first connect in a
+// file can take seconds on a loaded machine.
+vi.setConfig({ testTimeout: 30_000 });
 
 beforeAll(async () => {
   await setupPassword("test-password");
@@ -68,6 +75,24 @@ describe("WebSocket handler", () => {
       const ws = new WebSocket(`ws://localhost:${port}/ws?token=${validToken}`);
       ws.on("open", () => resolve(ws));
       ws.on("error", reject);
+    });
+  }
+
+  /** Connect the socket to a session and wait for the connect to finish: its
+   *  last frame is the queue state. Skipping a fixed number of frames instead
+   *  raced the reply a test then waited for, since how many frames a connect
+   *  sends, and when they land, varies. */
+  function connectSession(ws: WebSocket, sessionId: string): Promise<void> {
+    return new Promise((resolve) => {
+      const handler = (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === "session:queued" && msg.sessionId === sessionId) {
+          ws.removeListener("message", handler);
+          resolve();
+        }
+      };
+      ws.on("message", handler);
+      ws.send(JSON.stringify({ type: "session:connect", sessionId }));
     });
   }
 
@@ -119,6 +144,12 @@ describe("WebSocket handler", () => {
     ws.close();
   });
 
+  it("compresses the chat socket", async () => {
+    const ws = await connectWs();
+    expect(ws.extensions).toContain("permessage-deflate");
+    ws.close();
+  });
+
   it("responds to ping with pong", async () => {
     const ws = await connectWs();
     ws.send(JSON.stringify({ type: "ping" }));
@@ -141,20 +172,20 @@ describe("WebSocket handler", () => {
     const ws = await connectWs();
 
     const messages: Record<string, unknown>[] = [];
-    const collected = new Promise<void>((resolve) => {
-      ws.on("message", (data) => {
-        messages.push(JSON.parse(data.toString()));
-        if (messages.length >= 5) resolve();
-      });
-    });
+    ws.on("message", (data) => messages.push(JSON.parse(data.toString())));
 
     ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
 
-    await collected;
-
-    const types = messages.map((m) => m.type);
-    expect(types).toContain("history");
-    expect(types).toContain("session:connected");
+    // Wait for the two messages this test is about: a fixed message count
+    // depends on which optional ones the session happens to produce.
+    await vi.waitFor(
+      () => {
+        const types = messages.map((m) => m.type);
+        expect(types).toContain("history");
+        expect(types).toContain("session:connected");
+      },
+      { timeout: 15_000, interval: 20 },
+    );
 
     const historyMsg = messages.find((m) => m.type === "history");
     expect(historyMsg!.sessionId).toBe(session.id);
@@ -166,16 +197,59 @@ describe("WebSocket handler", () => {
     ws.close();
   });
 
+  it("sends a long history in parts, with its pictures as links", async () => {
+    // GitHub #97: one multi-megabyte message could not arrive before the page
+    // gave up on the socket, and each reconnect sent all of it again.
+    const info = manager.createSession("/tmp");
+    const real = await manager.getSession(info.id);
+    const picture = Buffer.alloc(30_000, 9).toString("base64");
+    const seeded: ChatMessage[] = [
+      {
+        id: "u1",
+        role: "user",
+        content: "see this",
+        toolUses: [],
+        blocks: [],
+        timestamp: 1,
+        images: [{ mediaType: "image/png", data: picture }],
+      },
+      { id: "a1", role: "assistant", content: "x".repeat(50_000), toolUses: [], blocks: [], timestamp: 2 },
+    ];
+    vi.spyOn(manager, "getSession").mockResolvedValue({ ...real!, messages: seeded });
+
+    const ws = await connectWs();
+    const raw: string[] = [];
+    const frames = new FrameAssembler();
+    const messages: Record<string, unknown>[] = [];
+    ws.on("message", (data) => {
+      const text = data.toString();
+      raw.push(text);
+      const whole = frames.accept(text);
+      if (whole !== null) messages.push(JSON.parse(whole));
+    });
+    ws.send(JSON.stringify({ type: "session:connect", sessionId: info.id }));
+    await vi.waitFor(() => expect(messages.map((m) => m.type)).toContain("history"), { timeout: 15_000, interval: 20 });
+
+    expect(Math.max(...raw.map((r) => r.length))).toBeLessThanOrEqual(FRAME_PART_CHARS + 32);
+    expect(raw.length).toBeGreaterThan(3);
+    const history = messages.find((m) => m.type === "history") as unknown as { messages: ChatMessage[] };
+    expect(history.messages[1].content).toBe("x".repeat(50_000));
+    expect(history.messages[0].images?.[0]).toMatchObject({
+      data: "",
+      url: expect.stringMatching(/^\/api\/attachments\/[0-9a-f]{64}\.png$/),
+    });
+    expect(raw.join("")).not.toContain(picture.slice(0, 200));
+    // Only what went out was linked: the session keeps its data.
+    expect(seeded[0].images?.[0].data).toBe(picture);
+    ws.close();
+  });
+
   describe("event routing through subscriptions", () => {
     it("routes text_delta events to assistant:text messages", async () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      // Connect to the session and collect initial messages
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      // Skip the initial connection messages
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       // Create a subscription to verify event types are handled
       let _eventReceived = false;
@@ -196,10 +270,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      // Collect initial messages
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       // Verify the subscription system is in place
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
@@ -214,10 +285,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      // Collect initial connection messages
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "tool_use_start") {
@@ -233,9 +301,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "tool_result") {
@@ -251,9 +317,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "permission_request") {
@@ -289,9 +353,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "task_update") {
@@ -307,9 +369,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "rate_limit") {
@@ -325,9 +385,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "prompt_suggestion") {
@@ -343,9 +401,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "message_done") {
@@ -361,9 +417,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "tool_children") {
@@ -379,9 +433,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "tool_progress") {
@@ -399,9 +451,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "permission_request") {
@@ -419,9 +469,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "permission_request" && event.toolName === "AskUserQuestion") {
@@ -458,9 +506,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       ws.close();
 
@@ -486,9 +532,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "message_done" && !event.message) {
@@ -505,9 +549,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "rate_limit" && !event.rateLimitInfo) {
@@ -524,9 +566,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "prompt_suggestion" && !event.suggestions) {
@@ -542,9 +582,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "init" && !event.initData) {
@@ -560,9 +598,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-
-      await readMessages(ws, 3);
+      await connectSession(ws, session.id);
 
       const unsub = manager.subscribe(session.id, (event: ParsedEvent) => {
         if (event.type === "task_update" && !event.taskInfo) {
@@ -591,8 +627,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "session:interrupt", sessionId: session.id }));
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -605,8 +640,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "message:send", sessionId: session.id, text: "hello" }));
       const msg = await readMessage(ws);
@@ -620,8 +654,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "message:cancel_queued", sessionId: session.id }));
       const msg = await readMessage(ws);
@@ -634,8 +667,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "message:pause_queue", sessionId: session.id }));
       const msg = await readMessage(ws);
@@ -649,8 +681,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "message:resume_queue", sessionId: session.id }));
       const msg = await readMessage(ws);
@@ -664,8 +695,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "message:delete_queued", sessionId: session.id, messageId: "q-123" }));
       const msg = await readMessage(ws);
@@ -678,8 +708,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "message:edit_queued", sessionId: session.id, messageId: "q-123" }));
       const msg = await readMessage(ws);
@@ -692,8 +721,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "session:set_thinking", sessionId: session.id, level: "low" }));
       await vi.waitFor(() => expect(manager.getThinkingLevel(session.id)).toBe("low"));
@@ -704,8 +732,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "session:set_model", sessionId: session.id, model: "opus" }));
       await vi.waitFor(() => expect(manager.getModel(session.id)).toBe("opus"));
@@ -716,8 +743,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "session:set_model_slot", sessionId: session.id, slot: "primary", modelId: "opus" }));
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -728,8 +754,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "session:set_runtime", sessionId: session.id, runtime: "stream" }));
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -740,8 +765,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "session:restart", sessionId: session.id }));
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -752,8 +776,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "permission:set_bypass", sessionId: session.id, enabled: true }));
       await vi.waitFor(() => expect(manager.isBypassActive(session.id)).toBe(true));
@@ -768,8 +791,7 @@ describe("WebSocket handler", () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
 
-      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
-      await readMessages(ws, 5);
+      await connectSession(ws, session.id);
 
       ws.send(JSON.stringify({ type: "session:set_plan_mode", sessionId: session.id, enabled: true }));
       await vi.waitFor(() => expect(manager.isPlanModeActive(session.id)).toBe(true));
@@ -830,15 +852,16 @@ describe("WebSocket handler", () => {
       );
       await readMessages(ws, 5);
 
+      const answer = vi.spyOn(manager, "answerQuestion");
       ws.send(
         JSON.stringify({
           type: "question:response",
           sessionId: session.id,
           requestId: "req-1",
-          answers: ["yes"],
+          answers: { "Which?": "A" },
         }),
       );
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await vi.waitFor(() => expect(answer).toHaveBeenCalledWith(session.id, "req-1", { "Which?": "A" }));
 
       ws.close();
     });
@@ -2441,7 +2464,7 @@ describe("WebSocket handler", () => {
       ws.close();
     });
 
-    it("forwards permission_request for ExitPlanMode with planFilePath", async () => {
+    it("forwards permission_request for ExitPlanMode with the plan stored on the request", async () => {
       const session = manager.createSession("/tmp");
       const ws = await connectWs();
       await waitForConnect(ws, session.id);
@@ -2452,6 +2475,9 @@ describe("WebSocket handler", () => {
         requestId: "req-plan",
         toolName: "ExitPlanMode",
         toolInput: "exit plan",
+        planFilePath: "/plans/mine.md",
+        planContent: "# Mine",
+        planVersion: 2,
       });
       s.emitter.emit("event", session.id, {
         type: "permission_request",
@@ -2463,7 +2489,33 @@ describe("WebSocket handler", () => {
       const msg = await readMessage(ws);
       expect(msg.type).toBe("permission:request");
       expect(msg.toolName).toBe("ExitPlanMode");
-      expect("planFilePath" in msg).toBe(true);
+      // The text is the one kept when the request arrived, not a fresh look
+      // at the plans folder, which could be another session's file.
+      expect(msg).toMatchObject({ planFilePath: "/plans/mine.md", planContent: "# Mine", planVersion: 2 });
+      ws.close();
+    });
+
+    it("replays a pending plan to a client that connects later", async () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.pendingRequests.set("req-plan-late", {
+        type: "permission",
+        requestId: "req-plan-late",
+        toolName: "ExitPlanMode",
+        toolInput: "{}",
+        planContent: "# Text only",
+        planVersion: 1,
+      });
+      const ws = await connectWs();
+      const seen: Record<string, unknown>[] = [];
+      ws.on("message", (data: Buffer) => seen.push(JSON.parse(data.toString())));
+      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
+      await vi.waitFor(() => expect(seen.some((m) => m.type === "permission:request")).toBe(true));
+      expect(seen.find((m) => m.type === "permission:request")).toMatchObject({
+        requestId: "req-plan-late",
+        planContent: "# Text only",
+        planVersion: 1,
+      });
       ws.close();
     });
 
@@ -2774,6 +2826,55 @@ describe("WebSocket handler", () => {
     });
   });
 
+  describe("permission:response with a message or an edited plan", () => {
+    async function answerPending(pending: Record<string, unknown>, answer: Record<string, unknown>) {
+      const session = manager.createSession("/tmp");
+      const ws = await connectWs();
+      ws.send(JSON.stringify({ type: "session:connect", sessionId: session.id }));
+      await new Promise((r) => setTimeout(r, 50));
+      const s = (manager as any).sessions.get(session.id)!;
+      s.pendingRequests.set(pending.requestId, { type: "permission", toolInput: "{}", ...pending });
+      const respond = vi.spyOn(manager, "respondToPermission").mockReturnValue(true);
+      recordSessionPlanAnswer.mockClear();
+      ws.send(JSON.stringify({ type: "permission:response", sessionId: session.id, requestId: pending.requestId, ...answer }));
+      await vi.waitFor(() => expect(respond).toHaveBeenCalled());
+      ws.close();
+      return { respond, sessionId: session.id };
+    }
+
+    it("passes the user's reason for a no to the CLI", async () => {
+      const raw = { command: "rm -rf build" };
+      const { respond, sessionId } = await answerPending(
+        { requestId: "req-no", toolName: "Bash", rawToolInput: raw },
+        { allowed: false, permissionMode: "deny", denyMessage: "Use the clean script" },
+      );
+      expect(respond).toHaveBeenCalledWith(sessionId, "req-no", false, raw, undefined, "Use the clean script");
+      expect(recordSessionPlanAnswer, "only a plan's answer is kept as a review").not.toHaveBeenCalled();
+    });
+
+    it("sends feedback on a plan as the answer and keeps it with the plan", async () => {
+      const { respond, sessionId } = await answerPending(
+        { requestId: "req-plan-no", toolName: "ExitPlanMode", rawToolInput: {}, planContent: "# P" },
+        { allowed: false, permissionMode: "deny", denyMessage: "Add tests", plan: { outcome: "changes_requested", annotations: [] } },
+      );
+      expect(respond).toHaveBeenCalledWith(sessionId, "req-plan-no", false, {}, undefined, "Add tests");
+      expect(recordSessionPlanAnswer).toHaveBeenCalledWith(
+        sessionId,
+        expect.objectContaining({ requestId: "req-plan-no", planContent: "# P" }),
+        expect.objectContaining({ denyMessage: "Add tests" }),
+      );
+    });
+
+    it("approves the plan as the user edited it", async () => {
+      const { respond, sessionId } = await answerPending(
+        { requestId: "req-plan-yes", toolName: "ExitPlanMode", rawToolInput: { allowedPrompts: [] } },
+        { allowed: true, permissionMode: "allow", planText: "# Edited" },
+      );
+      expect(respond).toHaveBeenCalledWith(sessionId, "req-plan-yes", true, { allowedPrompts: [], plan: "# Edited" }, undefined, undefined);
+      expect(recordSessionPlanAnswer).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("permission:response and question:response", () => {
     function waitForConnect(ws: WebSocket, sessionId: string): Promise<void> {
       return new Promise((resolve) => {
@@ -2812,16 +2913,16 @@ describe("WebSocket handler", () => {
       const ws = await connectWs();
       await waitForConnect(ws, session.id);
 
+      const answer = vi.spyOn(manager, "answerQuestion");
       ws.send(
         JSON.stringify({
           type: "question:response",
           sessionId: session.id,
           requestId: "req-1",
-          answers: ["yes"],
+          answers: { "Which?": "A" },
         }),
       );
-      await new Promise((r) => setTimeout(r, 50));
-      // No crash, question handled
+      await vi.waitFor(() => expect(answer).toHaveBeenCalledWith(session.id, "req-1", { "Which?": "A" }));
       ws.close();
     });
   });

@@ -59,6 +59,15 @@ export interface ParsedEvent {
    *  self-modification writes). Never auto-approved, even under bypass;
    *  answered with PTY keystrokes rather than the hook response channel. */
   interactiveOnly?: boolean;
+  /** The subagent that raised a permission or question request. A
+   *  PermissionRequest carries its own `agent_id`/`agent_type`; the tool-call
+   *  tie supplies them when it names no agent. A request from the main thread
+   *  carries none of these. */
+  agentId?: string;
+  agentType?: string;
+  /** Always non-empty when agentId is set: the runtime falls back to the
+   *  agent type, then "Subagent", so no card shows a blank name. */
+  agentDescription?: string;
   interrupted?: boolean;
   clearPending?: boolean;
   rateLimitInfo?: { status: string; retryAfterMs?: number };
@@ -66,20 +75,45 @@ export interface ParsedEvent {
   taskInfo?: {
     taskId: string;
     toolUseId: string;
-    status: "running" | "progress" | "completed";
+    /** "progress" is an activity line on a running task; the terminal states
+     *  arrive from the CLI's task notification. */
+    status: "running" | "progress" | "blocked" | "completed" | "failed" | "killed" | "stopped";
     title?: string;
     description: string;
     summary?: string;
+    /** The child's current tool, or "" when it has none. */
+    activity?: string;
+    startedAt?: number;
+    lastActivityAt?: number;
+    /** What a blocked row is waiting on. */
+    blockedKind?: "permission" | "question";
+    /** The request resolved: this update may move a blocked row to running.
+     *  An ordinary activity update must not, because a child can keep working
+     *  while its own request waits. */
+    clearBlocked?: boolean;
+    tokens?: number;
+    toolUses?: number;
+    durationMs?: number;
   };
   /** Full replacement list for task_sync: the CLI's own view of what is
    *  running, including after the turn that launched it has ended. */
   tasks?: Array<{
     taskId: string;
     toolUseId: string;
-    status: "running" | "completed";
+    status: "running" | "progress" | "blocked" | "completed" | "failed" | "killed" | "stopped";
     title?: string;
     description: string;
+    activity?: string;
+    summary?: string;
+    startedAt?: number;
+    lastActivityAt?: number;
+    tokens?: number;
+    toolUses?: number;
+    durationMs?: number;
   }>;
+  /** Set only by the user-turn clear, so every open page drops its terminal
+   *  rows. */
+  clearFinished?: boolean;
   initData?: InitData;
   isMainThread?: boolean;
   tokens?: number;

@@ -1,6 +1,6 @@
 import { existsSync, type FSWatcher, unwatchFile, watch, watchFile } from "node:fs";
 import type { ChatMessage } from "@/types";
-import { getTranscriptPath, loadTranscript } from "./transcript";
+import { getTranscriptPath, loadTranscript, type TaskNotification } from "./transcript";
 
 const DEBOUNCE_MS = 250;
 const POLL_INTERVAL_MS = 500;
@@ -16,7 +16,12 @@ export class TranscriptWatcher {
   constructor(
     private readonly sessionId: string,
     private readonly cwd: string,
-    private readonly onUpdate: (messages: ChatMessage[], lastUsage: { used: number; total: number } | null) => void,
+    private readonly onUpdate: (
+      messages: ChatMessage[],
+      lastUsage: { used: number; total: number } | null,
+      taskNotifications: TaskNotification[],
+      agentsKilledAt?: number,
+    ) => void,
   ) {
     this.filePath = getTranscriptPath(sessionId, cwd);
   }
@@ -27,6 +32,13 @@ export class TranscriptWatcher {
     } else {
       this.watchWithPoll();
     }
+    // Report the tail as it stands now. The session manager needs it as the
+    // baseline for the CLI's `agents_killed` marker: a marker already in the
+    // transcript belongs to an earlier process, and reading it only when the
+    // next write arrives would apply it to agents this process started. The
+    // size starts below any real transcript so even an empty one is reported.
+    this.lastSize = -1;
+    void this.reload();
   }
 
   async stop(): Promise<void> {
@@ -104,7 +116,7 @@ export class TranscriptWatcher {
       const result = await loadTranscript(this.sessionId, this.cwd, { tailLines: 150 });
       if (result.totalSize !== this.lastSize) {
         this.lastSize = result.totalSize;
-        this.onUpdate(result.messages, result.lastUsage);
+        this.onUpdate(result.messages, result.lastUsage, result.taskNotifications, result.agentsKilledAt);
       }
     } catch {
       if (!this.stopped) {

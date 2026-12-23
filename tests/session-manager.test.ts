@@ -1,11 +1,15 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onSessionQuestionAnswered, onSessionRequestResolved } from "@/server/session-attention";
 
 vi.mock("node:child_process", () => ({
   spawn: vi.fn(() => {
     const emitter = new EventEmitter();
     const stdin = new (require("node:stream").PassThrough)();
+    // Spy from creation so writes made during spawn() itself (the initialize
+    // control request and an initial user message) are captured.
+    vi.spyOn(stdin, "write");
     return Object.assign(emitter, {
       pid: 99999,
       stdin,
@@ -47,8 +51,12 @@ vi.mock("@/server/transcript", () => ({
   loadTranscript: () => Promise.resolve({ messages: [], byteOffset: 0, totalSize: 0, lastUsage: null }),
   loadMoreMessages: () => Promise.resolve({ messages: [], newByteOffset: 0 }),
   transcriptExists: vi.fn(() => false),
+  turnState: vi.fn(() => "none"),
+  readLastAssistantText: vi.fn(() => null),
+  CONTINUATION_PROMPT: "Continue from where you left off.",
   findSessionCwd: () => Promise.resolve(null),
   getTranscriptPath: () => "/tmp/fake-transcript.jsonl",
+  readSessionAiTitle: vi.fn(() => Promise.resolve(null)),
   readTranscriptCwd: vi.fn(() => Promise.resolve(null)),
   loadPromptHistory: () => Promise.resolve([]),
   sumTranscriptUsage: () => Promise.resolve({ input: 0, output: 0, cacheRead: 0, cacheCreate: 0 }),
@@ -81,8 +89,8 @@ vi.mock("@/server/session-prefs", () => ({
   findChainForCliSession: vi.fn(() => null),
 }));
 
-vi.mock("@/server/defaults", () => ({
-  getDefaults: () => ({
+const { mockDefaults } = vi.hoisted(() => ({
+  mockDefaults: {
     thinkingLevel: "high",
     permissionMode: "manual",
     sandbox: { enabled: false },
@@ -90,8 +98,11 @@ vi.mock("@/server/defaults", () => ({
     dismissKeyboardOnSend: true,
     thinkingExpanded: false,
     modelSlots: { main: "sonnet" },
-  }),
+    hibernateIdleSessions: false,
+    hibernateIdleMinutes: 30,
+  } as Record<string, unknown>,
 }));
+vi.mock("@/server/defaults", () => ({ getDefaults: () => mockDefaults }));
 
 let capturedPtyOpts: Record<string, unknown> | null = null;
 vi.mock("@/server/pty-runtime", () => {
@@ -132,9 +143,12 @@ vi.mock("@/server/transcript-watcher", () => {
   return { TranscriptWatcher: MockTranscriptWatcher };
 });
 
-import { ONE_M_CREDITS_REQUIRED, REQUEST_SETTLED } from "@/server/event-parser";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
+import { ONE_M_CREDITS_REQUIRED, type ParsedEvent, REQUEST_SETTLED } from "@/server/event-parser";
 import { buildContent } from "@/server/harness/claude-stream-adapter";
 import { SessionManager } from "@/server/session-manager";
+import { getSessionPrefs, setSessionPrefs } from "@/server/session-prefs";
+import { resetViewers, setViewer } from "@/server/session-viewers";
 import { createStreamState } from "@/server/stream-processor";
 
 describe("SessionManager", () => {
@@ -142,6 +156,49 @@ describe("SessionManager", () => {
 
   beforeEach(() => {
     manager = new SessionManager({ defaultRuntime: "stream" });
+  });
+
+  describe("getBackgroundTasks", () => {
+    it("never resurrects a terminal row the runtime still names", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      // The runtime's set can lag a completion until the next Stop or
+      // SubagentStop. A reconnect in that window must not turn the finished
+      // row back into a spinner.
+      const done = { taskId: "agent-1", toolUseId: "agent-1", status: "completed", title: "Agent", description: "d" };
+      s.backgroundTasks = [done];
+      s.harnessProcess = { isAlive: true, getRunningTaskIds: () => ["agent-1"] };
+      expect(manager.getBackgroundTasks(session.id)).toEqual([done]);
+    });
+
+    it("keeps a running row the runtime names", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const live = { taskId: "agent-1", toolUseId: "agent-1", status: "running", title: "Agent", description: "d" };
+      s.backgroundTasks = [live];
+      s.harnessProcess = { isAlive: true, getRunningTaskIds: () => ["agent-1"] };
+      expect(manager.getBackgroundTasks(session.id)).toEqual([live]);
+    });
+
+    it("adds a running agent the remembered list never had", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.backgroundTasks = [];
+      s.harnessProcess = { isAlive: true, getRunningTaskIds: () => ["agent-2"] };
+      expect(manager.getBackgroundTasks(session.id)).toEqual([
+        { taskId: "agent-2", toolUseId: "agent-2", status: "running", title: "Agent", description: "Subagent running" },
+      ]);
+    });
+
+    it("leaves a session the runtime does not name as remembered, and knows no unknown session", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const done = { taskId: "agent-1", toolUseId: "agent-1", status: "completed" as const, title: "Agent", description: "d" };
+      s.backgroundTasks = [done];
+      s.harnessProcess = { isAlive: true, getRunningTaskIds: () => [] };
+      expect(manager.getBackgroundTasks(session.id)).toEqual([done]);
+      expect(manager.getBackgroundTasks("nope")).toEqual([]);
+    });
   });
 
   describe("createSession", () => {
@@ -244,6 +301,16 @@ describe("SessionManager", () => {
       expect((manager as any).sessions.get(gone.id).info.worktreeCwd).toBeUndefined();
     });
 
+    it("ignores a transcript cwd inside the session's own checkout", async () => {
+      const transcript = await import("@/server/transcript");
+      const session = manager.createSession("/repo");
+      // A tool working in a subdirectory leaves this as the last cwd; it is
+      // not an EnterWorktree move and must not retag the session.
+      vi.mocked(transcript.readTranscriptCwd).mockResolvedValueOnce("/repo/docs/internal/shell-wireframes");
+      await manager.hydrateWorktreeFromTranscript(session.id);
+      expect((manager as any).sessions.get(session.id).info.worktreeCwd).toBeUndefined();
+    });
+
     it("reads once per session and skips one that already has a worktree", async () => {
       const transcript = await import("@/server/transcript");
       const session = manager.createSession("/repo");
@@ -307,11 +374,25 @@ describe("SessionManager", () => {
       const prefsMod = await import("@/server/session-prefs");
       const orig = prefsMod.getSessionPrefs;
       (prefsMod as { getSessionPrefs: (id: string) => unknown }).getSessionPrefs = () => ({
-        worktreeCwd: "/repo/.worktrees/feature",
+        worktreeCwd: "/worktrees/feature",
       });
       try {
         const ensured = manager.ensureSession("restored-worktree", "/repo");
-        expect(ensured.info.worktreeCwd).toBe("/repo/.worktrees/feature");
+        expect(ensured.info.worktreeCwd).toBe("/worktrees/feature");
+      } finally {
+        (prefsMod as { getSessionPrefs: (id: string) => unknown }).getSessionPrefs = orig;
+      }
+    });
+
+    it("drops a stored cwd that is inside the session's own checkout", async () => {
+      const prefsMod = await import("@/server/session-prefs");
+      const orig = prefsMod.getSessionPrefs;
+      (prefsMod as { getSessionPrefs: (id: string) => unknown }).getSessionPrefs = () => ({
+        worktreeCwd: "/repo/docs/internal/shell-wireframes",
+      });
+      try {
+        const ensured = manager.ensureSession("restored-docs", "/repo");
+        expect(ensured.info.worktreeCwd).toBeUndefined();
       } finally {
         (prefsMod as { getSessionPrefs: (id: string) => unknown }).getSessionPrefs = orig;
       }
@@ -1043,6 +1124,38 @@ describe("SessionManager", () => {
       const session = manager.createSession("/tmp");
       const unsub = manager.onInit(session.id, () => {});
       expect(typeof unsub).toBe("function");
+    });
+  });
+
+  describe("a tool call the MCP client no longer has", () => {
+    const miss = (server: string, tool: string) => ({
+      type: "tool_result" as const,
+      toolId: "t1",
+      toolOutput: `No such tool available: mcp__${server}__${tool}`,
+    });
+
+    it("reconnects that server once, so a reloaded tool list is picked up", () => {
+      const session = manager.createSession("/tmp");
+      const reconnect = vi.spyOn(manager, "mcpReconnect").mockResolvedValue({});
+      (manager as any).refreshStaleMcpTools(session.id, [miss("roasta_admin", "upload_roaster_logo")]);
+      expect(reconnect).toHaveBeenCalledWith(session.id, "roasta_admin");
+
+      // The throttle stops a reconnect that still does not offer the tool from
+      // looping on every failed call.
+      (manager as any).refreshStaleMcpTools(session.id, [miss("roasta_admin", "upload_roaster_logo")]);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      reconnect.mockRestore();
+    });
+
+    it("ignores ordinary results and the in-process cockpit server", () => {
+      const session = manager.createSession("/tmp");
+      const reconnect = vi.spyOn(manager, "mcpReconnect").mockResolvedValue({});
+      (manager as any).refreshStaleMcpTools(session.id, [
+        { type: "tool_result", toolId: "t2", toolOutput: "the file was written" },
+        miss("cockpit-config", "get_issue"),
+      ]);
+      expect(reconnect).not.toHaveBeenCalled();
+      reconnect.mockRestore();
     });
   });
 
@@ -1933,6 +2046,322 @@ describe("SessionManager", () => {
     it("getPendingRequests returns empty for unknown session", () => {
       expect(manager.getPendingRequests("nope")).toEqual([]);
     });
+
+    // Phase 4 of CK-103: the child that raised a request is blocked on it, so
+    // the Background Tasks row and the card agree about who is waiting.
+    it("blocks the child's row while its request waits and returns it to running when answered", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const events: ParsedEvent[] = [];
+      s.emitter.on("event", (_id: string, event: ParsedEvent) => events.push(event));
+
+      const request = {
+        requestId: "req-child",
+        toolName: "Bash",
+        toolInput: JSON.stringify({ command: "rm -rf build" }),
+        rawToolInput: { command: "rm -rf build" },
+        agentId: "agent-1",
+        agentType: "Explore",
+        agentDescription: "Review the README",
+      };
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [{ type: "permission_request", ...request } as ParsedEvent],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [{ type: "store", ...request }],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+
+      expect(manager.getPendingRequests(session.id)).toMatchObject([
+        {
+          requestId: "req-child",
+          type: "permission",
+          agent: { id: "agent-1", type: "Explore", description: "Review the README" },
+          blockedKind: "permission",
+        },
+      ]);
+      // The row is created from the request when no start or tool hook made one.
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([
+        { taskId: "agent-1", status: "blocked", blockedKind: "permission", description: "Review the README" },
+      ]);
+      expect(events.filter((e) => e.type === "task_update").map((e) => e.taskInfo?.status)).toEqual(["blocked"]);
+
+      // The child can keep working while its request waits; an ordinary
+      // running update must not take the row off blocked.
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [
+          {
+            type: "task_update",
+            taskInfo: {
+              taskId: "agent-1",
+              toolUseId: "agent-1",
+              status: "running",
+              title: "Explore",
+              description: "Review the README",
+              activity: "Bash",
+            },
+          } as ParsedEvent,
+        ],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([
+        { taskId: "agent-1", status: "blocked", blockedKind: "permission", activity: "Bash" },
+      ]);
+
+      manager.removePendingRequest(session.id, "req-child");
+
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "running" }]);
+      expect(events.filter((e) => e.type === "task_update").map((e) => e.taskInfo?.status)).toEqual(["blocked", "running", "running"]);
+    });
+
+    it("leaves every task alone for a main-thread request", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [{ type: "store", requestId: "req-main", toolName: "Bash", toolInput: "{}", rawToolInput: { command: "ls" } }],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+
+      expect(manager.getPendingRequests(session.id)).toMatchObject([{ requestId: "req-main", type: "permission" }]);
+      expect(manager.getPendingRequests(session.id)[0].agent).toBeUndefined();
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+
+      manager.removePendingRequest(session.id, "req-main");
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+    });
+
+    it("keeps the row blocked while another request for the same agent waits", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.pendingRequests.set("req-1", {
+        type: "permission",
+        requestId: "req-1",
+        toolName: "Bash",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Review the README" },
+        blockedKind: "permission",
+      });
+      s.pendingRequests.set("req-2", {
+        type: "question",
+        requestId: "req-2",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Review the README" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Review the README", blockedKind: "permission" },
+      ];
+
+      manager.removePendingRequest(session.id, "req-1");
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "blocked" }]);
+
+      manager.removePendingRequest(session.id, "req-2");
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "running" }]);
+    });
+
+    // A child's question is not the parent's turn: the child keeps waiting
+    // after the parent's message_done, so its card and blocked row stay.
+    it("keeps a child's request when the parent's turn ends and drops the parent's own", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.pendingRequests.set("req-parent", { type: "permission", requestId: "req-parent", toolName: "Bash", toolInput: "" });
+      s.pendingRequests.set("req-child", {
+        type: "question",
+        requestId: "req-child",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Run the probe" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Run the probe", blockedKind: "question" },
+      ];
+
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [
+          {
+            type: "message_done",
+            message: { id: "m1", role: "assistant", content: "done", toolUses: [], blocks: [], timestamp: Date.now() },
+          } as ParsedEvent,
+        ],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [],
+        statusChange: "idle",
+        compactDone: false,
+        snapshot: null,
+      });
+
+      expect(manager.getPendingRequests(session.id).map((r) => r.requestId)).toEqual(["req-child"]);
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "blocked" }]);
+    });
+  });
+
+  // Phase 5 of CK-103: a child that failed or was killed cannot still be
+  // waiting on an answer, and the CLI's agents_killed marker ends the rows
+  // that were running.
+  describe("a dead child drops its requests", () => {
+    function withTwoBlockedChildren() {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      for (const agentId of ["agent-dead", "agent-live"]) {
+        s.pendingRequests.set(`req-${agentId}`, {
+          type: "question",
+          requestId: `req-${agentId}`,
+          toolName: "AskUserQuestion",
+          toolInput: "",
+          agent: { id: agentId, description: agentId },
+          blockedKind: "question",
+        });
+        s.backgroundTasks.push({
+          taskId: agentId,
+          toolUseId: agentId,
+          status: "blocked",
+          description: agentId,
+          blockedKind: "question",
+        });
+      }
+      const events: ParsedEvent[] = [];
+      s.emitter.on("event", (_id: string, event: ParsedEvent) => events.push(event));
+      return { session, s, events };
+    }
+
+    function feedTaskUpdate(session: { id: string }, s: unknown, status: "failed" | "killed", taskId: string) {
+      (manager as any).applyProcessedResult(s, session.id, {
+        intermediateMessages: [],
+        emit: [
+          {
+            type: "task_update",
+            taskInfo: { taskId, toolUseId: taskId, status, description: taskId, summary: status === "failed" ? "boom" : undefined },
+          } as ParsedEvent,
+        ],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+    }
+
+    for (const status of ["failed", "killed"] as const) {
+      it(`drops the ${status} agent's requests, keeps its row terminal and leaves another child alone`, () => {
+        const { session, s, events } = withTwoBlockedChildren();
+
+        feedTaskUpdate(session, s, status, "agent-dead");
+
+        expect(manager.getPendingRequests(session.id).map((r) => r.requestId)).toEqual(["req-agent-live"]);
+        expect(s.backgroundTasks.find((t: { taskId: string }) => t.taskId === "agent-dead")?.status).toBe(status);
+        // The drop must not unblock the row it just made terminal.
+        expect(
+          events.filter((e) => e.type === "task_update" && e.taskInfo?.taskId === "agent-dead").map((e) => e.taskInfo?.status),
+        ).toEqual([status]);
+        // The updated row is moved to the end of the stored list; the set is
+        // what matters.
+        expect(manager.getBackgroundTasks(session.id)).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ taskId: "agent-dead", status }),
+            expect.objectContaining({ taskId: "agent-live", status: "blocked" }),
+          ]),
+        );
+        expect(manager.getBackgroundTasks(session.id)).toHaveLength(2);
+      });
+    }
+
+    it("drops a failed notification's requests too", () => {
+      const { session, s } = withTwoBlockedChildren();
+
+      (manager as any).applyTaskNotifications(s, session.id, [
+        { taskId: "agent-dead", toolUseId: "agent-dead", status: "failed", summary: 'Agent "x" failed: boom', at: 1000 },
+      ]);
+
+      expect(manager.getPendingRequests(session.id).map((r) => r.requestId)).toEqual(["req-agent-live"]);
+      expect(s.backgroundTasks.find((t: { taskId: string }) => t.taskId === "agent-dead")?.status).toBe("failed");
+    });
+  });
+
+  describe("the CLI's agents_killed marker", () => {
+    function sessionWithRunningAgents(running: string[]) {
+      const session = manager.createSession("/tmp/pty-test", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+      const markAgentsKilled = vi.fn(() => {
+        running.length = 0;
+      });
+      s.harnessProcess = { isAlive: true, getRunningTaskIds: () => [...running], markAgentsKilled } as never;
+      s.backgroundTasks = running.map((id) => ({ taskId: id, toolUseId: id, status: "running" as const, description: id }));
+      const events: ParsedEvent[] = [];
+      s.emitter.on("event", (_id: string, event: ParsedEvent) => events.push(event));
+      const { callbacks } = (manager as any).buildHarnessCallbacks(s, session.id, createStreamState());
+      return { session, s, events, markAgentsKilled, callbacks };
+    }
+
+    it("takes the first marker after a spawn as the baseline and leaves the new agent running", () => {
+      const { s, markAgentsKilled, callbacks } = sessionWithRunningAgents(["agent-new"]);
+      s.agentsKilledBaselinePending = true;
+
+      callbacks.onTranscriptUpdate([], null, [], 1_000);
+
+      expect(s.agentsKilledAt).toBe(1_000);
+      expect(s.agentsKilledBaselinePending).toBe(false);
+      expect(s.backgroundTasks).toMatchObject([{ taskId: "agent-new", status: "running" }]);
+      expect(markAgentsKilled).not.toHaveBeenCalled();
+    });
+
+    it("marks every running agent killed on a newer marker, emits one sync and clears the runtime set", () => {
+      const { s, events, markAgentsKilled, callbacks } = sessionWithRunningAgents(["agent-1", "agent-2"]);
+      s.agentsKilledAt = 1_000;
+      s.agentsKilledBaselinePending = false;
+      // One row already finished: the marker cannot improve it.
+      s.backgroundTasks.push({ taskId: "agent-done", toolUseId: "agent-done", status: "completed", description: "done" });
+
+      callbacks.onTranscriptUpdate([], null, [], 2_000);
+
+      expect(s.agentsKilledAt).toBe(2_000);
+      expect(s.backgroundTasks).toMatchObject([
+        { taskId: "agent-1", status: "killed" },
+        { taskId: "agent-2", status: "killed" },
+        { taskId: "agent-done", status: "completed" },
+      ]);
+      expect(events.filter((e) => e.type === "task_sync")).toHaveLength(1);
+      expect(markAgentsKilled).toHaveBeenCalledTimes(1);
+
+      // The same marker repeats in every tail read; it must not fire again.
+      events.length = 0;
+      callbacks.onTranscriptUpdate([], null, [], 2_000);
+      expect(events.filter((e) => e.type === "task_sync")).toHaveLength(0);
+      expect(markAgentsKilled).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears the runtime's launch expectations even when it lists nothing running", () => {
+      // An armed launch expectation for an agent the kill cancelled must not
+      // fail a spurious row when its 30s window closes.
+      const { session, s, markAgentsKilled, callbacks } = sessionWithRunningAgents([]);
+      s.agentsKilledAt = 1_000;
+      s.agentsKilledBaselinePending = false;
+
+      callbacks.onTranscriptUpdate([], null, [], 2_000);
+
+      expect(s.agentsKilledAt).toBe(2_000);
+      expect(markAgentsKilled).toHaveBeenCalledTimes(1);
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+    });
   });
 
   describe("context and state getters", () => {
@@ -2075,6 +2504,200 @@ describe("SessionManager", () => {
       const s = manager.createSession("/tmp");
       const unsub = manager.onUsage(s.id, () => {});
       expect(typeof unsub).toBe("function");
+    });
+  });
+
+  describe("answerQuestion", () => {
+    const asked = [{ question: "Which?", options: [{ label: "A" }] }];
+
+    function withQuestion(type: "question" | "permission" = "question") {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const respond = vi.fn(() => true);
+      s.harnessProcess = { isAlive: true, respondToPermission: respond, kill: vi.fn() };
+      manager.addPendingRequest(session.id, {
+        type,
+        requestId: "r1",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        rawToolInput: { questions: asked },
+      });
+      const heard: unknown[] = [];
+      const off = onSessionQuestionAnswered((a) => heard.push(a));
+      return { id: session.id, respond, heard, off };
+    }
+
+    it("answers with the questions the CLI asked, and says what was answered", () => {
+      const { id, respond, heard, off } = withQuestion();
+      expect(manager.answerQuestion(id, "r1", { "Which?": "A", n: 3 as unknown as string })).toBe(true);
+      off();
+      expect(respond).toHaveBeenCalledWith("r1", true, { questions: asked, answers: { "Which?": "A", n: 3 } }, undefined, undefined, "you");
+      expect(heard).toEqual([{ sessionId: id, requestId: "r1", answers: { "Which?": "A" } }]);
+      expect(manager.getPendingRequests(id)).toEqual([]);
+    });
+
+    it("answers with no questions when the request carried none", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const respond = vi.fn(() => true);
+      s.harnessProcess = { isAlive: true, respondToPermission: respond, kill: vi.fn() };
+      manager.addPendingRequest(session.id, { type: "question", requestId: "r2", toolName: "AskUserQuestion", toolInput: "" });
+      manager.answerQuestion(session.id, "r2", {});
+      expect(respond).toHaveBeenCalledWith("r2", true, { questions: [], answers: {} }, undefined, undefined, "you");
+    });
+
+    it("says nothing about an answer to a request that was not a question", () => {
+      const { id, heard, off } = withQuestion("permission");
+      manager.answerQuestion(id, "r1", { "Which?": "A" });
+      off();
+      expect(heard).toEqual([]);
+    });
+
+    it("says nothing about answers that are not a plain object", () => {
+      for (const bad of [["A"], null]) {
+        const { id, heard, off } = withQuestion();
+        manager.answerQuestion(id, "r1", bad as unknown as Record<string, string>);
+        off();
+        expect(heard).toEqual([]);
+        manager.destroySession(id);
+      }
+    });
+
+    it("clears the request and returns false when the CLI is gone", () => {
+      const session = manager.createSession("/tmp");
+      manager.addPendingRequest(session.id, { type: "question", requestId: "r1", toolName: "AskUserQuestion", toolInput: "" });
+      const heard: unknown[] = [];
+      const off = onSessionQuestionAnswered((a) => heard.push(a));
+      const resolved: string[] = [];
+      const offResolved = onSessionRequestResolved((_id, requestId) => resolved.push(requestId));
+      expect(manager.answerQuestion(session.id, "r1", { "Which?": "A" })).toBe(false);
+      off();
+      offResolved();
+      expect(manager.getPendingRequests(session.id)).toEqual([]);
+      expect(resolved).toEqual(["r1"]);
+      expect(heard).toEqual([]);
+    });
+
+    it("announces the request as resolved before the answer", () => {
+      const { id, off } = withQuestion();
+      const order: string[] = [];
+      const offResolved = onSessionRequestResolved(() => order.push("resolved"));
+      const offAnswered = onSessionQuestionAnswered(() => order.push("answered"));
+      manager.answerQuestion(id, "r1", { "Which?": "A" });
+      off();
+      offResolved();
+      offAnswered();
+      expect(order).toEqual(["resolved", "answered"]);
+    });
+  });
+
+  describe("destroySession and open requests", () => {
+    it("announces every open request as resolved", () => {
+      const session = manager.createSession("/tmp");
+      manager.addPendingRequest(session.id, { type: "question", requestId: "r1", toolName: "AskUserQuestion", toolInput: "" });
+      manager.addPendingRequest(session.id, { type: "permission", requestId: "r2", toolName: "Bash", toolInput: "" });
+      const resolved: string[] = [];
+      const off = onSessionRequestResolved((id, requestId) => id === session.id && resolved.push(requestId));
+      manager.destroySession(session.id);
+      off();
+      expect(resolved.sort()).toEqual(["r1", "r2"]);
+    });
+  });
+
+  describe("sendDuringTurn", () => {
+    function running(over: Record<string, unknown> = {}, status: "running" | "idle" = "running") {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      s.info.status = status;
+      const send = vi.fn(() => Promise.resolve(true));
+      s.harnessProcess = {
+        isAlive: true,
+        canTakeMidTurnMessage: () => true,
+        sendMidTurnMessage: send,
+        holdsMidTurnMessages: () => true,
+        kill: vi.fn(),
+        ...over,
+      };
+      const queued: unknown[][] = [];
+      s.emitter.on("queued", (...args: unknown[]) => queued.push(args));
+      return { id: session.id, s, send, queued };
+    }
+
+    it("is true when the CLI took the text and still holds the turn, and says so", async () => {
+      const { id, send, queued, s } = running();
+      expect(await manager.sendDuringTurn(id, "hello")).toBe(true);
+      expect(send).toHaveBeenCalledWith("hello");
+      expect(queued).toEqual([[id, 0, "hello", true]]);
+      expect(s.queuedMessages).toEqual([]);
+    });
+
+    it("is false, and sends nothing, when the session cannot take it", async () => {
+      expect(await manager.sendDuringTurn("nope", "hi")).toBe(false);
+      const idle = running({}, "idle");
+      expect(await manager.sendDuringTurn(idle.id, "hi")).toBe(false);
+      for (const over of [
+        { sendMidTurnMessage: undefined },
+        { isAlive: false },
+        { canTakeMidTurnMessage: () => false },
+        { canTakeMidTurnMessage: undefined },
+      ]) {
+        const r = running(over);
+        expect(await manager.sendDuringTurn(r.id, "hi")).toBe(false);
+        expect(r.send).not.toHaveBeenCalled();
+      }
+      const compacting = running();
+      compacting.s.compacting = true;
+      expect(await manager.sendDuringTurn(compacting.id, "hi")).toBe(false);
+      const waiting = running();
+      waiting.s.pendingRequests.set("r", { type: "permission", requestId: "r", toolName: "Bash", toolInput: "" });
+      expect(await manager.sendDuringTurn(waiting.id, "hi")).toBe(false);
+      const queuedUp = running();
+      queuedUp.s.queuedMessages.push({ id: "q", text: "earlier" });
+      expect(await manager.sendDuringTurn(queuedUp.id, "hi")).toBe(false);
+      const slash = running();
+      expect(await manager.sendDuringTurn(slash.id, " /compact")).toBe(false);
+      expect(slash.send).not.toHaveBeenCalled();
+    });
+
+    it("is false, queues nothing and does not fall back when the CLI did not take it", async () => {
+      const { id, queued, s } = running({ sendMidTurnMessage: vi.fn(() => Promise.resolve(false)) });
+      const sent = vi.spyOn(manager, "sendMessage");
+      expect(await manager.sendDuringTurn(id, "hi")).toBe(false);
+      expect(queued).toEqual([]);
+      expect(s.queuedMessages).toEqual([]);
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it("is false when the session went while the CLI confirmed, or the turn ended with nothing holding the text", async () => {
+      const gone = running({}, "running");
+      gone.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        manager.destroySession(gone.id);
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(gone.id, "hi")).toBe(false);
+
+      const dead = running();
+      dead.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        dead.s.harnessProcess.isAlive = false;
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(dead.id, "hi")).toBe(false);
+
+      const ended = running();
+      ended.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        ended.s.info.status = "idle";
+        ended.s.harnessProcess.holdsMidTurnMessages = () => false;
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(ended.id, "hi")).toBe(false);
+      expect(ended.queued).toEqual([]);
+
+      const heldAfter = running();
+      heldAfter.s.harnessProcess.sendMidTurnMessage = vi.fn(() => {
+        heldAfter.s.info.status = "idle";
+        return Promise.resolve(true);
+      });
+      expect(await manager.sendDuringTurn(heldAfter.id, "hi")).toBe(true);
     });
   });
 
@@ -3958,6 +4581,20 @@ describe("SessionManager", () => {
       expect(s.info.worktreeCwd).toBeUndefined();
       expect(updates).toHaveLength(2);
     });
+
+    it("does not mistake a tool's subdirectory for a worktree", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const updates: Array<{ worktreeCwd?: string }> = [];
+      s.emitter.on("info_updated", (_id: string, info: { worktreeCwd?: string }) => updates.push({ ...info }));
+      const { callbacks } = (manager as any).buildHarnessCallbacks(s, session.id, createStreamState());
+
+      // The CLI's reported cwd followed a file the agent wrote; the session is
+      // still in its own checkout.
+      callbacks.onCwdChanged("/tmp/docs/internal/shell-wireframes");
+      expect(s.info.worktreeCwd).toBeUndefined();
+      expect(updates).toHaveLength(0);
+    });
   });
 
   describe("transcript updates", () => {
@@ -4405,6 +5042,34 @@ describe("SessionManager", () => {
       expect(s.pendingRequests.has("req-ask")).toBe(true);
     });
 
+    it("shows the plan the request carries and keeps it as a version", () => {
+      const session = manager.createSession("/tmp");
+      const s = (manager as any).sessions.get(session.id)!;
+      const propose = (requestId: string, plan: string) =>
+        (manager as any).applyProcessedResult(s, session.id, {
+          intermediateMessages: [],
+          emit: [],
+          systemMessages: [],
+          errors: [],
+          statusChange: null,
+          compactDone: false,
+          snapshot: null,
+          permissionActions: [
+            { type: "store", requestId, toolName: "ExitPlanMode", rawToolInput: { plan, planFilePath: "/plans/this-session.md" } },
+          ],
+        });
+
+      propose("req-v1", "# First");
+      // The session's own text, not whichever plan file was written last.
+      expect(s.pendingRequests.get("req-v1")).toMatchObject({
+        planContent: "# First",
+        planFilePath: "/plans/this-session.md",
+        planVersion: 1,
+      });
+      propose("req-v2", "# Second");
+      expect(s.pendingRequests.get("req-v2")).toMatchObject({ planContent: "# Second", planVersion: 2 });
+    });
+
     // A reloaded page has no task state: the transcript records an async
     // agent's tool use as done the moment it launches, so the client judged a
     // running agent finished until the next Stop or subagent hook arrived with a
@@ -4474,6 +5139,105 @@ describe("SessionManager", () => {
         expect(manager.getBackgroundTasks(session.id)).toEqual([task("fresh", "running")]);
       });
 
+      it("copies an agent's activity and timing, merging across updates", () => {
+        const session = manager.createSession("/tmp");
+        const s = (manager as any).sessions.get(session.id)!;
+        const agent = (extra: Record<string, unknown>) => ({
+          taskId: "agent-1",
+          toolUseId: "agent-1",
+          status: "running" as const,
+          title: "Explore",
+          description: "Review the README",
+          ...extra,
+        });
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ activity: "Bash", startedAt: 10, lastActivityAt: 20 }) }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({
+          activity: "Bash",
+          startedAt: 10,
+          lastActivityAt: 20,
+        });
+
+        // "" clears the current tool; the start time is kept.
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ activity: "", lastActivityAt: 30 }) }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({
+          activity: undefined,
+          startedAt: 10,
+          lastActivityAt: 30,
+        });
+
+        // An omitted activity says nothing about it, so the stored one stays.
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ activity: "Read", lastActivityAt: 40 }) }],
+        });
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: agent({ lastActivityAt: 50 }) }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({ activity: "Read", lastActivityAt: 50 });
+      });
+
+      it("remembers a failed row and its summary", () => {
+        const session = manager.createSession("/tmp");
+        const s = (manager as any).sessions.get(session.id)!;
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [
+            {
+              type: "task_update",
+              taskInfo: {
+                taskId: "agent-never",
+                toolUseId: "agent-never",
+                status: "failed",
+                description: "Check the thing",
+                summary: "The CLI reported this agent's launch but it never started.",
+              },
+            },
+          ],
+        });
+
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({
+          status: "failed",
+          description: "Check the thing",
+          summary: "The CLI reported this agent's launch but it never started.",
+        });
+      });
+
+      it("keeps a failed row across a later sync, and will not regress it to running", () => {
+        const session = manager.createSession("/tmp");
+        const s = (manager as any).sessions.get(session.id)!;
+        const failed = {
+          taskId: "agent-never",
+          toolUseId: "agent-never",
+          status: "failed" as const,
+          description: "Check the thing",
+          summary: "The CLI reported this agent's launch but it never started.",
+        };
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_update", taskInfo: failed }],
+        });
+
+        // A sync is authoritative for what is running, not for an outcome.
+        (manager as any).applyProcessedResult(s, session.id, { ...base, emit: [{ type: "task_sync", tasks: [] }] });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject(failed);
+
+        (manager as any).applyProcessedResult(s, session.id, {
+          ...base,
+          emit: [{ type: "task_sync", tasks: [task("agent-never", "running")] }],
+        });
+        expect(manager.getBackgroundTasks(session.id)[0]).toMatchObject({ status: "failed", summary: failed.summary });
+      });
+
       it("stores a progress update as a running task carrying the activity line", () => {
         const session = manager.createSession("/tmp");
         const s = (manager as any).sessions.get(session.id)!;
@@ -4493,6 +5257,248 @@ describe("SessionManager", () => {
 
       it("returns an empty list for a session it does not hold", () => {
         expect(manager.getBackgroundTasks("nope")).toEqual([]);
+      });
+
+      // The CLI reports a finished background task in the transcript's task
+      // notification (a queued-command attachment mid-turn, or the user entry
+      // that re-enters an idle turn). It is the only record of the outcome,
+      // summary and usage, and the watcher re-reads the same tail on every
+      // write, so the merge is watermarked by the notice's timestamp.
+      describe("task notifications", () => {
+        const note = (extra: Partial<import("@/server/transcript").TaskNotification> = {}) => ({
+          taskId: "a448e42d3ccb6c397",
+          toolUseId: "call_f61e50ab6aee48babfa60d47",
+          status: "completed" as const,
+          summary: 'Agent "Review the README" finished',
+          tokens: 138002,
+          toolUses: 95,
+          durationMs: 312503,
+          at: 1000,
+          ...extra,
+        });
+
+        function sessionWith(row: Record<string, unknown>) {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+          s.backgroundTasks = [row];
+          return { session, s };
+        }
+
+        it("merges a terminal notice into the agent's row and emits one update", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "a448e42d3ccb6c397",
+            status: "running",
+            title: "Explore",
+            description: "Review the README",
+            activity: "Bash",
+            startedAt: 10,
+            lastActivityAt: 20,
+          });
+          s.harnessProcess = { noteAgentEvidence: vi.fn() };
+          const events: ParsedEvent[] = [];
+          manager.subscribe(session.id, (event) => events.push(event));
+
+          (manager as any).applyTaskNotifications(s, session.id, [note()]);
+
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({
+            taskId: "a448e42d3ccb6c397",
+            // The launch id the transcript's Agent tool use is keyed by.
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            title: "Explore",
+            description: "Review the README",
+            activity: "Bash",
+            summary: 'Agent "Review the README" finished',
+            tokens: 138002,
+            toolUses: 95,
+            durationMs: 312503,
+            startedAt: 10,
+            lastActivityAt: 20,
+          });
+          // The launch window is cleared even before the row is looked at.
+          expect(s.harnessProcess.noteAgentEvidence).toHaveBeenCalledWith("a448e42d3ccb6c397");
+          const updates = events.filter((e) => e.type === "task_update");
+          expect(updates).toHaveLength(1);
+          expect(updates[0].taskInfo).toMatchObject({ status: "completed", toolUses: 95, tokens: 138002, durationMs: 312503 });
+        });
+
+        it("adds a hook-only row for an agent no hook ever named", () => {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+
+          (manager as any).applyTaskNotifications(s, session.id, [note()]);
+
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            title: "Agent",
+            description: 'Agent "Review the README" finished',
+            tokens: 138002,
+          });
+        });
+
+        it("ignores an older notice and applies a newer one without duplicating the row", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+            summary: "first",
+          });
+          const events: ParsedEvent[] = [];
+          manager.subscribe(session.id, (event) => events.push(event));
+
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 2000, summary: "second", tokens: 2000 })]);
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 500, summary: "stale", tokens: 1 })]);
+
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({ summary: "second", tokens: 2000 });
+          expect(events.filter((e) => e.type === "task_update")).toHaveLength(1);
+        });
+
+        it("does not re-complete a row that has resumed, and leaves the old watermark alone", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+            summary: "done",
+          });
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 1000 })]);
+
+          // SubagentStart or a tool hook names the agent again.
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_update",
+            taskInfo: { taskId: "a448e42d3ccb6c397", toolUseId: "a448e42d3ccb6c397", status: "running", description: "Review" },
+          });
+          // The replayed old notice is still at the watermark and is ignored.
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 1000 })]);
+          expect(s.backgroundTasks[0].status).toBe("running");
+
+          // A genuinely newer notice completes the resumed run.
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 3000, summary: "second run" })]);
+          expect(s.backgroundTasks[0]).toMatchObject({ status: "completed", summary: "second run" });
+        });
+
+        it("keeps a terminal row and its usage across a sync that omits or regresses it", () => {
+          const { s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+            summary: "done",
+            tokens: 500,
+            toolUses: 2,
+            durationMs: 1000,
+          });
+
+          (manager as any).rememberBackgroundTasks(s, { type: "task_sync", tasks: [] });
+          expect(s.backgroundTasks[0]).toMatchObject({ status: "completed", summary: "done", tokens: 500 });
+
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_sync",
+            tasks: [{ taskId: "a448e42d3ccb6c397", toolUseId: "a448e42d3ccb6c397", status: "running", description: "Review" }],
+          });
+          expect(s.backgroundTasks).toHaveLength(1);
+          expect(s.backgroundTasks[0]).toMatchObject({ status: "completed", tokens: 500, durationMs: 1000 });
+
+          // Another agent still running is added, and the terminal row stays.
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_sync",
+            tasks: [{ taskId: "live-agent", toolUseId: "live-agent", status: "running", description: "Other" }],
+          });
+          expect(s.backgroundTasks.map((t: { taskId: string; status: string }) => [t.taskId, t.status])).toEqual([
+            ["live-agent", "running"],
+            ["a448e42d3ccb6c397", "completed"],
+          ]);
+        });
+
+        it("ignores a notice older than the latest user turn, even with no watermark", () => {
+          // A server restart loses the watermark; a notice from before the
+          // user's latest message belongs to a cleared turn and must not
+          // resurrect the row from the transcript tail.
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 1000 })], 5000);
+
+          expect(s.backgroundTasks).toEqual([]);
+          expect(s.taskNotificationAt.size).toBe(0);
+        });
+
+        it("keeps the launch tool use id when a later notice carries none", () => {
+          const { session, s } = sessionWith({
+            taskId: "a448e42d3ccb6c397",
+            toolUseId: "call_f61e50ab6aee48babfa60d47",
+            status: "completed",
+            description: "Review",
+          });
+
+          // The parser falls back to the task id when <tool-use-id> is absent.
+          (manager as any).applyTaskNotifications(s, session.id, [note({ at: 2000, toolUseId: "a448e42d3ccb6c397" })]);
+
+          expect(s.backgroundTasks[0].toolUseId).toBe("call_f61e50ab6aee48babfa60d47");
+        });
+
+        it("keeps a blocked row across a sync", () => {
+          const { s } = sessionWith({ taskId: "waiting", toolUseId: "waiting", status: "blocked", description: "waiting" });
+
+          (manager as any).rememberBackgroundTasks(s, { type: "task_sync", tasks: [] });
+          expect(s.backgroundTasks[0].status).toBe("blocked");
+
+          (manager as any).rememberBackgroundTasks(s, {
+            type: "task_sync",
+            tasks: [{ taskId: "waiting", toolUseId: "waiting", status: "running", description: "waiting" }],
+          });
+          expect(s.backgroundTasks[0].status).toBe("blocked");
+        });
+
+        it("caps the remembered watermarks at 256, evicting the oldest at", () => {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+          const notices = Array.from({ length: 300 }, (_, i) => note({ taskId: `agent-${i}`, toolUseId: `tool-${i}`, at: i + 1 }));
+
+          (manager as any).applyTaskNotifications(s, session.id, notices);
+
+          expect(s.taskNotificationAt.size).toBe(256);
+          expect(s.taskNotificationAt.has("agent-0")).toBe(false);
+          expect(s.taskNotificationAt.has("agent-299")).toBe(true);
+          // The remembered rows are capped too: a job session that never sees
+          // a user turn must not grow a task_sync payload without bound.
+          expect(s.backgroundTasks.length).toBe(256);
+          expect(s.backgroundTasks.some((t: { taskId: string }) => t.taskId === "agent-299")).toBe(true);
+        });
+
+        it("clears terminal rows only when the client sends a real user turn", () => {
+          const session = manager.createSession("/tmp");
+          const s = (manager as any).sessions.get(session.id)!;
+          s.info.status = "running";
+          s.harnessProcess = null;
+          s.backgroundTasks = [
+            { taskId: "done", toolUseId: "done", status: "completed", description: "done" },
+            { taskId: "gone", toolUseId: "gone", status: "killed", description: "gone" },
+            { taskId: "live", toolUseId: "live", status: "running", description: "live" },
+          ];
+          const syncs: ParsedEvent[] = [];
+          manager.subscribe(session.id, (event) => {
+            if (event.type === "task_sync") syncs.push(event);
+          });
+
+          // An engine continuation or queue flush does not pass userTurn.
+          manager.sendMessage(session.id, "continue");
+          expect(s.backgroundTasks.map((t: { taskId: string }) => t.taskId)).toEqual(["done", "gone", "live"]);
+          expect(syncs).toHaveLength(0);
+
+          manager.sendMessage(session.id, "next turn", undefined, undefined, { userTurn: true });
+          expect(s.backgroundTasks.map((t: { taskId: string }) => t.taskId)).toEqual(["live"]);
+          expect(syncs).toHaveLength(1);
+          expect(syncs[0].clearFinished).toBe(true);
+          expect(syncs[0].tasks?.map((t) => t.taskId)).toEqual(["live"]);
+        });
       });
     });
 
@@ -5306,8 +6312,12 @@ describe("SessionManager", () => {
       manager.sendMessage(session.id, "hello");
       await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
 
-      // Set compacting flag as if /compact was in flight
+      // Set compacting flag as if /compact was in flight, and a running-agent
+      // count as if the CLI had reported one.
       s.compacting = true;
+      s.info.agentCount = 2;
+      const agentCounts: number[] = [];
+      s.emitter.on("agents", (_id: string, count: number) => agentCounts.push(count));
 
       // Trigger the real onExit callback
       const onExit = capturedPtyOpts!.onExit as (info: { exitCode: number; signal?: number }) => void;
@@ -5315,6 +6325,65 @@ describe("SessionManager", () => {
 
       expect(s.compacting).toBe(false);
       expect(emitted).toContain("__compact::done");
+      expect(s.info.agentCount).toBe(0);
+      expect(agentCounts).toEqual([0]);
+    });
+
+    it("drops a pending child request and its blocked row when the process exits", async () => {
+      const session = manager.createSession("/tmp/pty-test", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+
+      capturedPtyOpts = null;
+      manager.sendMessage(session.id, "hello");
+      await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
+
+      s.pendingRequests.set("req-child", {
+        type: "question",
+        requestId: "req-child",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Run the probe" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Run the probe", blockedKind: "question" },
+      ];
+
+      const onExit = capturedPtyOpts!.onExit as (info: { exitCode: number }) => void;
+      onExit({ exitCode: 0 });
+
+      // Nothing can answer a request once the hook bridge is gone, and a row
+      // for work that died is not left spinning.
+      expect(manager.getPendingRequests(session.id)).toEqual([]);
+      expect(manager.getBackgroundTasks(session.id)).toEqual([]);
+    });
+
+    it("drops pending requests when the process is deliberately killed", async () => {
+      const session = manager.createSession("/tmp/pty-test", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+
+      capturedPtyOpts = null;
+      manager.sendMessage(session.id, "hello");
+      await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
+
+      s.pendingRequests.set("req-child", {
+        type: "question",
+        requestId: "req-child",
+        toolName: "AskUserQuestion",
+        toolInput: "",
+        agent: { id: "agent-1", description: "Run the probe" },
+        blockedKind: "question",
+      });
+      s.backgroundTasks = [
+        { taskId: "agent-1", toolUseId: "agent-1", status: "blocked", description: "Run the probe", blockedKind: "question" },
+      ];
+
+      // A model/clear/sandbox change kills without the exit callback's cleanup.
+      (manager as any).killProcess(s);
+
+      expect(manager.getPendingRequests(session.id)).toEqual([]);
+      // The row is no longer blocked on a request nobody can answer.
+      expect(manager.getBackgroundTasks(session.id)).toMatchObject([{ taskId: "agent-1", status: "running" }]);
     });
   });
 
@@ -6192,5 +7261,222 @@ describe("SessionManager", () => {
       expect(proposal.action).toBe("stop");
       expect(proposal.displayName).toBe("Tech roundup");
     });
+  });
+
+  describe("program status from the PTY", () => {
+    it("stores a reported snapshot and clears it, emitting an empty one, when the process exits", async () => {
+      const session = manager.createSession("/tmp/pty-program-status", "PTY", { runtime: "pty" });
+      const s = (manager as any).sessions.get(session.id)!;
+      capturedPtyOpts = null;
+      manager.ensureProcess(session.id);
+      await vi.waitFor(() => expect(capturedPtyOpts).not.toBeNull());
+
+      const updates: ProgramStatusSnapshot[] = [];
+      s.emitter.on("program_status", (_id: string, snapshot: ProgramStatusSnapshot) => updates.push(snapshot));
+      const onEvents = capturedPtyOpts!.onEvents as (events: ParsedEvent[]) => void;
+      const snapshot: ProgramStatusSnapshot = {
+        root: { id: null, state: "blocked", kind: "permission", msg: "approve Bash: touch probe-marker.txt" },
+        children: [],
+      };
+      onEvents([{ type: "system_message", text: `__program_status::${JSON.stringify(snapshot)}` }]);
+
+      expect(s.programStatus).toEqual(snapshot);
+      expect(manager.getProgramStatus(session.id)).toEqual(snapshot);
+      expect(updates).toEqual([snapshot]);
+
+      // A duplicate report is not re-emitted.
+      onEvents([{ type: "system_message", text: `__program_status::${JSON.stringify(snapshot)}` }]);
+      expect(updates).toHaveLength(1);
+
+      const onExit = capturedPtyOpts!.onExit as (info: { exitCode: number }) => void;
+      onExit({ exitCode: 0 });
+
+      expect(s.programStatus).toBeUndefined();
+      expect(updates.at(-1)).toEqual({ root: null, children: [] });
+      expect(manager.getProgramStatus(session.id)).toEqual({ root: null, children: [] });
+    });
+  });
+});
+
+describe("SessionManager hibernation", () => {
+  let manager: SessionManager;
+
+  beforeEach(() => {
+    manager = new SessionManager({ defaultRuntime: "stream" });
+    resetViewers();
+    Object.assign(mockDefaults, { hibernateIdleSessions: false, hibernateIdleMinutes: 30 });
+    vi.mocked(getSessionPrefs).mockReturnValue(undefined);
+    vi.mocked(setSessionPrefs).mockClear();
+  });
+
+  afterEach(() => {
+    resetViewers();
+  });
+
+  function idleSession() {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.info.status = "idle";
+    session.harnessProcess = { isAlive: true, kill: vi.fn(), getRunningTaskIds: () => [] };
+    return { info, session };
+  }
+
+  it("sleeps an idle session, frees the process and keeps the record", () => {
+    const { info, session } = idleSession();
+    const handle = session.harnessProcess;
+
+    expect(manager.hibernateSession(info.id, { manual: true })).toEqual({ ok: true });
+
+    expect(session.sleeping).toBe(true);
+    expect(session.info.sleeping).toBe(true);
+    // Absent and false are the same state here (setProcessAlive leaves the
+    // field unset when it was never true).
+    expect(session.info.processAlive ?? false).toBe(false);
+    expect(session.harnessProcess).toBeNull();
+    expect(handle.kill).toHaveBeenCalledWith("session_reset");
+    expect(setSessionPrefs).toHaveBeenCalledWith(info.id, { sleeping: true });
+  });
+
+  it.each([
+    ["still working", (s: any) => (s.info.status = "running")],
+    ["waiting for an answer", (s: any) => s.pendingRequests.set("req-1", {})],
+    ["background agents", (s: any) => (s.info.agentCount = 1)],
+    ["background tasks", (s: any) => s.backgroundTasks.push({ taskId: "a", status: "running" })],
+    ["queued messages", (s: any) => s.queuedMessages.push({ id: "q", text: "later" })],
+    ["a job or workflow", (s: any) => (s.workflowContext = {})],
+  ])("refuses while the session has %s", (_label, mutate) => {
+    const { info, session } = idleSession();
+    mutate(session);
+    const result = manager.hibernateSession(info.id, { manual: true });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBeTruthy();
+    expect(session.sleeping).toBeUndefined();
+    expect(session.harnessProcess).not.toBeNull();
+  });
+
+  it("refuses when there is no process, and when already asleep", () => {
+    const info = manager.createSession("/tmp");
+    expect(manager.hibernateSession(info.id)).toMatchObject({ ok: false });
+
+    const sleeping = idleSession();
+    sleeping.session.sleeping = true;
+    sleeping.session.info.sleeping = true;
+    expect(manager.hibernateSession(sleeping.info.id, { manual: true })).toMatchObject({
+      ok: false,
+      reason: "Session is already sleeping.",
+    });
+  });
+
+  it("leaves a viewed session alone when auto-swept, but the manual action may sleep it", () => {
+    const { info } = idleSession();
+    setViewer("ws-1", info.id, true);
+
+    expect(manager.hibernateSession(info.id)).toMatchObject({ ok: false, reason: "Session is open." });
+    expect(manager.hibernateSession(info.id, { manual: true })).toEqual({ ok: true });
+  });
+
+  it("sweeps only sessions idle past the configured window", () => {
+    mockDefaults.hibernateIdleSessions = true;
+    mockDefaults.hibernateIdleMinutes = 5;
+    const stale = idleSession();
+    const fresh = idleSession();
+    stale.session.lastActivityAt = Date.now() - 6 * 60_000;
+
+    manager.sweepIdleSessions();
+
+    expect(stale.session.sleeping).toBe(true);
+    expect(fresh.session.sleeping).toBeUndefined();
+  });
+
+  it("restores the sleeping flag from prefs", () => {
+    vi.mocked(getSessionPrefs).mockReturnValue({ sleeping: true, cliSessionId: "cli-1" } as any);
+    const restored = manager.ensureSession("restored-sleeping", "/tmp");
+    expect(restored.sleeping).toBe(true);
+    expect(restored.info.sleeping).toBe(true);
+  });
+
+  it("does not start the CLI when a sleeping session is opened", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.sleeping = true;
+    session.info.sleeping = true;
+    const before = vi.mocked(spawn).mock.calls.length;
+
+    manager.ensureProcess(info.id);
+
+    expect(vi.mocked(spawn).mock.calls.length).toBe(before);
+    expect(session.sleeping).toBe(true);
+    expect(session.info.sleeping).toBe(true);
+    expect(setSessionPrefs).not.toHaveBeenCalledWith(info.id, { sleeping: false });
+  });
+
+  it("wakes on a message and delivers it to the resumed process", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.sleeping = true;
+    session.info.sleeping = true;
+
+    manager.sendMessage(info.id, "hello after sleep");
+
+    expect(session.sleeping).toBe(false);
+    expect(session.info.sleeping).toBeUndefined();
+    const mockSpawn = vi.mocked(spawn);
+    const proc: any = mockSpawn.mock.results[mockSpawn.mock.results.length - 1].value;
+    const writes: string[] = (proc.stdin.write as any).mock.calls.map((call: any[]) => String(call[0]));
+    expect(writes.some((w) => w.includes("hello after sleep"))).toBe(true);
+  });
+});
+
+describe("SessionManager manual stop", () => {
+  let manager: SessionManager;
+
+  beforeEach(() => {
+    manager = new SessionManager({ defaultRuntime: "stream" });
+    vi.mocked(getSessionPrefs).mockReturnValue(undefined);
+    vi.mocked(setSessionPrefs).mockClear();
+  });
+
+  it("persists a manual stop and does not auto-continue the turn on the next spawn", async () => {
+    const transcript = await import("@/server/transcript");
+    vi.mocked(transcript.transcriptExists).mockReturnValue(true);
+    vi.mocked(transcript.turnState).mockReturnValue("interrupted");
+    try {
+      const info = manager.createSession("/tmp");
+      const session = (manager as any).sessions.get(info.id);
+      session.harnessProcess = { isAlive: true, interrupt: vi.fn() };
+
+      expect(manager.interrupt(info.id)).toBe(true);
+      expect(session.manualStop).toBe(true);
+      expect(setSessionPrefs).toHaveBeenCalledWith(info.id, { manualStop: true });
+
+      // A later open (or server restart) spawns the resumed CLI idle rather
+      // than typing the continuation prompt and running the stopped turn.
+      const mockSpawn = vi.mocked(spawn);
+      const before = mockSpawn.mock.calls.length;
+      (manager as any).spawnProcess(session, info.id);
+      expect(mockSpawn.mock.calls.length).toBe(before + 1);
+      const proc: any = mockSpawn.mock.results[mockSpawn.mock.results.length - 1].value;
+      const writes: string[] = (proc.stdin.write as any).mock.calls.map((call: any[]) => String(call[0]));
+      expect(writes.some((w) => w.includes("Continue from where you left off."))).toBe(false);
+      expect(writes.some((w) => w.includes('"type":"user"'))).toBe(false);
+    } finally {
+      vi.mocked(transcript.transcriptExists).mockReturnValue(false);
+      vi.mocked(transcript.turnState).mockReturnValue("none");
+    }
+  });
+
+  it("clears the manual stop when the user sends again", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    session.manualStop = true;
+
+    manager.sendMessage(info.id, "carry on");
+
+    expect(session.manualStop).toBe(false);
+    expect(setSessionPrefs).toHaveBeenCalledWith(info.id, { manualStop: false });
+    const mockSpawn = vi.mocked(spawn);
+    const proc: any = mockSpawn.mock.results[mockSpawn.mock.results.length - 1].value;
+    const writes: string[] = (proc.stdin.write as any).mock.calls.map((call: any[]) => String(call[0]));
+    expect(writes.some((w) => w.includes("carry on"))).toBe(true);
   });
 });

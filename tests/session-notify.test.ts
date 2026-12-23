@@ -18,7 +18,7 @@ vi.mock("@/server/notification-settings", () => ({
 
 import { onSessionAttention } from "@/server/session-attention";
 import { notifySessionEvent, resetSessionNotifyState } from "@/server/session-notify";
-import { resetViewers, setViewer } from "@/server/session-viewers";
+import { resetViewers, setPeeking, setViewer } from "@/server/session-viewers";
 
 const ctx = {
   sessionId: "sess-1",
@@ -68,6 +68,23 @@ describe("the banner the app raises", () => {
     notifySessionEvent(ctx, "question", { requestId: "req-1" });
     expect(attention).toEqual([]);
   });
+
+  it("names the subagent that raised the request", () => {
+    h.defaults = { sessionAlerts: true };
+
+    notifySessionEvent(ctx, "permission", {
+      requestId: "req-1",
+      toolName: "Bash",
+      input: "{}",
+      agent: { id: "agent-1", type: "Explore", description: "Review the README" },
+    });
+
+    expect(attention).toHaveLength(1);
+    expect(attention[0]).toMatchObject({
+      kind: "permission",
+      agent: { id: "agent-1", type: "Explore", description: "Review the README" },
+    });
+  });
 });
 
 describe("a scheduled job's own session", () => {
@@ -79,6 +96,28 @@ describe("a scheduled job's own session", () => {
 
     expect(attention).toEqual([]);
     expect(h.dispatch).not.toHaveBeenCalled();
+  });
+});
+
+describe("a workflow stage's own run", () => {
+  it("does not announce that its turn finished", () => {
+    h.defaults = { sessionAlerts: true };
+
+    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "finished");
+    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "finished");
+
+    expect(attention).toEqual([]);
+    expect(h.dispatch).not.toHaveBeenCalled();
+  });
+
+  it("still tells the user about a permission it is waiting on", () => {
+    h.defaults = { sessionAlerts: true };
+
+    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "permission", { requestId: "req-1", toolName: "Bash", input: "{}" });
+
+    expect(attention).toHaveLength(1);
+    expect(attention[0]).toMatchObject({ kind: "permission", requestId: "req-1" });
+    expect(h.dispatch).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -109,6 +148,20 @@ describe("a session someone is already watching", () => {
     setViewer("client-1", "another-session", true);
     notifySessionEvent(ctx, "finished");
     expect(attention).toHaveLength(2);
+  });
+
+  it("counts a peek at the session, and stops once the peek closes", () => {
+    h.defaults = { sessionAlerts: true };
+    setPeeking("client-1", ctx.sessionId, true);
+
+    notifySessionEvent(ctx, "finished");
+    notifySessionEvent(ctx, "permission", { requestId: "req-1", toolName: "Bash", input: "{}" });
+    expect(attention).toEqual([]);
+    expect(h.dispatch).not.toHaveBeenCalled();
+
+    setPeeking("client-1", ctx.sessionId, false);
+    notifySessionEvent(ctx, "finished");
+    expect(attention).toHaveLength(1);
   });
 });
 
@@ -152,6 +205,17 @@ describe("the message a session sends", () => {
 
     expect(h.dispatch.mock.calls[0][0].body).toBe("Asked a question\nWhich database?");
     expect(h.dispatch.mock.calls[0][0].requireInteraction).toBe(true);
+  });
+
+  it("starts a child's request with the subagent's name", () => {
+    notifySessionEvent(ctx, "question", {
+      requestId: "req-child",
+      toolName: "AskUserQuestion",
+      input: JSON.stringify({ questions: [{ question: "Which database?" }] }),
+      agent: { id: "agent-1", type: "general-purpose", description: "Review the schema" },
+    });
+
+    expect(h.dispatch.mock.calls[0][0].body).toBe('Subagent "Review the schema": Asked a question\nWhich database?');
   });
 
   it("sends nothing for a kind that is switched off", () => {

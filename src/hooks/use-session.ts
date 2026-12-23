@@ -1,8 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { deriveAgentTasks } from "@/lib/agent-tasks";
+import { capBackgroundTasks, clearTerminalTasks, deriveAgentTasks, mergeTaskSync } from "@/lib/agent-tasks";
 import { type ContextSize, DEFAULT_CONTEXT_SIZE, resolveModel } from "@/lib/models";
+import type { PlanAnswerExtras } from "@/lib/plan-review/approval";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import { turnStartFromElapsed } from "@/lib/turn-anchor";
 import type {
   BackgroundTask,
@@ -29,6 +31,7 @@ import {
   buildQueuedUserMessage,
   buildUserMessage,
   pushPendingQuestion,
+  pushPendingRequest,
   type QueuedText,
 } from "./message-ordering";
 import { useWebSocket } from "./use-websocket";
@@ -40,13 +43,19 @@ export interface PendingPermission {
   suggestions?: import("@/types").PermissionSuggestion[];
   planFilePath?: string;
   planContent?: string;
+  /** The stored version of the session's plan this request is about. */
+  planVersion?: number;
   configProposal?: { toolName: string; domain: string; action: string; displayName?: string; idNames?: Record<string, string> };
+  /** The subagent that raised the request, when a child did. */
+  agent?: import("@/types").RequestAgent;
 }
 
 export interface PendingQuestion {
   requestId: string;
   questions: string;
   answered?: boolean;
+  /** The subagent that raised the question, when a child did. */
+  agent?: import("@/types").RequestAgent;
 }
 
 export interface BtwState {
@@ -105,6 +114,10 @@ interface UseSessionReturn {
   queuedMessages: Array<{ id: string; text: string }>;
   queuePaused: boolean;
   backgroundTasks: BackgroundTask[];
+  /** Claude's own state from the CLI's OSC 7501 reports. */
+  programStatus: ProgramStatusSnapshot;
+  /** The CLI process is up and can be attached to in the Claude TUI tab. */
+  processAlive: boolean;
   btw: BtwState | null;
   promptHistory: string[];
   /** promptHistory plus prompts from other sessions, for the composer's
@@ -121,7 +134,13 @@ interface UseSessionReturn {
     opts?: SendOptions,
   ) => void;
   interrupt: () => void;
-  respondToPermission: (requestId: string, allowed: boolean, permissionMode?: PermissionMode, suggestionIndex?: number) => void;
+  respondToPermission: (
+    requestId: string,
+    allowed: boolean,
+    permissionMode?: PermissionMode,
+    suggestionIndex?: number,
+    extras?: PlanAnswerExtras,
+  ) => void;
   respondToQuestion: (requestId: string, answers: Record<string, string>) => void;
   setModel: (model: string, contextSize?: ContextSize) => void;
   setModelSlot: (slot: "main" | "subagent" | "fast", modelId: string) => void;
@@ -181,6 +200,14 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   const [initData, setInitData] = useState<InitData | null>(null);
   const [activeModelId, setActiveModelId] = useState<string | null>(null);
   const [hookTasks, setHookTasks] = useState<BackgroundTask[]>([]);
+  // Agent ids whose terminal row a user turn cleared. Derivation must not
+  // rebuild them from the transcript's Agent tool use; a resumed agent appears
+  // through its hook row instead.
+  const clearedTaskIdsRef = useRef<Set<string>>(new Set());
+  const [programStatus, setProgramStatus] = useState<ProgramStatusSnapshot>({ root: null, children: [] });
+  // The CLI process is up and attachable. Set by the server once the spawn is
+  // ready; false again on exit, kill, or a page that arrives before the spawn.
+  const [processAlive, setProcessAlive] = useState(false);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const [promptHistory, setPromptHistory] = useState<string[]>([]);
   const [suggestionHistory, setSuggestionHistory] = useState<string[]>([]);
@@ -364,14 +391,16 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
               streamingRef.current = null;
               agentStackRef.current = [];
               setMessages((prev) => prev.filter((m) => m.id !== "streaming"));
-              setPendingQuestions([]);
+              // A parent's own question dies with its turn; a child's does not.
+              // The child keeps waiting while the parent's turn is over, and
+              // this history (with its idle status) is also what a reconnect
+              // replays just after the pending request, so clearing the child's
+              // would hide a question that is still open.
+              setPendingQuestions((prev) => prev.filter((q) => q.agent));
               setRateLimitStatus(null);
-              setHookTasks((prev) => {
-                if (prev.some((t) => t.status === "running")) {
-                  return prev.filter((t) => t.status !== "running");
-                }
-                return prev;
-              });
+              // Running tasks are not cleared here: the server replays its own
+              // authoritative list (session:task_sync) just before history, and
+              // an agent that is still working outlives the turn that started it.
             }
           }
 
@@ -767,38 +796,71 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           setHookTasks((prev) => {
             const existing = prev.find((t) => t.taskId === msg.task.taskId);
             if (existing) {
-              return prev.map((t) =>
-                t.taskId === msg.task.taskId
-                  ? {
-                      ...t,
-                      status: msg.task.status,
-                      title: t.title || msg.task.title,
-                      description: msg.task.description || t.description,
-                      activity: msg.task.activity || t.activity,
-                      summary: msg.task.summary || t.summary,
-                    }
-                  : t,
+              return capBackgroundTasks(
+                prev.map((t) =>
+                  t.taskId === msg.task.taskId
+                    ? {
+                        ...t,
+                        // The notification names the launching tool use, which is
+                        // how the row joins the transcript's Agent card. A plain
+                        // hook update names only the agent id and must not undo
+                        // that join.
+                        toolUseId: t.toolUseId === t.taskId && msg.task.toolUseId ? msg.task.toolUseId : t.toolUseId,
+                        // A child keeps working while its own request waits, so
+                        // an ordinary running update cannot take the row off
+                        // blocked; only the request's resolution can.
+                        status:
+                          t.status === "blocked" && msg.task.status === "running" && msg.clearBlocked !== true
+                            ? "blocked"
+                            : msg.task.status,
+                        title: t.title || msg.task.title,
+                        description: msg.task.description || t.description,
+                        // Presence, not truthiness: "" is the current tool
+                        // clearing, while an absent field says nothing.
+                        activity: "activity" in msg.task ? msg.task.activity || undefined : t.activity,
+                        summary: msg.task.summary !== undefined ? msg.task.summary : t.summary,
+                        startedAt: msg.task.startedAt ?? t.startedAt,
+                        lastActivityAt: msg.task.lastActivityAt ?? t.lastActivityAt,
+                        blockedKind:
+                          t.status === "blocked" && msg.task.status === "running" && msg.clearBlocked !== true
+                            ? t.blockedKind
+                            : msg.task.blockedKind,
+                        tokens: msg.task.tokens !== undefined ? msg.task.tokens : t.tokens,
+                        toolUses: msg.task.toolUses !== undefined ? msg.task.toolUses : t.toolUses,
+                        durationMs: msg.task.durationMs !== undefined ? msg.task.durationMs : t.durationMs,
+                      }
+                    : t,
+                ),
               );
             }
-            return [...prev, msg.task];
+            return capBackgroundTasks([...prev, msg.task]);
           });
-          if (msg.task.status === "completed") {
-            setTimeout(() => {
-              setHookTasks((prev) => prev.filter((t) => t.taskId !== msg.task.taskId));
-            }, 5000);
-          }
+          // Terminal rows now survive until the next user turn, so the result,
+          // summary and usage stay readable; that clear is the only removal.
           break;
         }
 
         case "session:task_sync": {
           // The CLI's own view of what is in flight, so it replaces the list
           // rather than merging: an id it omits is genuinely finished. Recent
-          // completions are kept so a result does not vanish mid-read.
-          setHookTasks((prev) => {
-            const synced = new Set(msg.tasks.map((t) => t.taskId));
-            const keptCompletions = prev.filter((t) => t.status === "completed" && !synced.has(t.taskId));
-            return [...msg.tasks, ...keptCompletions];
-          });
+          // terminal rows are kept so a result does not vanish mid-read. The
+          // sync carries no activity, timing or usage, so those are carried
+          // over from the row it replaces: otherwise every Stop (which carries
+          // a sync) would blank the tool an agent is in the middle of running.
+          setHookTasks((prev) =>
+            // A user turn sends the whole list with this flag: the rows the
+            // previous turn finished are no longer the current picture, in
+            // this tab and every other one.
+            mergeTaskSync(prev, msg.tasks, {
+              clearFinished: msg.clearFinished === true,
+              clearedIds: clearedTaskIdsRef.current,
+            }),
+          );
+          break;
+        }
+
+        case "session:program_status": {
+          setProgramStatus({ root: msg.root ?? null, children: msg.children ?? [] });
           break;
         }
 
@@ -833,7 +895,10 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
             agentStackRef.current = [];
             // Remove stale streaming message that may have survived a WS drop
             setMessages((prev) => prev.filter((m) => m.id !== "streaming"));
-            setPendingQuestions([]);
+            // A child's question outlives the parent's turn: the child is
+            // still waiting, so its card stays. A parent's own question cannot
+            // reach idle unanswered, so only the agentless ones are cleared.
+            setPendingQuestions((prev) => prev.filter((q) => q.agent));
             setRateLimitStatus(null);
             // Running tasks are NOT cleared here. A launched agent does its
             // work after the turn that launched it ends, so the turn ending
@@ -1051,6 +1116,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           if (msg.info.runtime) {
             setCurrentRuntime(msg.info.runtime);
           }
+          setProcessAlive(msg.info.processAlive === true);
           setNotificationsState(msg.info.notifications ?? null);
           break;
         }
@@ -1061,18 +1127,19 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
         }
 
         case "permission:request": {
-          setPendingPermissions((prev) => [
-            ...prev,
-            {
+          setPendingPermissions((prev) =>
+            pushPendingRequest(prev, {
               requestId: msg.requestId,
               toolName: msg.toolName,
               input: msg.input,
               suggestions: msg.suggestions,
               planFilePath: msg.planFilePath,
               planContent: msg.planContent,
+              planVersion: msg.planVersion,
               configProposal: msg.configProposal,
-            },
-          ]);
+              agent: msg.agent,
+            }),
+          );
           break;
         }
 
@@ -1081,7 +1148,9 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
           // live emission plus the transcript re-parse of the same tool block),
           // so never stack a second entry for a request id already held. Two
           // entries read as two unanswered questions: a duplicated card.
-          setPendingQuestions((prev) => pushPendingQuestion(prev, { requestId: msg.requestId, questions: msg.questions }));
+          setPendingQuestions((prev) =>
+            pushPendingQuestion(prev, { requestId: msg.requestId, questions: msg.questions, agent: msg.agent }),
+          );
           break;
         }
 
@@ -1242,6 +1311,15 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
         return;
       }
 
+      // A message opens a new user turn, so this tab drops the previous turn's
+      // terminal rows at once and remembers their ids so derivation cannot
+      // rebuild them before the echoed prompt arrives. Slash commands are
+      // handled by the server, which sends its own clear when the command
+      // actually resets the conversation.
+      if (!text.trim().startsWith("/")) {
+        setHookTasks((prev) => clearTerminalTasks(prev, clearedTaskIdsRef.current));
+      }
+
       // Queue message server-side when responding
       if (isRespondingRef.current) {
         queuedTextsRef.current.push({ text, apiText, images, documents, textFiles });
@@ -1302,8 +1380,8 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   }, [send, sessionId]);
 
   const respondToPermission = useCallback(
-    (requestId: string, allowed: boolean, permissionMode?: PermissionMode, suggestionIndex?: number) => {
-      send({ type: "permission:response", sessionId, requestId, allowed, permissionMode, suggestionIndex });
+    (requestId: string, allowed: boolean, permissionMode?: PermissionMode, suggestionIndex?: number, extras?: PlanAnswerExtras) => {
+      send({ type: "permission:response", sessionId, requestId, allowed, permissionMode, suggestionIndex, ...extras });
       setPendingPermissions((prev) => prev.filter((p) => p.requestId !== requestId));
     },
     [send, sessionId],
@@ -1524,7 +1602,10 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   // Agents come from the message stream, not from hooks: the CLI reports a
   // subagent's completion but never its start, so a hook-only list stayed
   // empty for exactly as long as an agent was actually running.
-  const backgroundTasks = useMemo(() => deriveAgentTasks(messages, hookTasks, isResponding), [messages, hookTasks, isResponding]);
+  const backgroundTasks = useMemo(
+    () => deriveAgentTasks(messages, hookTasks, isResponding, clearedTaskIdsRef.current),
+    [messages, hookTasks, isResponding],
+  );
 
   return {
     messages,
@@ -1559,6 +1640,8 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
     queuedMessages,
     queuePaused,
     backgroundTasks,
+    programStatus,
+    processAlive,
     btw,
     promptHistory,
     suggestionHistory,

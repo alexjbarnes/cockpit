@@ -77,6 +77,8 @@ interface AnthropicContentBlock {
   name?: string;
   input?: unknown;
   tool_use_id?: string;
+  /** On a tool_reference block from Claude Code's deferred tool loading. */
+  tool_name?: string;
   content?: string | AnthropicContentBlock[];
 }
 
@@ -85,7 +87,7 @@ interface AnthropicRequest {
   max_tokens?: number;
   system?: string | AnthropicContentBlock[];
   messages: Array<{ role: string; content: string | AnthropicContentBlock[] }>;
-  tools?: Array<{ name: string; description?: string; input_schema?: unknown }>;
+  tools?: Array<{ name: string; description?: string; input_schema?: unknown; defer_loading?: boolean }>;
   tool_choice?: { type: string; name?: string };
   temperature?: number;
   top_p?: number;
@@ -160,12 +162,34 @@ function unsupportedBlockNote(block: AnthropicContentBlock): string {
   return `[${kind} omitted: this wire carries text and images only]`;
 }
 
+/** The tool names a ToolSearch result refers to, direct or inside a
+ *  tool_search_tool_result. */
+function referencedToolNames(content: AnthropicContentBlock[]): string[] {
+  const names: string[] = [];
+  for (const block of content) {
+    if (block.type === "tool_reference" && typeof block.tool_name === "string") names.push(block.tool_name);
+    if (block.type === "tool_search_tool_result" && Array.isArray(block.content)) {
+      names.push(...referencedToolNames(block.content));
+    }
+  }
+  return names;
+}
+
 /** A tool result's content when it holds no text and no image this wire can
  *  carry. Stringifying the array here is where "[object Object]" came from. */
 function toolResultFallback(content: string | AnthropicContentBlock[] | undefined): string {
   if (typeof content === "string") return content;
   if (content === undefined || content === null) return "";
   if (!Array.isArray(content)) return JSON.stringify(content);
+  // Claude Code's deferred tool loading returns tool_reference blocks. The
+  // referenced tool's full schema rides in this same request's tools array
+  // (defer_loading), so the model can call it; tell it the schema is loaded
+  // rather than reporting content that "cannot be sent".
+  const referenced = referencedToolNames(content);
+  if (referenced.length > 0) {
+    const one = referenced.length === 1;
+    return `Loaded tool schema${one ? "" : "s"}: ${referenced.join(", ")}. The tool${one ? " is" : "s are"} now callable.`;
+  }
   const kinds = [...new Set(content.map((b) => (typeof b === "string" ? "text" : b.type)))].filter(Boolean);
   return `[tool returned ${kinds.join(", ") || "content"} that cannot be sent to this model]`;
 }
@@ -188,7 +212,12 @@ export function anthropicToOpenAIRequest(
 
   for (const msg of body.messages ?? []) {
     if (typeof msg.content === "string") {
-      messages.push({ role: msg.role, content: msg.content });
+      // Claude Code's SDK wire puts system reminders in the messages array
+      // with role "system". Anthropic only allows user/assistant there, and
+      // OpenAI-style providers accept a single leading system message: a later
+      // one is a 400 ("Invalid request" from NVIDIA) on every request after
+      // the first. Carry the reminder as user context instead.
+      messages.push({ role: msg.role === "system" ? "user" : msg.role, content: msg.content });
       continue;
     }
     // A message with no content at all (null, absent, or something that is not
@@ -313,10 +342,15 @@ export function anthropicToOpenAIRequest(
   if (body.stop_sequences?.length) out.stop = body.stop_sequences;
   if (body.stream) out.stream_options = { include_usage: true };
   if (body.tools?.length) {
-    out.tools = body.tools.map((t) => ({
-      type: "function",
-      function: { name: t.name, description: t.description, parameters: t.input_schema },
-    }));
+    // DeferredToolPlaceholder is Anthropic's sentinel for keeping deferred
+    // loading active; it is not a tool and must not be offered to this model.
+    const tools = body.tools.filter((t) => t.name !== "DeferredToolPlaceholder");
+    if (tools.length > 0) {
+      out.tools = tools.map((t) => ({
+        type: "function",
+        function: { name: t.name, description: t.description, parameters: t.input_schema },
+      }));
+    }
   }
   if (body.tool_choice) {
     const t = body.tool_choice.type;
@@ -735,6 +769,20 @@ export function estimateInputTokens(rawBody: string): number {
  */
 export const UPSTREAM_SILENCE_MS = 120_000;
 
+/**
+ * Providers whose streams may legitimately pause for minutes while a reasoning
+ * model composes its next block. NVIDIA's free NIM endpoints buffer a long
+ * turn: a Mistral Large 4 session went silent for 2m 8s after its thinking
+ * block, and the 2-minute guard aborted a valid request, which the CLI
+ * reported as "Server error mid-response". A dead stream is still caught, just
+ * later.
+ */
+const PROVIDER_SILENCE_MS: Record<string, number> = { nvidia: 300_000 };
+
+export function upstreamSilenceFor(providerId: string, fallback: number): number {
+  return PROVIDER_SILENCE_MS[providerId] ?? fallback;
+}
+
 type SilencePhase = "headers" | "first-chunk" | "stream";
 
 export class UpstreamSilenceError extends Error {
@@ -825,6 +873,9 @@ export class FormatProxy {
   /** How long an upstream may stay silent; a test lowers it (see
    *  UPSTREAM_SILENCE_MS for why this exists at all). */
   private upstreamSilenceMs: number;
+  /** An explicitly passed silence budget wins over the per-provider defaults,
+   *  so a test (or an operator) can still lower NVIDIA's. */
+  private readonly silenceIsExplicit: boolean;
   /**
    * Gate for inbound requests, carried as the first path segment of the base
    * URL rather than a header. Without it any local process could POST to the
@@ -846,6 +897,7 @@ export class FormatProxy {
     this.retryBackoffMs = opts?.retryBackoffMs ?? [1000, 3000];
     this.onUsage = opts?.onUsage;
     this.upstreamSilenceMs = opts?.upstreamSilenceMs ?? UPSTREAM_SILENCE_MS;
+    this.silenceIsExplicit = opts?.upstreamSilenceMs !== undefined;
   }
 
   /** Fetch with bounded retries on saturation-class failures. Safe because it
@@ -1205,6 +1257,7 @@ export class FormatProxy {
       effortLevels: upstream.effortByModel?.[anthropicBody.model] ?? null,
       openaiKeys: Object.keys(openaiBody),
     });
+    const silenceMs = this.silenceIsExplicit ? this.upstreamSilenceMs : upstreamSilenceFor(providerId, this.upstreamSilenceMs);
     const abort = new AbortController();
     const init: RequestInit = {
       method: "POST",
@@ -1280,11 +1333,11 @@ export class FormatProxy {
     if (!anthropicBody.stream) {
       let body: OpenAIResponse;
       try {
-        body = await withinSilence(upstreamRes.json() as Promise<OpenAIResponse>, "stream", this.upstreamSilenceMs, abort);
+        body = await withinSilence(upstreamRes.json() as Promise<OpenAIResponse>, "stream", silenceMs, abort);
       } catch (err) {
         logProxy(providerId, "upstream-timeout", {
           phase: "stream",
-          silentMs: this.upstreamSilenceMs,
+          silentMs: silenceMs,
           model: anthropicBody.model,
           detached: true,
         });
@@ -1335,9 +1388,9 @@ export class FormatProxy {
     // the CLI sees a turn with no events and reports a malformed response.
     let first: ReadableStreamReadResult<Uint8Array>;
     try {
-      first = await withinSilence(reader.read(), "first-chunk", this.upstreamSilenceMs, abort);
+      first = await withinSilence(reader.read(), "first-chunk", silenceMs, abort);
     } catch (err) {
-      logProxy(providerId, "upstream-timeout", { phase: "first-chunk", silentMs: this.upstreamSilenceMs, model: anthropicBody.model });
+      logProxy(providerId, "upstream-timeout", { phase: "first-chunk", silentMs: silenceMs, model: anthropicBody.model });
       await reader.cancel().catch(() => {});
       jsonError(res, 504, err instanceof Error ? err.message : String(err));
       return;
@@ -1361,7 +1414,7 @@ export class FormatProxy {
         if (out) res.write(out);
       }
       for (;;) {
-        const { done, value } = await withinSilence(reader.read(), "stream", this.upstreamSilenceMs, abort);
+        const { done, value } = await withinSilence(reader.read(), "stream", silenceMs, abort);
         if (done) break;
         const out = translator.feed(decoder.decode(value, { stream: true }));
         if (out) res.write(out);

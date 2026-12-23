@@ -1,4 +1,13 @@
 import { v4 as uuidv4 } from "uuid";
+import { agentIdFromOutput, isAsyncLaunchOutput, withoutEmptyBackgroundTasks } from "@/lib/agent-tasks";
+import {
+  createProgramStatusScanner,
+  PROGRAM_STATUS_QUERY_REPLY,
+  type ProgramStatusRecord,
+  ProgramStatusRecordSet,
+  type ProgramStatusSnapshot,
+  stripProgramStatusFrames,
+} from "@/lib/program-status";
 import { isSandboxEscape, NETWORK_ACCESS_TOOL } from "@/lib/sandbox-requests";
 import type { SandboxConfig } from "@/types";
 import { sandboxEscapePossible } from "./claude-sandbox-rules";
@@ -80,9 +89,102 @@ const NETWORK_DIALOG_TITLE = "Network request outside of sandbox";
 /** Ceiling on tool calls remembered between PreToolUse and PostToolUse, so a
  *  call that never finishes (interrupted mid-tool) cannot pile up. */
 const MAX_TOOL_CALLS_TRACKED = 200;
+/** How long an async launch the CLI reported may go without any trace — no
+ *  SubagentStart, tool hook, OSC child record or task notification — before
+ *  its row is failed instead of spinning forever. */
+const LAUNCH_START_TIMEOUT_MS = 30_000;
+/** The failure a launch gets when the CLI reported success but nothing ever
+ *  started under that id. */
+const LAUNCH_NEVER_STARTED_SUMMARY = "The CLI reported this agent's launch but it never started.";
+/** After a child's StopFailure, the child's error text is still painted on the
+ *  parent's screen. It belongs to the row that already says failed, so screen
+ *  scraping must not raise a session-level API error for it. */
+const SCREEN_ERROR_SUPPRESSION_MS = 1000;
+
+/** What the runtime knows about a child agent, from the moment its start hook
+ *  arrives (or its first tool hook, if the start was missed). */
+interface AgentRuntimeEntry {
+  startedAt: number;
+  lastActivityAt: number;
+  tool?: string;
+  agentType?: string;
+  description?: string;
+}
 
 function stringOrEmpty(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/** The HTTP status an apiErrorOnScreen() string carries. The sentence after it
+ *  keeps growing as the CLI paints, so the status is what identifies the same
+ *  error line across chunks. */
+function screenErrorCode(errMsg: string): string {
+  return errMsg.match(/\(HTTP (\d+)\)$/)?.[1] ?? errMsg;
+}
+
+/** The `__program_status` payload's size ceiling. It rides a system_message,
+ *  so it must not grow without bound as children come and go. */
+const PROGRAM_STATUS_PAYLOAD_MAX = 8 * 1024;
+const PROGRAM_STATUS_MSG_MAX = 200;
+const PROGRAM_STATUS_TITLE_MAX = 120;
+
+function truncateText(value: string | undefined, max: number): string | undefined {
+  if (value === undefined) return undefined;
+  return value.length > max ? value.slice(0, max) : value;
+}
+
+function compactRecord(record: ProgramStatusRecord, withProgress: boolean): Omit<ProgramStatusRecord, "progress"> & { progress?: number } {
+  return {
+    id: record.id,
+    state: record.state,
+    ...(record.kind !== undefined ? { kind: record.kind } : {}),
+    ...(withProgress && record.progress !== undefined ? { progress: record.progress } : {}),
+    ...(record.app !== undefined ? { app: record.app } : {}),
+    ...(truncateText(record.title, PROGRAM_STATUS_TITLE_MAX) !== undefined
+      ? { title: truncateText(record.title, PROGRAM_STATUS_TITLE_MAX) }
+      : {}),
+    ...(truncateText(record.msg, PROGRAM_STATUS_MSG_MAX) !== undefined ? { msg: truncateText(record.msg, PROGRAM_STATUS_MSG_MAX) } : {}),
+  };
+}
+
+/**
+ * The snapshot as the `__program_status::<json>` control message. Progress is
+ * dropped, then the oldest children, if the payload would pass 8 KB.
+ */
+function programStatusPayload(snapshot: ProgramStatusSnapshot): string {
+  const root = snapshot.root;
+  let children = [...snapshot.children];
+  let withProgress = true;
+  for (;;) {
+    const payload = JSON.stringify({
+      root: root ? compactRecord(root, withProgress) : null,
+      children: children.map((child) => compactRecord(child, withProgress)),
+    });
+    if (payload.length <= PROGRAM_STATUS_PAYLOAD_MAX || (children.length === 0 && !withProgress)) return payload;
+    if (withProgress) {
+      withProgress = false;
+      continue;
+    }
+    // Children are oldest first; dropping from the front keeps the newest ones.
+    children = children.slice(1);
+  }
+}
+
+/** What counts as a visible change: the root's state/kind/msg, and each child's
+ *  identity and state. A progress tick alone is not worth a websocket message. */
+function programStatusSignature(snapshot: ProgramStatusSnapshot): string {
+  const root = snapshot.root;
+  return JSON.stringify({
+    root: root ? [root.state, root.kind ?? "", root.msg ?? "", root.app ?? "", root.title ?? ""] : null,
+    children: snapshot.children.map((child) => [
+      child.id,
+      child.state,
+      child.kind ?? "",
+      child.msg ?? "",
+      child.app ?? "",
+      child.title ?? "",
+    ]),
+  });
 }
 
 export class PtyRuntime {
@@ -97,15 +199,26 @@ export class PtyRuntime {
   private telemetryApplied = false;
   /** Hook requests awaiting a decision, by request id. The tool call's id
    *  rides along when it is known, so a request the CLI settled without
-   *  cockpit can be released when that call finishes (settleToolCall). */
+   *  cockpit can be released when that call finishes (settleToolCall). A
+   *  child's agent id rides along too: an untied request (two calls alike in
+   *  tool and input) still ends when that agent's call ends. */
   private readonly pendingPermissions = new Map<
     string,
-    { resolve: (decision: PermissionDecision) => void; toolName: string; toolUseId?: string; raisedAt: number }
+    { resolve: (decision: PermissionDecision) => void; toolName: string; toolUseId?: string; agentId?: string; raisedAt: number }
   >();
   /** Tool calls between their PreToolUse and their PostToolUse, by
    *  tool_use_id. A PermissionRequest names no id of its own, so this is how
    *  one is tied to its call (callAwaitingPermission). */
-  private readonly toolCallsInFlight = new Map<string, { tool: string; input: string }>();
+  private readonly toolCallsInFlight = new Map<string, { tool: string; input: string; agentId?: string }>();
+  /** Each child agent's current tool and timing, keyed by the CLI's agent id.
+   *  A tool hook is the only thing that carries live work, and a nested or
+   *  missed SubagentStart still names its agent here, so this is the source
+   *  the task rows update from. */
+  private readonly agentRuntime = new Map<string, AgentRuntimeEntry>();
+  /** Async launches the CLI has reported but which have shown no trace yet,
+   *  by agent id. The timer is cleared by the first evidence; if it fires
+   *  with none, the row is failed rather than spinning forever. */
+  private readonly agentLaunches = new Map<string, { timer: ReturnType<typeof setTimeout>; description?: string }>();
   /** Synthetic requests for TUI-only dialogs (see onNotification), by id:
    *  answered with keystrokes into the PTY, not through the hook response
    *  channel. A network dialog also carries the host it asks about. */
@@ -188,8 +301,34 @@ export class PtyRuntime {
   private dialogEpoch = 0;
   private ptyOutputBuffer = "";
   private errorDebounce: ReturnType<typeof setTimeout> | null = null;
+  /** Screen errors are not surfaced until this timestamp passes: a child's
+   *  StopFailure was reported on its own row, and the same text printed on the
+   *  parent screen is not the session's error. */
+  private suppressScreenErrorsUntil = 0;
+  /** The HTTP status of the API-error line already reported as a child's
+   *  failure. The line can stay on the parent's screen after the 1s window,
+   *  and more output appends to it, so the status (not the whole sentence) is
+   *  what is matched until the screen shows no error at all. */
+  private mutedScreenErrorCode: string | null = null;
+  /** When the child's error had not been painted at hook time, the first
+   *  API-error line to appear shortly after is still the child's. */
+  private muteNextScreenErrorUntil = 0;
   /** Fire the 1M-credits error at most once per spawn. */
   private oneMCreditsHandled = false;
+  /** Claude's own state, from the OSC 7501 reports it sends once the query is
+   *  answered. A fresh set per spawn; cleared on exit so a dead process cannot
+   *  leave the session showing blocked. */
+  private readonly programStatus = new ProgramStatusRecordSet();
+  private programScanner = createProgramStatusScanner();
+  /** A 7501 frame split across chunks, held out of the screen buffer until the
+   *  next chunk completes it. Reports must never reach the dialog detector. */
+  private programStatusCarry = "";
+  /** Inside an over-cap 7501 frame whose terminator has not arrived yet. */
+  private programStatusDiscard = false;
+  /** Signature of the last emitted snapshot, so only a visible change goes out. */
+  private programStatusSignature: string | null = null;
+  /** The query arrives once; this keeps the diagnostic to one line per spawn. */
+  private programStatusProbed = false;
 
   constructor(opts: PtyRuntimeOptions) {
     this.opts = opts;
@@ -203,9 +342,124 @@ export class PtyRuntime {
     return !!this.pty && !this.exited;
   }
 
+  /** The CLI's current program status, as reported over OSC 7501. A copy:
+   *  callers cannot mutate the live record set. */
+  getProgramStatus(): ProgramStatusSnapshot {
+    const snapshot = this.programStatus.snapshot();
+    return {
+      root: snapshot.root ? { ...snapshot.root } : null,
+      children: snapshot.children.map((child) => ({ ...child })),
+    };
+  }
+
+  getPid(): number {
+    return this.pid;
+  }
+
+  /** Follow the raw PTY output, for a terminal view attached to this session.
+   *  The runtime stays the only owner of the process; the view is a second
+   *  consumer. Returns an unsubscribe, empty when there is no process. */
+  subscribeOutput(listener: (data: string) => void): () => void {
+    return this.pty?.subscribe(listener) ?? (() => {});
+  }
+
+  /** The raw stream so far, replayed when a terminal attaches. */
+  getOutputBuffer(): string {
+    return this.pty?.getBuffer() ?? "";
+  }
+
+  /** The PTY's size. The terminal's resize goes through here, and its detach
+   *  restores what it found. */
+  getOutputSize(): { cols: number; rows: number } {
+    return this.pty?.getSize() ?? { cols: 160, rows: 50 };
+  }
+
+  /** Raw keystrokes from the terminal. Deliberately not typed as user text:
+   *  the view sends whatever the CLI's own TUI expects. A view left open after
+   *  the process exited must be a no-op, not a throw. */
+  writeRaw(data: string): void {
+    if (!this.isAlive) return;
+    this.pty?.sendKey(data);
+  }
+
+  /** Put the PTY back at the size a terminal view found it at. */
+  restoreSize(cols: number, rows: number): void {
+    this.pty?.resize(cols, rows);
+  }
+
+  /** Feed a raw chunk to the OSC 7501 scanner before anything strips it. The
+   *  query is answered with the single 7501 reply; DA1, XTVERSION and DECRQM
+   *  are deliberately left unanswered (see program-status.ts). */
+  private observeProgramStatus(chunk: string): void {
+    for (const event of this.programScanner(chunk)) {
+      if (event.type === "query") {
+        if (!this.programStatusProbed) {
+          this.programStatusProbed = true;
+          logDiag(this.opts.sessionId, "pty:program-status-probe", { replied: ["7501"] });
+        }
+        this.pty?.sendKey(PROGRAM_STATUS_QUERY_REPLY);
+        continue;
+      }
+      if (!this.programStatus.apply(event.report)) continue;
+      // A child record is proof the agent exists, even if its start hook never
+      // arrived, so it clears a launch expectation instead of letting the
+      // "never started" timer fail a row for a working agent.
+      if (event.report.id) this.noteAgentEvidence(event.report.id);
+      const snapshot = this.programStatus.snapshot();
+      const signature = programStatusSignature(snapshot);
+      if (signature === this.programStatusSignature) continue;
+      this.programStatusSignature = signature;
+      if (snapshot.root) {
+        logDiag(this.opts.sessionId, "pty:program-status", {
+          state: snapshot.root.state,
+          kind: snapshot.root.kind ?? null,
+          app: snapshot.root.app ?? null,
+          children: snapshot.children.length,
+        });
+      }
+      this.emit([{ type: "system_message", text: `__program_status::${programStatusPayload(snapshot)}` }]);
+    }
+  }
+
+  /** Strip complete 7501 frames from a chunk, carrying any partial frame so it
+   *  never reaches the screen buffer. */
+  private stripProgramStatusFrames(chunk: string): string {
+    const stripped = stripProgramStatusFrames(this.programStatusCarry + chunk, this.programStatusDiscard);
+    this.programStatusCarry = stripped.carry;
+    this.programStatusDiscard = stripped.discarding;
+    return stripped.text;
+  }
+
+  private resetProgramStatus(): void {
+    this.programStatus.reset();
+    this.programScanner = createProgramStatusScanner();
+    this.programStatusCarry = "";
+    this.programStatusDiscard = false;
+    this.programStatusSignature = null;
+    this.programStatusProbed = false;
+  }
+
+  /** The process is gone: forget its records. `emit` tells every open page,
+   *  including a stale exit that the session manager's own guard would drop —
+   *  so a natural exit leaves the empty snapshot to the manager's guarded
+   *  callback, where a newer process's state cannot be cleared by the old one. */
+  private clearProgramStatus(opts?: { emit?: boolean }): void {
+    const had = this.programStatus.root() !== null || this.programStatus.descendants().length > 0;
+    this.resetProgramStatus();
+    if (had && opts?.emit !== false) {
+      this.emit([{ type: "system_message", text: `__program_status::${programStatusPayload({ root: null, children: [] })}` }]);
+    }
+  }
+
   async start(initialText?: string): Promise<void> {
     const { sessionId, cwd, hookRouter } = this.opts;
     const startAt = Date.now();
+    // A respawn gets a fresh record set: reports from the old process must not
+    // be applied to the new one.
+    this.resetProgramStatus();
+    this.suppressScreenErrorsUntil = 0;
+    this.mutedScreenErrorCode = null;
+    this.muteNextScreenErrorUntil = 0;
     logDiag(sessionId, "pty:start-enter", { hasInitialText: !!initialText });
 
     const token = hookRouter.register(sessionId, this.buildHandler());
@@ -243,12 +497,24 @@ export class PtyRuntime {
       extraArgs: this.opts.extraArgs,
       bin: this.opts.claudeBin,
       onData: (chunk) => {
-        this.scanForErrors(chunk);
-        this.opts.onPtyData?.(chunk);
+        // The scanner reads the raw bytes; the copies the screen reader and
+        // debug callback see are stripped of 7501 frames.
+        this.observeProgramStatus(chunk);
+        const visible = this.stripProgramStatusFrames(chunk);
+        this.scanForErrors(visible);
+        this.opts.onPtyData?.(visible);
       },
       onExit: (info) => {
         this.exited = true;
+        // Silent: the manager's guarded exit callback emits the empty snapshot,
+        // and a late exit from a replaced process must not clear the new one.
+        this.clearProgramStatus({ emit: false });
         this.stopHeldWatch();
+        // Nothing the process reported can still start now, and its timers
+        // must not outlive it.
+        this.clearLaunchExpectations();
+        this.agentRuntime.clear();
+        this.runningTasks.clear();
         this.opts.onExit(info);
         this.cleanup().catch(() => {});
       },
@@ -435,8 +701,8 @@ export class PtyRuntime {
         this.emitApiError(
           dialog === NETWORK_DIALOG_TITLE
             ? "Your message was not sent. A sandboxed command is waiting on a network access request: answer its card, then send again."
-            : `Your message was not sent. The CLI is waiting on a dialog that has to be answered in the terminal: "${dialog}". ` +
-                "Stop the session to dismiss it, then send again.",
+            : `Your message was not sent. The CLI is waiting on a dialog that has to be answered in the Claude TUI tab: "${dialog}". ` +
+                "Open the Claude TUI tab in the session header and answer it there, or stop the session to dismiss it, then send again.",
           { keepScreen: true },
         );
         return;
@@ -677,6 +943,9 @@ export class PtyRuntime {
     // retyping the message they interrupted would restart it behind their back.
     this.sendEpoch++;
     this.dialogEpoch++;
+    // A launch still inside its start window is no longer expected: the user
+    // has ended the turn that reported it.
+    this.clearLaunchExpectations();
     this.pty.sendKey("\x1b");
     for (const [, pending] of this.pendingPermissions) {
       pending.resolve({ behavior: "deny", message: "interrupted" });
@@ -747,7 +1016,7 @@ export class PtyRuntime {
     this.emit([
       {
         type: "system_message",
-        text: `The CLI is still showing its "${cleared}" dialog after ${MAX_PASSES} attempts to dismiss it. It has to be answered in the terminal.`,
+        text: `The CLI is still showing its "${cleared}" dialog after ${MAX_PASSES} attempts to dismiss it. It has to be answered in the Claude TUI tab.`,
       },
     ]);
   }
@@ -772,9 +1041,13 @@ export class PtyRuntime {
     this.pendingPermissions.clear();
     for (const dialog of this.pendingTuiDialogs.values()) this.recordAnswer(this.dialogAsked(dialog), "ended", "deny");
     this.pendingTuiDialogs.clear();
-    // The process is going away, so nothing it launched is still running.
+    // The process is going away, so nothing it launched is still running and
+    // its program status no longer means anything.
+    this.clearProgramStatus();
     this.toolCallsInFlight.clear();
-    this.runningTasks.clear();
+    this.clearLaunchExpectations();
+    this.agentRuntime.clear();
+    this.clearRunningTasks();
     this.turnInProgress = false;
     this.heldMidTurn = [];
     this.stopHeldWatch();
@@ -798,8 +1071,26 @@ export class PtyRuntime {
     }
     const before = this.runningTasks.size;
     this.runningTasks.clear();
-    for (const id of running) this.runningTasks.add(id);
+    for (const id of running) {
+      this.runningTasks.add(id);
+      // The CLI naming an id as running is the strongest evidence that a
+      // launch did start, even when its SubagentStart was missed and it has
+      // not made a tool call yet: never let the start window fail it.
+      this.takeLaunchExpectation(id);
+    }
+    // The runtime's per-agent state follows the same set: an id the CLI no
+    // longer lists is not something a later stop or activity update should
+    // claim still exists. A tool hook for it re-adds it (the missed start).
+    for (const id of [...this.agentRuntime.keys()]) {
+      if (!this.runningTasks.has(id)) this.agentRuntime.delete(id);
+    }
+    logDiag(this.opts.sessionId, "pty:background-tasks", { running: [...running], listed: raw.length, source: "hook" });
     this.reportRunningTasks(before);
+  }
+
+  /** The agents the CLI's task list currently reports running. */
+  getRunningTaskIds(): string[] {
+    return [...this.runningTasks];
   }
 
   /**
@@ -810,6 +1101,254 @@ export class PtyRuntime {
   private reportRunningTasks(previous: number): void {
     if (this.runningTasks.size === previous) return;
     this.emit([{ type: "system_message", text: `__agents::${this.runningTasks.size}` }]);
+  }
+
+  /** Forget the running set, reporting the count so the sidebar and the
+   *  `__agents::` gate do not keep work that is no longer there. `kill` and
+   *  `interrupt` use this too; both end the work the set described. */
+  clearRunningTasks(): void {
+    const before = this.runningTasks.size;
+    this.runningTasks.clear();
+    this.reportRunningTasks(before);
+  }
+
+  /** Every running agent is gone (the CLI's `agents_killed` record names no
+   *  ids in 2.1.326). A later tool hook re-adds a resumed one as running. */
+  markAgentsKilled(): void {
+    this.clearLaunchExpectations();
+    this.agentRuntime.clear();
+    this.clearRunningTasks();
+  }
+
+  /** The child an agent id names, or undefined for the main thread. The base
+   *  hook schema omits `agent_id` there; a payload that sets it to the session
+   *  id is the main thread reporting under both names. */
+  private childAgentId(payload: Record<string, unknown>): string | undefined {
+    const agentId = stringOrEmpty(payload.agent_id);
+    if (!agentId || agentId === stringOrEmpty(payload.session_id)) return undefined;
+    return agentId;
+  }
+
+  /**
+   * Record what a child agent is doing and emit its running row.
+   *
+   * A hook for an id the runtime has not seen is the missed-start case: the
+   * agent (often one launched by another agent) is working, so it is added to
+   * the running set here rather than waiting for a start hook that will not
+   * come. Only a present `agent_id` reaches this.
+   */
+  private reportAgentActivity(
+    agentId: string,
+    patch: {
+      tool?: string;
+      activity?: string;
+      agentType?: string;
+      description?: string;
+      startedAt?: number;
+      lastActivityAt?: number;
+      summary?: string;
+    },
+  ): void {
+    // Any report is evidence the agent exists; it clears a launch expectation
+    // and contributes the description the Agent tool's launch carried.
+    const expectedDescription = this.takeLaunchExpectation(agentId);
+    const now = Date.now();
+    let entry = this.agentRuntime.get(agentId);
+    if (!entry) {
+      entry = { startedAt: patch.startedAt ?? now, lastActivityAt: patch.lastActivityAt ?? now };
+      this.agentRuntime.set(agentId, entry);
+    }
+    if (patch.startedAt !== undefined) entry.startedAt = patch.startedAt;
+    if (patch.lastActivityAt !== undefined) entry.lastActivityAt = patch.lastActivityAt;
+    if (patch.agentType !== undefined) entry.agentType = patch.agentType;
+    if (patch.description !== undefined) entry.description = patch.description;
+    else if (expectedDescription && !entry.description) entry.description = expectedDescription;
+    if ("tool" in patch) entry.tool = patch.tool;
+
+    const before = this.runningTasks.size;
+    this.runningTasks.add(agentId);
+    this.reportRunningTasks(before);
+
+    const taskInfo: NonNullable<ParsedEvent["taskInfo"]> = {
+      taskId: agentId,
+      toolUseId: agentId,
+      status: "running",
+      title: entry.agentType || "Agent",
+      description: entry.description || entry.agentType || "Subagent running",
+      startedAt: entry.startedAt,
+      lastActivityAt: entry.lastActivityAt,
+    };
+    if ("activity" in patch) taskInfo.activity = patch.activity;
+    if (patch.summary !== undefined) taskInfo.summary = patch.summary;
+    this.emit([{ type: "task_update", taskInfo }]);
+  }
+
+  /**
+   * Evidence that an agent id exists, for a launch the CLI reported whose
+   * start was missed. The transcript watcher calls this for each task
+   * notification (Phase 3); the hooks and OSC child records call it here.
+   */
+  noteAgentEvidence(agentId: string): void {
+    if (agentId) this.takeLaunchExpectation(agentId);
+  }
+
+  /** Stop expecting `agentId` to start, returning the description its launch
+   *  carried. Undefined means it was not armed. */
+  private takeLaunchExpectation(agentId: string): string | undefined {
+    const expectation = this.agentLaunches.get(agentId);
+    if (!expectation) return undefined;
+    clearTimeout(expectation.timer);
+    this.agentLaunches.delete(agentId);
+    const entry = this.agentRuntime.get(agentId);
+    if (expectation.description && entry && !entry.description) entry.description = expectation.description;
+    return expectation.description;
+  }
+
+  private clearLaunchExpectations(): void {
+    for (const expectation of this.agentLaunches.values()) clearTimeout(expectation.timer);
+    this.agentLaunches.clear();
+  }
+
+  /** An `Agent` tool's result object in CLI 2.1.326 is the async launch's
+   *  metadata, not the old "Async agent launched" text; a string result is
+   *  the older shape and still parses. */
+  private readAgentLaunch(response: unknown): { agentId: string; description?: string } | undefined {
+    if (response && typeof response === "object" && !Array.isArray(response)) {
+      const launch = response as Record<string, unknown>;
+      // A synchronous Agent's result is an object too, and its text can
+      // mention an agentId; only the async launch shape is a launch.
+      if (stringOrEmpty(launch.status) !== "async_launched") return undefined;
+      const agentId = stringOrEmpty(launch.agentId);
+      if (agentId) return { agentId, description: stringOrEmpty(launch.description) || undefined };
+    }
+    // The older string shape only counts when it is a launch result, not an
+    // agent report that happens to quote an id.
+    if (typeof response === "string" && isAsyncLaunchOutput(response)) {
+      const agentId = agentIdFromOutput(response);
+      if (agentId) return { agentId };
+    }
+    return undefined;
+  }
+
+  /**
+   * The Agent tool returned, so the CLI says this agent launched. Normally its
+   * SubagentStart has already arrived, in which case there is nothing to
+   * expect. If it has not, arm a window: anything that proves the agent exists
+   * clears it, and a window that expires with no trace means the launch was
+   * reported but never happened.
+   */
+  private noteAgentLaunch(payload: Record<string, unknown>): void {
+    if (payload.tool_name !== "Agent") return;
+    const launch = this.readAgentLaunch(payload.tool_response);
+    if (!launch) return;
+    const { agentId, description } = launch;
+    const existing = this.agentRuntime.get(agentId);
+    if (existing || this.runningTasks.has(agentId)) {
+      // The start beat the launch's return. The description is still worth
+      // putting on a row that does not have one yet: SubagentStart carries no
+      // description, so without this the row only gets it at its first tool.
+      this.takeLaunchExpectation(agentId);
+      if (description && !existing?.description) {
+        this.reportAgentActivity(agentId, { description, lastActivityAt: Date.now() });
+      }
+      return;
+    }
+    const pending = this.agentLaunches.get(agentId);
+    if (pending) {
+      if (description) pending.description = description;
+      return;
+    }
+    const timer = setTimeout(() => this.failNeverStartedLaunch(agentId), LAUNCH_START_TIMEOUT_MS);
+    this.agentLaunches.set(agentId, { timer, description });
+    logDiag(this.opts.sessionId, "pty:agent-launch-pending", { agentId, description: description ?? null });
+  }
+
+  /** The window closed with no hook, tool, OSC child or notification: the CLI
+   *  reported a launch that never happened. Say so instead of spinning. */
+  private failNeverStartedLaunch(agentId: string): void {
+    const expectation = this.agentLaunches.get(agentId);
+    if (!expectation) return;
+    this.agentLaunches.delete(agentId);
+    // A list that names it running wins over a window that was armed before
+    // that list arrived.
+    if (this.exited || !this.pty || this.runningTasks.has(agentId)) return;
+    const before = this.runningTasks.size;
+    this.runningTasks.delete(agentId);
+    this.agentRuntime.delete(agentId);
+    this.reportRunningTasks(before);
+    logDiag(this.opts.sessionId, "pty:agent-launch-never-started", { agentId });
+    this.emit([
+      {
+        type: "task_update",
+        taskInfo: {
+          taskId: agentId,
+          toolUseId: agentId,
+          status: "failed",
+          title: "Agent",
+          description: expectation.description || "Agent",
+          summary: LAUNCH_NEVER_STARTED_SUMMARY,
+          lastActivityAt: Date.now(),
+        },
+      },
+    ]);
+  }
+
+  /**
+   * A subagent's request failed. Only that agent ends: the parent's turn may
+   * still be running, and the same error text on the parent's screen is not a
+   * session-level error, so screen matching is muted for a moment and the
+   * matched line is held out until the screen moves on. The row carries the
+   * provider's own sentence when the hook has one (CLI 2.1.326 sends
+   * `error_details`; older shapes used `error_message`, and a generic API
+   * failure puts its message in `last_assistant_message`).
+   */
+  private failChildAgent(agentId: string, payload: Record<string, unknown>): void {
+    // "Unknown error" is the hook's placeholder, and it must not stop the
+    // chain: a real generic failure carries its sentence in the last message.
+    const reported = [payload.error_details, payload.error_message, payload.last_assistant_message]
+      .map(stringOrEmpty)
+      .find((text) => text && text !== "Unknown error");
+    const errorType = stringOrEmpty(payload.error) || stringOrEmpty(payload.error_type) || "unknown";
+    const summary = reported ?? (errorType === "unknown" ? "The agent failed." : `The agent failed (${errorType}).`);
+    // If the child's error text reached the screen first (the CLI paints it
+    // and fires the hook moments later), it has already armed the 10s API
+    // error debounce. That timer belongs to this child, not the session: drop
+    // it, and keep matching the same line out until the screen moves on. If
+    // the paint has not arrived yet, the next error line to appear is still
+    // this child's. A genuine parent failure arrives through its own
+    // StopFailure either way.
+    const screenError = this.apiErrorOnScreen();
+    if (screenError) {
+      this.cancelErrorDebounce();
+      this.mutedScreenErrorCode = screenErrorCode(screenError);
+      this.muteNextScreenErrorUntil = 0;
+    } else {
+      this.muteNextScreenErrorUntil = Date.now() + 2 * SCREEN_ERROR_SUPPRESSION_MS;
+    }
+    // The hook is evidence the agent existed, so a launch expectation armed
+    // for it must not fail the row a second time when its window closes.
+    this.takeLaunchExpectation(agentId);
+    const entry = this.agentRuntime.get(agentId);
+    const agentType = entry?.agentType || stringOrEmpty(payload.agent_type) || undefined;
+    const before = this.runningTasks.size;
+    this.runningTasks.delete(agentId);
+    this.agentRuntime.delete(agentId);
+    this.reportRunningTasks(before);
+    this.suppressScreenErrorsUntil = Date.now() + SCREEN_ERROR_SUPPRESSION_MS;
+    logDiag(this.opts.sessionId, "pty:subagent-failed", { agentId, errorType });
+    // An entry the runtime no longer holds (a pruned start) must not overwrite
+    // the row's own title and description with placeholders: an empty
+    // description leaves the stored one in place, and no title does too.
+    const taskInfo: NonNullable<ParsedEvent["taskInfo"]> = {
+      taskId: agentId,
+      toolUseId: agentId,
+      status: "failed",
+      description: entry?.description || agentType || "",
+      summary: summary.slice(0, 500),
+      lastActivityAt: Date.now(),
+    };
+    if (agentType) taskInfo.title = agentType;
+    this.emit([{ type: "task_update", taskInfo }]);
   }
 
   /**
@@ -984,6 +1523,12 @@ export class PtyRuntime {
           events = events.filter((e) => !(e.type === "system_message" && e.text === "__tool_use_start"));
         }
         this.emit(events);
+        // Read after the status gate: this hook's own arrival must not change
+        // whether the gate sees background work still running.
+        const agentId = this.childAgentId(payload);
+        if (agentId) {
+          this.reportAgentActivity(agentId, { tool: toolName, activity: toolName, lastActivityAt: Date.now() });
+        }
         return this.sandboxEscapeAsk(toolName, payload.tool_input);
       },
       onPostToolUse: (payload) => {
@@ -995,6 +1540,13 @@ export class PtyRuntime {
         logDiag(this.opts.sessionId, "hook:PostToolUse", { tool: toolName, toolUseId });
         console.log(`[pty-runtime] PostToolUse: tool=${toolName} cli_session=${cliSession} tool_use_id=${toolUseId}`);
         this.settleToolCall(payload);
+        const agentId = this.childAgentId(payload);
+        if (agentId) {
+          // "" clears the row's current-tool line; an omitted activity would
+          // leave the last tool showing after it finished.
+          this.reportAgentActivity(agentId, { tool: undefined, activity: "", lastActivityAt: Date.now() });
+        }
+        this.noteAgentLaunch(payload);
         this.emit(translateHookEvent("PostToolUse", payload));
       },
       // Fires as the CLI starts (and on resume, /clear and compaction). It is
@@ -1011,6 +1563,10 @@ export class PtyRuntime {
           isTimeout: payload.is_timeout === true,
         });
         this.settleToolCall(payload);
+        const agentId = this.childAgentId(payload);
+        if (agentId) {
+          this.reportAgentActivity(agentId, { tool: undefined, activity: "", lastActivityAt: Date.now() });
+        }
         this.emit(translateHookEvent("PostToolUseFailure", payload));
       },
       onPermissionDenied: (payload) => {
@@ -1100,6 +1656,15 @@ export class PtyRuntime {
         this.emit(events);
       },
       onStopFailure: (payload) => {
+        // A subagent's own failed request carries its agent id. Only that
+        // agent has failed: the parent's turn, screen and error state are not
+        // this failure's. A session-level failure has no agent id and keeps
+        // the path below exactly.
+        const childAgent = this.childAgentId(payload);
+        if (childAgent) {
+          this.failChildAgent(childAgent, payload);
+          return;
+        }
         const errorType = typeof payload.error_type === "string" ? payload.error_type : "unknown";
         const hookMessage = typeof payload.error_message === "string" ? payload.error_message : "";
         // The hook reports plenty of failures it has no words for: an upstream
@@ -1183,13 +1748,21 @@ export class PtyRuntime {
         console.log(`[pty-runtime] SubagentStart full payload keys: ${Object.keys(payload).join(", ")}`);
         // Optimistic: the first authoritative list arrives with the parent's
         // Stop, and waiting for it would leave the indicator dark while an
-        // agent was plainly launching.
-        const startedAgent = stringOrEmpty(payload.agent_id);
-        const beforeStart = this.runningTasks.size;
-        if (startedAgent) this.runningTasks.add(startedAgent);
-        this.reportRunningTasks(beforeStart);
+        // agent was plainly launching. The row carries the agent type and the
+        // start time; its description, when the start hook has none, comes
+        // from the Agent tool's launch result (see noteAgentLaunch).
+        const startedAgent = this.childAgentId(payload);
+        if (startedAgent) {
+          const existing = this.agentRuntime.get(startedAgent);
+          const now = Date.now();
+          this.reportAgentActivity(startedAgent, {
+            lastActivityAt: now,
+            ...(existing ? {} : { startedAt: now }),
+            agentType: agentType === "unknown" ? undefined : agentType,
+            description: stringOrEmpty(payload.description) || undefined,
+          });
+        }
         logDiag(this.opts.sessionId, "pty:subagent-start", { agentId: startedAgent || null, running: this.runningTasks.size });
-        this.emit(translateHookEvent("SubagentStart", payload));
       },
       onSubagentStop: (payload) => {
         this.cancelErrorDebounce();
@@ -1199,17 +1772,36 @@ export class PtyRuntime {
         const agentType = typeof payload.agent_type === "string" ? payload.agent_type : "unknown";
         console.log(`[pty-runtime] SubagentStop: cli_session=${cliSession} tool_use_id=${toolUseId} type=${agentType}`);
         console.log(`[pty-runtime] SubagentStop full payload keys: ${Object.keys(payload).join(", ")}`);
-        // The stop itself decides nothing: it fires ~90ms after the start while
-        // this very payload's background_tasks still reports the agent running,
-        // and stops also arrive for ids that never started here. Only the list
-        // counts.
-        this.syncRunningTasks(payload);
+        // The stop itself completes nothing: it fires ~90ms after the start
+        // while this very payload's background_tasks still reports the agent
+        // running, and stops also arrive for ids that never started here. It
+        // is still the last direct word from the agent, so its summary and
+        // last activity update the row. The translator would mark it complete,
+        // so its per-id update is dropped and replaced here, where the known
+        // ids are in scope.
+        const stoppedAgent = this.childAgentId(payload);
+        const expected = !!stoppedAgent && this.agentLaunches.has(stoppedAgent);
+        const known = !!stoppedAgent && (expected || this.agentRuntime.has(stoppedAgent) || this.runningTasks.has(stoppedAgent));
+        if (stoppedAgent && known) {
+          const lastMessage = typeof payload.last_assistant_message === "string" ? payload.last_assistant_message : "";
+          this.reportAgentActivity(stoppedAgent, {
+            tool: undefined,
+            activity: "",
+            lastActivityAt: Date.now(),
+            summary: lastMessage.slice(0, 500) || undefined,
+          });
+        }
+        // An empty list here is not final either: it can arrive while the
+        // agents it belongs to are still working, and treating it as "all
+        // done" wiped the set a returning page depends on.
+        const tasksPayload = withoutEmptyBackgroundTasks(payload);
+        this.syncRunningTasks(tasksPayload);
         logDiag(this.opts.sessionId, "pty:subagent-stop", {
-          agentId: stringOrEmpty(payload.agent_id) || null,
+          agentId: stoppedAgent || null,
           running: this.runningTasks.size,
           hadList: Array.isArray(payload.background_tasks),
         });
-        this.emit(translateHookEvent("SubagentStop", payload));
+        this.emit(translateHookEvent("SubagentStop", tasksPayload).filter((e) => e.type !== "task_update"));
       },
       onPreCompact: (payload) => {
         this.cancelErrorDebounce();
@@ -1261,7 +1853,7 @@ export class PtyRuntime {
           this.emit([
             {
               type: "system_message",
-              text: `The CLI is waiting on a dialog in the terminal${message ? `: ${message}` : ` (${type})`}. Answer it there; cockpit cannot.`,
+              text: `The CLI is waiting on a dialog in the Claude TUI tab${message ? `: ${message}` : ` (${type})`}. Answer it there; cockpit cannot.`,
             },
           ]);
           return;
@@ -1418,7 +2010,11 @@ export class PtyRuntime {
   private noteToolCall(payload: Record<string, unknown>, tool: string): void {
     const id = stringOrEmpty(payload.tool_use_id);
     if (!id) return;
-    this.toolCallsInFlight.set(id, { tool, input: JSON.stringify(payload.tool_input ?? null) });
+    this.toolCallsInFlight.set(id, {
+      tool,
+      input: JSON.stringify(payload.tool_input ?? null),
+      agentId: this.childAgentId(payload),
+    });
     if (this.toolCallsInFlight.size > MAX_TOOL_CALLS_TRACKED) {
       const oldest = this.toolCallsInFlight.keys().next().value;
       if (oldest !== undefined) this.toolCallsInFlight.delete(oldest);
@@ -1440,6 +2036,45 @@ export class PtyRuntime {
   }
 
   /**
+   * What to call the child that raised a permission request. A subagent's
+   * launch description lives on its runtime entry once the Agent tool's
+   * PostToolUse lands; a synchronous agent's early request arrives before
+   * that, while the Agent call that launched it is still in flight, so the
+   * call's input is the only source then. Never blank: the agent's type, then
+   * "Subagent".
+   */
+  private permissionAgentDescription(agentId: string, agentType: string | undefined): string {
+    const entry = this.agentRuntime.get(agentId);
+    return entry?.description || this.inFlightAgentDescription(agentType ?? entry?.agentType) || agentType || "Subagent";
+  }
+
+  /**
+   * The description carried by an in-flight Agent launch. A synchronous agent
+   * blocks its parent's Agent call, so the call that launched it is still here
+   * when that agent first asks for permission. Nested launches can leave more
+   * than one in flight; only a single `subagent_type` match identifies the
+   * launcher, because two same-type launches in one message are siblings. With
+   * no such match, only an only launch is unambiguous; naming a sibling would
+   * be worse than using the type.
+   */
+  private inFlightAgentDescription(agentType: string | undefined): string | undefined {
+    const launches: Array<{ description: string; type?: string }> = [];
+    for (const call of [...this.toolCallsInFlight.values()].reverse()) {
+      if (call.tool !== "Agent") continue;
+      try {
+        const input = JSON.parse(call.input) as { description?: unknown; subagent_type?: unknown };
+        if (typeof input.description !== "string" || !input.description) continue;
+        launches.push({ description: input.description, type: typeof input.subagent_type === "string" ? input.subagent_type : undefined });
+      } catch {
+        // A malformed tool input says nothing about the agent.
+      }
+    }
+    const matching = agentType ? launches.filter((launch) => launch.type === agentType) : [];
+    if (matching.length === 1) return matching[0].description;
+    return launches.length === 1 ? launches[0].description : undefined;
+  }
+
+  /**
    * A tool call has finished, so whatever permission it asked for has been
    * decided. A request of cockpit's still waiting on it was decided without
    * cockpit, in the terminal, and the CLI has stopped listening for its
@@ -1450,8 +2085,18 @@ export class PtyRuntime {
     const id = stringOrEmpty(payload.tool_use_id);
     if (!id) return;
     this.toolCallsInFlight.delete(id);
+    // A request tied to this call settles with it. An untied one (two calls
+    // alike in tool and input) still settles when the same child's call ends:
+    // a child waits on one call at a time, so that call is the request's. If
+    // the child has another call in flight (parallel tool uses), this one is
+    // not necessarily the request's and the untied request keeps waiting.
+    const settledAgent = this.childAgentId(payload);
+    const agentStillHasCalls =
+      settledAgent !== undefined && [...this.toolCallsInFlight.values()].some((call) => call.agentId === settledAgent);
     for (const [requestId, pending] of this.pendingPermissions) {
-      if (pending.toolUseId !== id) continue;
+      const tied = pending.toolUseId !== undefined && pending.toolUseId === id;
+      const sameAgent = pending.toolUseId === undefined && !!pending.agentId && pending.agentId === settledAgent && !agentStillHasCalls;
+      if (!tied && !sameAgent) continue;
       this.pendingPermissions.delete(requestId);
       logDiag(this.opts.sessionId, "pty:permission-settled-in-terminal", { requestId, toolName: pending.toolName });
       pending.resolve({ behavior: "deny", message: "already answered in the terminal" });
@@ -1470,6 +2115,20 @@ export class PtyRuntime {
     // CLI genuinely in bypass mode never consults this hook.
     this.notePayloadMode(payload, "PermissionRequest");
 
+    // The payload carries the child's own identity: the CLI spreads the base
+    // hook input (agent_id, agent_type) into PermissionRequest, so it wins.
+    // The tool-call tie is only for the tool-use id, and for the agent when
+    // the payload names none (an older CLI, or a hook shape without it).
+    const toolUseId = this.callAwaitingPermission(toolName, toolInput);
+    const payloadAgentId = this.childAgentId(payload);
+    const tiedAgentId = toolUseId ? this.toolCallsInFlight.get(toolUseId)?.agentId : undefined;
+    const agentId = payloadAgentId ?? tiedAgentId;
+    const payloadAgentType = stringOrEmpty(payload.agent_type) || undefined;
+    const agentType = agentId ? (payloadAgentType ?? this.agentRuntime.get(agentId)?.agentType) : undefined;
+    // Only a named agent gets a description. "Subagent" is the floor, so a
+    // card never shows a blank "Subagent:" line.
+    const agentDescription = agentId ? this.permissionAgentDescription(agentId, agentType) : undefined;
+
     const event: ParsedEvent = {
       type: "permission_request",
       requestId,
@@ -1481,12 +2140,22 @@ export class PtyRuntime {
       // same list is what the hook's own dialog would show, and one chosen from
       // the card goes back as the decision's updatedPermissions.
       permissionSuggestions: permissionSuggestionsFrom(payload),
+      ...(agentId ? { agentId, agentDescription } : {}),
+      ...(agentType ? { agentType } : {}),
     };
 
-    const toolUseId = this.callAwaitingPermission(toolName, toolInput);
-    logDiag(this.opts.sessionId, "pty:permission-request", { requestId, toolName, tied: !!toolUseId });
+    logDiag(this.opts.sessionId, "pty:permission-request", {
+      requestId,
+      toolName,
+      tied: !!toolUseId,
+      agentId: agentId ?? null,
+      // The resolvable agent above can also come from the tool-call tie; this
+      // is what the CLI's own payload carried, so a regression to the tie is
+      // distinguishable.
+      payloadAgentId: payloadAgentId ?? null,
+    });
     return new Promise<PermissionDecision>((resolve) => {
-      this.pendingPermissions.set(requestId, { resolve, toolName, toolUseId, raisedAt: Date.now() });
+      this.pendingPermissions.set(requestId, { resolve, toolName, toolUseId, agentId, raisedAt: Date.now() });
       try {
         this.opts.onEvents([event]);
       } catch (err) {
@@ -1539,6 +2208,12 @@ export class PtyRuntime {
     // biome-ignore lint/suspicious/noControlCharactersInRegex: strip terminal control chars
     const clean = this.ptyOutputBuffer.replace(ANSI_RE, "").replace(/[\x00-\x1f]/g, "");
 
+    // A child's StopFailure just reported that child on its own row. The same
+    // text is still on the parent's screen for a moment, and it is not the
+    // session's error. The buffer keeps accumulating, so a genuine parent
+    // StopFailure can still scrape it.
+    if (Date.now() < this.suppressScreenErrorsUntil) return;
+
     // A 1M-context request on an account without usage credits (Sonnet 4.6):
     // the CLI prints this and the turn fails. It carries no HTTP code, so the
     // coded match below misses it, and it is genuinely fatal, so fire it
@@ -1550,9 +2225,25 @@ export class PtyRuntime {
       return;
     }
 
-    if (this.errorDebounce) return;
     const errMsg = this.apiErrorOnScreen();
-    if (!errMsg) return;
+    if (!errMsg) {
+      // The muted child line has left the screen (or a dialog cleared the
+      // buffer), so the next real error may arm again.
+      this.mutedScreenErrorCode = null;
+      return;
+    }
+    // The child's line can outlive the 1s window above; it is still not the
+    // session's error while it is what the screen shows.
+    if (screenErrorCode(errMsg) === this.mutedScreenErrorCode) return;
+    // The child's line had not been painted when its StopFailure arrived: the
+    // first one to appear is still the child's.
+    if (Date.now() < this.muteNextScreenErrorUntil) {
+      this.muteNextScreenErrorUntil = 0;
+      this.mutedScreenErrorCode = screenErrorCode(errMsg);
+      return;
+    }
+    this.mutedScreenErrorCode = null;
+    if (this.errorDebounce) return;
     this.errorDebounce = setTimeout(() => this.emitApiError(errMsg), 10_000);
   }
 

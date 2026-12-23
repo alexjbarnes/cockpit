@@ -4,7 +4,8 @@ import { extname, join, resolve, sep } from "node:path";
 import { writeJsonAtomic } from "@/server/atomic-write";
 import { emitIssueStatusChange } from "@/server/issue-events";
 import { getCockpitDir, getIssueAttachmentsRoot } from "@/server/paths";
-import type { CustomStatus, Issue, IssueActivity, IssueActor, IssueAttachment, IssueComment, Project } from "@/types";
+import { deletePlanRecord } from "@/server/plan-review-storage";
+import type { CustomStatus, Issue, IssueActivity, IssueActor, IssueAttachment, IssueComment, IssueQuestion, Project } from "@/types";
 import { ISSUE_STATUSES } from "@/types";
 
 function cockpitDir(): string {
@@ -231,6 +232,7 @@ function validateStatusConfig(
       if (typeof entry !== "object" || entry === null) throw new Error("each custom status must be an object with a name");
       const name = (entry as { name?: unknown }).name;
       const color = (entry as { color?: unknown }).color;
+      const active = (entry as { active?: unknown }).active;
       if (typeof name !== "string" || name.trim() === "") throw new Error("each custom status needs a non-empty name");
       const trimmed = name.trim();
       const lower = trimmed.toLowerCase();
@@ -238,7 +240,11 @@ function validateStatusConfig(
       if (seen.has(lower)) throw new Error(`duplicate custom status name "${trimmed}"`);
       seen.add(lower);
       if (color !== undefined && typeof color !== "string") throw new Error("custom status color must be a string");
-      cleaned.push(color === undefined ? { name: trimmed } : { name: trimmed, color });
+      if (active !== undefined && typeof active !== "boolean") throw new Error("custom status active must be true or false");
+      const status: CustomStatus = { name: trimmed };
+      if (color !== undefined) status.color = color;
+      if (active === false) status.active = false;
+      cleaned.push(status);
     }
     out.customStatuses = cleaned;
   }
@@ -275,7 +281,10 @@ export function buildProject(input: ProjectInput): Project {
 }
 
 export type ProjectUpdateInput = Partial<
-  Pick<Project, "name" | "prefix" | "description" | "repoPath" | "archived" | "disabledStatuses" | "customStatuses" | "statusOrder">
+  Pick<
+    Project,
+    "name" | "prefix" | "description" | "repoPath" | "archived" | "disabledStatuses" | "customStatuses" | "statusOrder" | "baseBranch"
+  >
 >;
 
 /**
@@ -290,6 +299,7 @@ export function applyProjectUpdate(project: Project, patch: ProjectUpdateInput):
   if (patch.description !== undefined) assertString(patch.description, "description");
   if (patch.repoPath !== undefined) assertString(patch.repoPath, "repoPath");
   if (patch.archived !== undefined) assertBoolean(patch.archived, "archived");
+  if (patch.baseBranch !== undefined) assertString(patch.baseBranch, "baseBranch");
   const statusConfig = validateStatusConfig(patch.disabledStatuses, patch.customStatuses);
   // The order may name a custom status this same patch is adding, and must not
   // keep naming one the patch removes.
@@ -342,6 +352,11 @@ export function applyProjectUpdate(project: Project, patch: ProjectUpdateInput):
     next.repoPath = patch.repoPath;
     changed = true;
   }
+  // An empty string clears it: the project goes back to its repo's default branch.
+  if (patch.baseBranch !== undefined && (patch.baseBranch.trim() || undefined) !== next.baseBranch) {
+    next.baseBranch = patch.baseBranch.trim() || undefined;
+    changed = true;
+  }
   if (patch.archived !== undefined && patch.archived !== next.archived) {
     next.archived = patch.archived;
     changed = true;
@@ -392,6 +407,9 @@ export function saveProject(project: Project): void {
   }
 
   const toSave: Project = { ...project, prefix };
+  // An earlier build pointed a project at a shared workflow. A project's
+  // workflow is now its own, kept by project id, so the pointer is dropped.
+  delete (toSave as { workflowId?: unknown }).workflowId;
   if (idx >= 0) {
     projects[idx] = toSave;
   } else {
@@ -552,6 +570,9 @@ export function deleteIssue(key: string): boolean {
 
   writeJsonAtomic(file, { issues: remaining });
 
+  // The plan and its reviews are kept beside the issue, not in it.
+  deletePlanRecord({ kind: "issue", key: target });
+
   // Attachments are copied into cockpit's own store per issue key
   // (persistAttachmentFile), so they outlive the issue unless removed here.
   // Containment-checked before unlinking, same reasoning as deleteProject.
@@ -609,11 +630,13 @@ export function nextKey(projectId: string): string {
 /** Everything a caller may supply when creating an issue. `key` is
  *  deliberately absent — nextKey() assigns it inside buildIssue(), so a
  *  caller has no way to construct an Issue with an arbitrary or colliding
- *  key. `status` is also absent: every new issue starts at "Backlog". */
+ *  key. `status` may name a status on the project's board; omitted means
+ *  "Backlog", which is where every issue started before the field existed. */
 export type IssueInput = {
   projectId: string;
   title: string;
   description?: string;
+  status?: string;
   priority?: 0 | 1 | 2 | 3 | 4;
   labels?: string[];
 };
@@ -638,6 +661,20 @@ export function buildIssue(input: IssueInput, actor: IssueActor): Issue {
   if (input.priority !== undefined) assertValidPriority(input.priority);
   if (input.labels !== undefined) assertValidLabels(input.labels);
 
+  // Validate the starting status before nextKey allocates a number, so a
+  // refused create does not burn one. A status the project hides is refused:
+  // it is not a column the person could have picked.
+  let status = "Backlog";
+  if (input.status !== undefined) {
+    const project = getProject(input.projectId);
+    if (!project) throw new Error(`Unknown project "${input.projectId}"`);
+    assertValidStatus(input.status, allowedStatusesFor(project));
+    if ((project.disabledStatuses ?? []).includes(input.status)) {
+      throw new Error(`status "${input.status}" is not on ${project.name}'s board`);
+    }
+    status = input.status;
+  }
+
   const key = nextKey(input.projectId); // throws on an unknown project
   const now = Date.now();
   return {
@@ -646,7 +683,7 @@ export function buildIssue(input: IssueInput, actor: IssueActor): Issue {
     projectId: input.projectId,
     title: input.title,
     description: input.description ?? "",
-    status: "Backlog",
+    status,
     priority: input.priority,
     labels: input.labels,
     createdAt: now,
@@ -847,6 +884,101 @@ export function addIssueComment(issue: Issue, body: string, actor: IssueActor): 
   };
 }
 
+/** The bounds a question card has to stay answerable in: enough choices to
+ *  be a real question, few enough to read in a comment. Mirrors the limits
+ *  AskUserQuestion puts on a session's questions. */
+export const MAX_ISSUE_QUESTIONS = 10;
+export const MAX_QUESTION_OPTIONS = 4;
+
+/** Throws for a question set that would render as an empty card or cannot be
+ *  answered. The MCP tool and the REST route both call this through
+ *  addIssueQuestions, so the stored shape is always one the page can draw. */
+function validateQuestions(questions: IssueQuestion[]): void {
+  if (questions.length === 0) throw new Error("questions must not be empty");
+  if (questions.length > MAX_ISSUE_QUESTIONS) {
+    throw new Error(`questions must be ${MAX_ISSUE_QUESTIONS} or fewer`);
+  }
+  const seen = new Set<string>();
+  for (const q of questions) {
+    if (!q || typeof q !== "object" || typeof q.question !== "string" || !q.question.trim()) {
+      throw new Error("each question needs text");
+    }
+    if (seen.has(q.question)) throw new Error(`question appears more than once: ${q.question}`);
+    seen.add(q.question);
+    if (!Array.isArray(q.options) || q.options.length < 2) {
+      throw new Error(`question "${q.question}" needs at least two options`);
+    }
+    if (q.options.length > MAX_QUESTION_OPTIONS) {
+      throw new Error(`question "${q.question}" has more than ${MAX_QUESTION_OPTIONS} options`);
+    }
+    for (const opt of q.options) {
+      if (!opt || typeof opt.label !== "string" || !opt.label.trim()) {
+        throw new Error(`question "${q.question}" has an option with no label`);
+      }
+    }
+  }
+}
+
+/**
+ * Append a comment that carries questions for the reader to answer in place.
+ * The body is the lead-in above the card and may be empty. Pure, like
+ * addIssueComment: the caller saves.
+ */
+export function addIssueQuestions(issue: Issue, body: string, questions: IssueQuestion[], actor: IssueActor): Issue {
+  validateQuestions(questions);
+  const now = Date.now();
+  const comment: IssueComment = {
+    id: randomUUID(),
+    body,
+    author: actor,
+    createdAt: now,
+    questions: questions.map((q) => ({
+      question: q.question.trim(),
+      ...(q.header?.trim() ? { header: q.header.trim() } : {}),
+      options: q.options.map((o) => ({
+        label: o.label.trim(),
+        ...(o.description?.trim() ? { description: o.description.trim() } : {}),
+      })),
+      ...(q.multiSelect ? { multiSelect: true } : {}),
+    })),
+  };
+  return {
+    ...issue,
+    comments: [...issue.comments, comment],
+    updatedAt: now,
+    activity: [...issue.activity, { id: randomUUID(), createdAt: now, actor, kind: "questions_asked" }],
+  };
+}
+
+/**
+ * Record a person's answers on a comment that asked questions. Every question
+ * must be answered; the answers are keyed by the question's text, the same
+ * shape a session's question uses. Throws for an unknown or already-answered
+ * comment, and for a partial or blank set, so the caller can answer 400/404.
+ */
+export function answerIssueQuestions(issue: Issue, commentId: string, answers: Record<string, unknown>, actor: IssueActor): Issue {
+  const comment = issue.comments.find((c) => c.id === commentId);
+  if (!comment?.questions?.length) throw new Error("Comment has no questions");
+  if (comment.answers) throw new Error("These questions have already been answered");
+
+  const normalized: Record<string, string> = {};
+  for (const q of comment.questions) {
+    const value = answers[q.question];
+    if (typeof value !== "string" || !value.trim()) {
+      throw new Error(`Answer required for: ${q.question}`);
+    }
+    normalized[q.question] = value.trim();
+  }
+
+  const now = Date.now();
+  return {
+    ...issue,
+    comments: issue.comments.map((c) => (c.id === commentId ? { ...c, answers: normalized, answeredAt: now } : c)),
+    updatedAt: now,
+    activity: [...issue.activity, { id: randomUUID(), createdAt: now, actor, kind: "questions_answered" }],
+  };
+}
+
 /**
  * Copy a local attachment file into the issue-attachments root and return its
  * new absolute path; pass remote urls and already-rooted paths through
@@ -878,18 +1010,33 @@ export function persistAttachmentFile(issueKey: string, url: string): string {
 }
 
 /**
- * Append an attachment (the ui-reviewer agent's screenshots, mainly). Pure —
- * does not persist; the caller passes the result to saveIssue(). The url is
- * stored verbatim: run it through persistAttachmentFile first when it names a
- * local file the caller does not own.
+ * Append one or more attachments (the ui-reviewer agent's screenshots, mainly).
+ * Pure — does not persist; the caller passes the result to saveIssue(). The
+ * urls are stored verbatim: run them through persistAttachmentFile first when
+ * they name local files the caller does not own. Several attachments in one
+ * call are one activity entry, since they were one act. `inline` marks a
+ * picture written into a comment or the plan, which is shown there and not
+ * listed again under Attachments.
  */
-export function addIssueAttachment(issue: Issue, input: { title: string; url: string }, actor: IssueActor): Issue {
+export function addIssueAttachments(issue: Issue, inputs: { title: string; url: string; inline?: boolean }[], actor: IssueActor): Issue {
+  if (inputs.length === 0) return issue;
   const now = Date.now();
-  const attachment: IssueAttachment = { id: randomUUID(), title: input.title, url: input.url, createdAt: now };
+  const attachments: IssueAttachment[] = inputs.map((input) => ({
+    id: randomUUID(),
+    title: input.title,
+    url: input.url,
+    createdAt: now,
+    ...(input.inline ? { inline: true } : {}),
+  }));
   return {
     ...issue,
-    attachments: [...issue.attachments, attachment],
+    attachments: [...issue.attachments, ...attachments],
     updatedAt: now,
     activity: [...issue.activity, { id: randomUUID(), createdAt: now, actor, kind: "attachment_added" }],
   };
+}
+
+/** One attachment: the same, for a caller that has only one. */
+export function addIssueAttachment(issue: Issue, input: { title: string; url: string; inline?: boolean }, actor: IssueActor): Issue {
+  return addIssueAttachments(issue, [input], actor);
 }

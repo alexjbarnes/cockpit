@@ -53,9 +53,48 @@ export function disposeTerminalInstance(terminalId: string): void {
   }
 }
 
+/**
+ * ghostty-web repaints every open terminal on every animation frame, even when
+ * its tab is hidden or its wrapper was detached by the tab cache, and at a
+ * fractional devicePixelRatio it resizes and repaints the whole canvas each
+ * frame (coder/ghostty-web#198, #208). A few cached terminals are enough to
+ * saturate the renderer and lock the whole page, which is what a Mac browser
+ * at 100% CPU on the Claude TUI tab was doing. Skip the draw while the wrapper
+ * is off screen, and pin the DPR to a whole number so the renderer's size
+ * check converges instead of resizing on every frame.
+ */
+function guardGhosttyRendering(term: GhosttyTerminal): void {
+  const renderer = term.renderer as
+    | {
+        render?: (...args: unknown[]) => void;
+        devicePixelRatio?: number;
+        __cockpitGuarded?: boolean;
+      }
+    | undefined;
+  if (!renderer) return;
+  if (!renderer.__cockpitGuarded) {
+    renderer.__cockpitGuarded = true;
+    const original = renderer.render?.bind(renderer);
+    if (original) {
+      renderer.render = (...args: unknown[]) => {
+        const el = term.element;
+        if (!el || !el.isConnected || el.clientWidth === 0 || el.clientHeight === 0) return;
+        original(...args);
+      };
+    }
+  }
+  renderer.devicePixelRatio = Math.ceil(window.devicePixelRatio || 1);
+}
+
 interface TerminalPanelProps {
   terminalId: string;
   cwd: string;
+  /** The session whose own CLI this tab shows, when it is a Claude TUI tab. */
+  sessionId?: string;
+  /** Attached to the session's PTY: reconnect by session, never spawn a
+   *  shell, and never answer DA1 (the server answered the CLI's 7501 query,
+   *  and a reply here would be typed into the CLI's input). */
+  sessionTui?: boolean;
   active?: boolean;
   /** Called after a reconnect starts a new PTY, so the tab can point at it. */
   onTerminalReplaced?: (oldTerminalId: string, newTerminalId: string) => void;
@@ -162,10 +201,18 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function TerminalPanel({ terminalId: initialTerminalId, cwd, active = true, onTerminalReplaced }: TerminalPanelProps) {
+export function TerminalPanel({
+  terminalId: initialTerminalId,
+  cwd,
+  sessionId,
+  sessionTui = false,
+  active = true,
+  onTerminalReplaced,
+}: TerminalPanelProps) {
   const [currentTerminalId, setCurrentTerminalId] = useState(initialTerminalId);
   const [reconnectKey, setReconnectKey] = useState(0);
   const [reconnecting, setReconnecting] = useState(false);
+  const [unavailable, setUnavailable] = useState<string | null>(null);
 
   const handleReconnect = useCallback(async () => {
     setReconnecting(true);
@@ -173,23 +220,47 @@ export function TerminalPanel({ terminalId: initialTerminalId, cwd, active = tru
       const res = await fetch("/api/terminal", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd }),
+        body: JSON.stringify(sessionTui && sessionId ? { sessionId } : { cwd }),
       });
+      if (res.status === 409) {
+        // The session's CLI is not running: a reattach cannot help until a
+        // message has started one.
+        setUnavailable("The session is not running. Send a message first.");
+        return;
+      }
       if (!res.ok) return;
       const { terminalId } = await res.json();
+      setUnavailable(null);
       onTerminalReplaced?.(currentTerminalId, terminalId);
       setCurrentTerminalId(terminalId);
       setReconnectKey((k) => k + 1);
     } finally {
       setReconnecting(false);
     }
-  }, [cwd, currentTerminalId, onTerminalReplaced]);
+  }, [cwd, sessionId, sessionTui, currentTerminalId, onTerminalReplaced]);
+
+  if (unavailable) {
+    return (
+      <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+        <span>{unavailable}</span>
+        <button
+          type="button"
+          onClick={handleReconnect}
+          disabled={reconnecting}
+          className="px-3 py-1.5 text-xs font-medium rounded-md bg-muted hover:bg-muted/80 transition-colors disabled:opacity-50"
+        >
+          {reconnecting ? "Reconnecting..." : "Retry"}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <TerminalPanelInner
       key={`${currentTerminalId}-${reconnectKey}`}
       terminalId={currentTerminalId}
       cwd={cwd}
+      sessionTui={sessionTui}
       active={active}
       onReconnect={handleReconnect}
       reconnecting={reconnecting}
@@ -202,7 +273,7 @@ interface InnerProps extends TerminalPanelProps {
   reconnecting: boolean;
 }
 
-function TerminalPanelInner({ terminalId, cwd: _cwd, active = true, onReconnect, reconnecting }: InnerProps) {
+function TerminalPanelInner({ terminalId, cwd: _cwd, sessionTui = false, active = true, onReconnect, reconnecting }: InnerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<GhosttyTerminal | null>(null);
   const fitRef = useRef<(() => void) | null>(null);
@@ -402,6 +473,71 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, active = true, onReconnect,
           theme: initial.terminalTheme,
           scrollback: initial.terminalScrollback,
         });
+      }
+
+      if (term) {
+        guardGhosttyRendering(term);
+        const onWindowResize = () => {
+          if (term) guardGhosttyRendering(term);
+        };
+        window.addEventListener("resize", onWindowResize);
+        disposables.push({ dispose: () => window.removeEventListener("resize", onWindowResize) });
+      }
+
+      // Ghostty blinks its canvas cursor whether or not the terminal has
+      // focus, and focuses its wrapper when opened. A terminal left behind the
+      // chat then looks selected while typing goes to the chat. Stop the blink
+      // and hide the cursor whenever focus leaves the terminal; show it again
+      // when focus returns. focusin/focusout bubble from the off-screen
+      // textarea too, which is what ghostty focuses on a click.
+      const terminal = term;
+      const focusRoot = terminal.element;
+      if (focusRoot) {
+        const renderer = terminal.renderer as
+          | {
+              setCursorBlink?: (blink: boolean) => void;
+              cursorVisible?: boolean;
+              render?: (wasm: unknown, force?: boolean, viewportY?: number, owner?: unknown, scrollbarOpacity?: number) => void;
+            }
+          | undefined;
+        // Stopping the blink does not repaint the cursor's row, so force one
+        // frame: without it the last drawn cursor stays on the canvas.
+        const repaint = () => {
+          const internals = terminal as unknown as { wasmTerm?: unknown; scrollbarOpacity?: number };
+          if (internals.wasmTerm && renderer?.render) {
+            renderer.render(internals.wasmTerm, true, terminal.viewportY, terminal, internals.scrollbarOpacity);
+          }
+        };
+        const showCursor = (focused: boolean) => {
+          focusRoot.dataset.terminalFocused = focused ? "true" : "false";
+          if (!renderer?.setCursorBlink) return;
+          if (focused) {
+            renderer.setCursorBlink(true);
+            renderer.cursorVisible = true;
+          } else {
+            // setCursorBlink(false) leaves the cursor visible, so hide it after.
+            renderer.setCursorBlink(false);
+            renderer.cursorVisible = false;
+          }
+          repaint();
+        };
+        const onFocusIn = () => showCursor(true);
+        const onFocusOut = (event: FocusEvent) => {
+          const next = event.relatedTarget;
+          if (next instanceof Node && focusRoot.contains(next)) return;
+          showCursor(false);
+        };
+        focusRoot.addEventListener("focusin", onFocusIn);
+        focusRoot.addEventListener("focusout", onFocusOut);
+        disposables.push({
+          dispose() {
+            focusRoot.removeEventListener("focusin", onFocusIn);
+            focusRoot.removeEventListener("focusout", onFocusOut);
+          },
+        });
+        // open() focuses the wrapper; a cached terminal may already have lost
+        // focus while it was unattached.
+        showCursor(focusRoot.contains(document.activeElement));
       }
 
       // Focusing from the pointerdown keeps the keyboard's opening inside the
@@ -629,8 +765,11 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, active = true, onReconnect,
             fitRef.current?.();
           }
           // Queries inside the replay were answered when they were first
-          // produced; replying now would type the answer into the shell.
-          if (!wasReplay && queries > 0 && !ghosttyAnsweredDa1) {
+          // produced; replying now would type the answer into the shell. On a
+          // session TUI there is no client DA1 answer at all: the server
+          // answered the CLI's 7501 query, and a DA1 reply here would land in
+          // the CLI's input.
+          if (!sessionTui && !wasReplay && queries > 0 && !ghosttyAnsweredDa1) {
             for (let i = 0; i < queries; i++) sendData(DA1_RESPONSE);
           }
         };
@@ -690,7 +829,7 @@ function TerminalPanelInner({ terminalId, cwd: _cwd, active = true, onReconnect,
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [terminalId, viewKey, settingsLoaded]);
+  }, [terminalId, viewKey, settingsLoaded, sessionTui]);
 
   const sendToTerminal = useCallback((data: string) => {
     const ws = wsRef.current;

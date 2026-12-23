@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { CONTEXT_SIZES, DEFAULT_CONTEXT_SIZE } from "@/lib/models";
+import { userEnv } from "@/server/child-env";
 import { getClaudeBin } from "@/server/claude-bin";
 import { EventParser } from "@/server/event-parser";
 import type { DocumentAttachment, ImageAttachment } from "@/types";
@@ -184,11 +185,20 @@ export class ClaudeStreamAdapter implements HarnessAdapter {
       args.push("--mcp-config", config.mcpConfigPath);
     }
 
-    const env = { ...process.env };
+    const env: Record<string, string | undefined> = userEnv();
     delete env.CLAUDECODE;
     delete env.CLAUDE_CODE_ENTRYPOINT;
+    // Cockpit decides each session's window from its own context setting. An
+    // inherited value (a shell export, or the environment cockpit itself was
+    // started with) must not pin every session to one window.
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
 
     if (config.providerEnvVars) Object.assign(env, config.providerEnvVars);
+    if (config.autoCompactWindow) {
+      // Align the CLI's auto-compact with the window cockpit resolved: its own
+      // "auto" tuning is below some models' windows (400k for Opus 5.5 at 1M).
+      env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(config.autoCompactWindow);
+    }
 
     // CLAUDE_CODE_DISABLE_1M_CONTEXT is the only switch that forces a model
     // back to 200K regardless of its capability.
@@ -208,7 +218,8 @@ export class ClaudeStreamAdapter implements HarnessAdapter {
     const isWin = process.platform === "win32";
     const proc = spawn(getClaudeBin(), args, {
       cwd: config.cwd,
-      env,
+      // Next's typings make NODE_ENV a required key; it is left out on purpose.
+      env: env as NodeJS.ProcessEnv,
       stdio: ["pipe", "pipe", "pipe"],
       ...(isWin ? { shell: true } : { detached: true }),
     });

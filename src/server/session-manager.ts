@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { v4 as uuidv4 } from "uuid";
+import { capBackgroundTasks, isTerminalTaskStatus, reconcileBackgroundTasks } from "@/lib/agent-tasks";
 import { classifyCliCommand } from "@/lib/cli-commands";
 import { describeJobTargets } from "@/lib/job-target-label";
 import {
@@ -17,14 +18,22 @@ import {
   recommendedEffort,
   resolveModel,
 } from "@/lib/models";
+import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import { mergePromptHistory, promptHistorySessionIds } from "@/lib/prompt-history";
 import { widensSandbox } from "@/lib/sandbox-requests";
-import { promptName } from "@/lib/session-name";
+import { isUserSetName, promptName, sessionName } from "@/lib/session-name";
 import { getAssistantSettings, updateAssistantSettings } from "@/server/assistant-settings";
 import { supportedPermissionModes } from "@/server/claude-bin";
 import { getCockpitDir } from "@/server/paths";
 import { ensureCatalogFresh, OPENROUTER_PROVIDER_ID } from "@/server/provider-catalog";
-import { getProvider, isBuiltinCatalogProvider, modelRunsOnAnthropic, openRouterModelEnv, resolveProviderModel } from "@/server/providers";
+import {
+  getProvider,
+  isBuiltinCatalogProvider,
+  modelRunsOnAnthropic,
+  openRouterModelEnv,
+  resolveProviderModel,
+  toolSearchEnv,
+} from "@/server/providers";
 import { sandboxSupport } from "@/server/sandbox";
 import type {
   BackgroundTask,
@@ -35,6 +44,7 @@ import type {
   ImageAttachment,
   InitData,
   ModelSlots,
+  RequestAgent,
   SandboxConfig,
   SendOptions,
   SessionInfo,
@@ -51,25 +61,38 @@ import type { HarnessProcess, HarnessProcessCallbacks, HarnessSpawnConfig } from
 import type { PermissionAnswerer } from "./hook-router";
 import { getJob, getJobSessionIds } from "./job-storage";
 import { COCKPIT_AGENT_SYSTEM_PROMPT } from "./mcp/cockpit-agent-prompt";
-import { clearToken, type RunContext, registerAuthToken, registerRunContext, registerSessionContext } from "./mcp/run-context";
+import {
+  clearToken,
+  type RunContext,
+  registerAuthToken,
+  registerRunContext,
+  registerSessionContext,
+  registerWorkflowRunContext,
+  type WorkflowRunContext,
+} from "./mcp/run-context";
 import { getNotificationSettings } from "./notification-settings";
-import { findLatestPlanFile, readPlanFile } from "./plans";
+import { planFromRequest, rememberSessionPlan } from "./plans";
 import { UntrustedWorkspaceError } from "./pty-session";
-import { emitSessionRequestResolved } from "./session-attention";
+import { emitSessionQuestionAnswered, emitSessionRequestResolved } from "./session-attention";
 import { notifySessionEvent, type SessionNotifyContext } from "./session-notify";
 import { findChainForCliSession, getSessionPrefs, type SessionRuntime, setSessionPrefs } from "./session-prefs";
+import { isSessionViewed } from "./session-viewers";
 import { getCockpitMcp } from "./singleton";
 import { createStreamState, processEvents, type StreamState } from "./stream-processor";
 import {
+  CONTINUATION_PROMPT,
   findSessionCwd,
   invalidateGlobalPromptHistory,
   loadGlobalPromptHistory,
   loadMoreMessages,
   loadPromptHistory,
   loadTranscript,
+  readSessionAiTitle,
   readTranscriptCwd,
   sumTranscriptUsage,
+  type TaskNotification,
   transcriptExists,
+  turnState,
 } from "./transcript";
 
 export type { SessionRuntime };
@@ -84,6 +107,16 @@ export type { SessionRuntime };
  */
 const DEFAULT_RUNTIME: SessionRuntime = "pty";
 
+/** The task notifications whose `at` is remembered, matching the cap on the
+ *  other task collections. */
+const TASK_NOTIFICATION_CAP = 256;
+
+/** A row a task_sync must never erase or regress: a settled outcome, or one
+ *  waiting on the user. */
+function survivesTaskSync(status: BackgroundTask["status"]): boolean {
+  return isTerminalTaskStatus(status) || status === "blocked";
+}
+
 const smLog = (sessionId: string, msg: string) => {
   if (!isDebugEnabled()) return;
   const ts = new Date().toISOString().slice(11, 23);
@@ -96,6 +129,11 @@ export interface SessionEvents {
   status: [sessionId: string, status: "idle" | "running"];
   error: [sessionId: string, error: string];
   pending: [sessionId: string, count: number];
+  program_status: [sessionId: string, snapshot: ProgramStatusSnapshot];
+}
+
+function emptyProgramStatus(): ProgramStatusSnapshot {
+  return { root: null, children: [] };
 }
 
 export interface PendingRequest {
@@ -107,7 +145,23 @@ export interface PendingRequest {
   permissionSuggestions?: Record<string, unknown>[];
   planFilePath?: string;
   planContent?: string;
+  /** The stored version of the session's plan this request is about. */
+  planVersion?: number;
   configProposal?: { toolName: string; domain: string; action: string; displayName?: string; idNames?: Record<string, string> };
+  /** The subagent that raised this request, when a child did. */
+  agent?: RequestAgent;
+  /** What the child's row is blocked on while this request waits. */
+  blockedKind?: "permission" | "question";
+}
+
+/** The subagent a stored permission action belongs to. */
+function requestAgentOf(action: { agentId?: string; agentType?: string; agentDescription?: string }): RequestAgent | undefined {
+  if (!action.agentId) return undefined;
+  return {
+    id: action.agentId,
+    ...(action.agentType ? { type: action.agentType } : {}),
+    ...(action.agentDescription ? { description: action.agentDescription } : {}),
+  };
 }
 
 export interface StreamingSnapshot {
@@ -140,6 +194,16 @@ interface Session {
    *  cleared at turn end, so a turn the CLI resumes on its own still counts
    *  from the user's message, as the live counter does. */
   turnStartedAt?: number;
+  /** In-memory activity clock for the idle hibernation sweep. Separate from
+   *  info.lastActiveAt (creation time; the sidebar reads the transcript's
+   *  mtime), so sleeping does not rewrite what the user sees as "last active". */
+  lastActivityAt: number;
+  /** Hibernated: the CLI process was stopped deliberately and the next message
+   *  resumes it. Kept in sync with info.sleeping and the session prefs. */
+  sleeping?: boolean;
+  /** The user stopped the latest turn. Persisted, so a later open after a
+   *  server restart spawns the CLI idle instead of auto-continuing the turn. */
+  manualStop?: boolean;
   /** The permission mode the CLI reports in its hook payloads; undefined until
    *  the running process reports one. Kept for a page that connects later. */
   cliPermissionMode?: string;
@@ -183,6 +247,20 @@ interface Session {
   contextWindowSize: number;
   /** Last reported background tasks, replayed to a client on connect. */
   backgroundTasks: BackgroundTask[];
+  /** The `at` of the last task notification applied per task id. The watcher
+   *  re-reads the same tail on every write, and a resumed agent notifies more
+   *  than once: an older notice must not replay an outcome. */
+  taskNotificationAt: Map<string, number>;
+  /** The newest `system/agents_killed` marker already accounted for. A marker
+   *  newer than this marks every running agent killed. */
+  agentsKilledAt?: number;
+  /** True from a spawn until the first transcript read. That read is the
+   *  baseline: a marker already in the tail belongs to an earlier process and
+   *  must not kill an agent this one started. */
+  agentsKilledBaselinePending?: boolean;
+  /** Claude's own state from the PTY's OSC 7501 reports, replayed on connect.
+   *  Cleared when the process exits so a dead session cannot show blocked. */
+  programStatus?: ProgramStatusSnapshot;
   initData?: InitData;
   pendingRequests: Map<string, PendingRequest>;
   streamingSnapshot: StreamingSnapshot | null;
@@ -206,6 +284,9 @@ interface Session {
   cockpitAgentCleanups: (() => void)[];
   mcpToken?: string;
   runContext?: RunContext;
+  workflowContext?: Omit<WorkflowRunContext, "sessionId">;
+  /** Extra environment for the CLI, belonging to one run (its reserved port). */
+  runEnv?: Record<string, string>;
   /** True while a spawn's async startup is in flight: set immediately before
    *  calling the harness adapter's spawn() and cleared when its `ready`
    *  promise resolves, rejects, or the process exits. Gates ensureProcess so a
@@ -342,10 +423,65 @@ function enforceableSandbox(config: SandboxConfig): SandboxConfig {
   };
 }
 
+/**
+ * The checkout a directory belongs to: where its nearest .git entry lives,
+ * the git dir that entry names, and whether it is a linked worktree (a .git
+ * file) rather than a checkout's own .git directory.
+ */
+function checkoutOf(dir: string): { root: string; gitDir: string; linked: boolean } | null {
+  let at = path.resolve(dir);
+  for (;;) {
+    const entry = path.join(at, ".git");
+    if (existsSync(entry)) {
+      try {
+        if (statSync(entry).isFile()) {
+          const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(entry, "utf-8"));
+          if (match) return { root: at, gitDir: path.resolve(at, match[1].trim()), linked: true };
+        } else {
+          return { root: at, gitDir: entry, linked: false };
+        }
+      } catch {
+        // A .git entry that cannot be read says nothing about the checkout.
+      }
+      return null;
+    }
+    const parent = path.dirname(at);
+    if (parent === at) return null;
+    at = parent;
+  }
+}
+
+/**
+ * Whether a cwd the CLI reports is a worktree of the session's own checkout.
+ * The CLI's reported cwd can follow the directory a tool is working in, so a
+ * file written under the repo made the session look like it had entered a
+ * worktree. A subdirectory of the checkout is just that; a linked worktree
+ * (a .git file naming <common>/worktrees/<name>) is the real thing.
+ */
+function isWorktreeCwd(originalCwd: string, cwd: string): boolean {
+  if (!cwd || cwd === originalCwd) return false;
+  const own = checkoutOf(originalCwd);
+  const found = checkoutOf(cwd);
+  if (own && found) {
+    if (!found.linked) return false;
+    const marker = `${path.sep}worktrees${path.sep}`;
+    const at = found.gitDir.indexOf(marker);
+    const common = at === -1 ? found.gitDir : found.gitDir.slice(0, at);
+    return common === own.gitDir;
+  }
+  // Not a checkout either side (a folder that is not there, or a test path):
+  // the cheap true thing is whether it is outside the session's own checkout.
+  const root = originalCwd.endsWith(path.sep) ? originalCwd : originalCwd + path.sep;
+  return !cwd.startsWith(root);
+}
+
 export class SessionManager {
   private sessions = new Map<string, Session>();
   /** Sessions whose transcript has been consulted for a worktree. */
   private worktreeHydrated = new Set<string>();
+  /** When each session's MCP server was last reconnected because a tool call
+   *  named one the client no longer had. Keyed `sessionId:server`. */
+  private mcpRefreshedAt = new Map<string, number>();
   private _cockpitAgentSessionPromise: Promise<string> | null = null;
   /**
    * Injectable so a test can state which transport it exercises instead of
@@ -373,6 +509,9 @@ export class SessionManager {
         }
       }
     }, 15000);
+    // Idle hibernation sweep. A no-op while the setting is off; it re-reads
+    // that each minute, so toggling it needs no restart.
+    setInterval(() => this.sweepIdleSessions(), 60_000);
   }
 
   createSession(
@@ -389,6 +528,11 @@ export class SessionManager {
       notifications?: SessionNotifications;
       cockpitAgent?: boolean;
       runContext?: RunContext;
+      /** A workflow stage's run. Like runContext, it decides who the session
+       *  is to the cockpit tools, and belongs to one run. */
+      workflowContext?: Omit<WorkflowRunContext, "sessionId">;
+      /** Extra environment for the CLI, for the run this session is. */
+      runEnv?: Record<string, string>;
     },
   ): SessionInfo {
     const id = uuidv4();
@@ -449,6 +593,7 @@ export class SessionManager {
       contextUsage: null,
       contextWindowSize: this.resolveContextWindow(info.model, info.contextSize ?? DEFAULT_CONTEXT_SIZE),
       backgroundTasks: [],
+      taskNotificationAt: new Map(),
       pendingRequests: new Map(),
       streamingSnapshot: null,
       queuedMessages: [],
@@ -466,6 +611,9 @@ export class SessionManager {
       // mints a run-scoped MCP token, and what confines that token to the job
       // tools. Deliberately not persisted: it belongs to one run.
       runContext: options?.runContext,
+      workflowContext: options?.workflowContext,
+      runEnv: options?.runEnv,
+      lastActivityAt: now,
     });
 
     // Persist everything the session was born with, not just its runtime. These
@@ -527,7 +675,7 @@ export class SessionManager {
     const session = this.sessions.get(sessionId);
     if (!session || session.info.worktreeCwd) return;
     const found = await readTranscriptCwd(session.cliSessionId, session.info.cwd);
-    if (!found || found === session.info.cwd || !existsSync(found)) return;
+    if (!found || !isWorktreeCwd(session.info.cwd, found) || !existsSync(found)) return;
     // The session may have moved on (or a hook may have answered) while the
     // transcript was being read.
     const current = this.sessions.get(sessionId);
@@ -536,6 +684,25 @@ export class SessionManager {
     current.info.worktreeCwd = found;
     setSessionPrefs(sessionId, { worktreeCwd: found });
     current.emitter.emit("info_updated", sessionId, { ...current.info });
+  }
+
+  /**
+   * Bring back a session an earlier unattended run used, for another run to
+   * carry on in: the next message resumes its conversation. The run's own
+   * identity and environment are attached afresh, since neither is stored.
+   * Undefined when nothing is known of the session, so there is nothing to
+   * carry on from.
+   */
+  resumeForRun(
+    id: string,
+    cwd: string,
+    opts: { workflowContext?: Omit<WorkflowRunContext, "sessionId">; runEnv?: Record<string, string> },
+  ): SessionInfo | undefined {
+    if (!this.sessions.has(id) && !getSessionPrefs(id)) return undefined;
+    const session = this.ensureSession(id, cwd);
+    session.workflowContext = opts.workflowContext;
+    session.runEnv = opts.runEnv;
+    return session.info;
   }
 
   ensureSession(id: string, cwd: string, opts?: { pinCliSessionId?: string }): Session {
@@ -577,7 +744,8 @@ export class SessionManager {
           runtime: restoredRuntime,
           pendingRequestCount: 0,
           notifications: prefs?.notifications,
-          ...(prefs?.worktreeCwd ? { worktreeCwd: prefs.worktreeCwd } : {}),
+          ...(prefs?.worktreeCwd && isWorktreeCwd(cwd, prefs.worktreeCwd) ? { worktreeCwd: prefs.worktreeCwd } : {}),
+          ...(prefs?.sleeping ? { sleeping: true } : {}),
         },
         harnessProcess: null,
         emitter: new EventEmitter(),
@@ -611,6 +779,7 @@ export class SessionManager {
         contextUsage: null,
         contextWindowSize: this.resolveContextWindow(modelSlots.main ?? undefined, restoredContextSize),
         backgroundTasks: [],
+        taskNotificationAt: new Map(),
         pendingRequests: new Map(),
         initData: prefs?.initData,
         streamingSnapshot: null,
@@ -625,6 +794,9 @@ export class SessionManager {
         runtime: restoredRuntime,
         cockpitAgent: prefs?.cockpitAgent ?? false,
         cockpitAgentCleanups: [],
+        lastActivityAt: now,
+        sleeping: prefs?.sleeping === true,
+        manualStop: prefs?.manualStop === true,
       };
       this.sessions.set(id, session);
       if (prefs?.cockpitAgent) {
@@ -684,6 +856,36 @@ export class SessionManager {
     if (settings.thinkingLevel) this.setThinkingLevel(info.id, settings.thinkingLevel);
     updateAssistantSettings({ sessionId: info.id });
     return info.id;
+  }
+
+  /**
+   * The name to show for a session, in precedence order: a name the user set
+   * (Cockpit's /rename, kept in prefs), Claude Code's own conversation title,
+   * the first real prompt, then the folder.
+   *
+   * An already-derived name is only replaced by a stored title: loading the
+   * last page of a long conversation must not rename the session after
+   * whichever prompt happens to be in that page.
+   */
+  private async applyStoredName(session: Session, messages: ChatMessage[]): Promise<void> {
+    const folder = path.basename(session.info.cwd) || session.info.cwd;
+    const prefs = getSessionPrefs(session.info.id);
+    const userTitle = prefs?.name?.trim();
+    if (userTitle && userTitle !== folder) {
+      session.info.name = userTitle;
+      return;
+    }
+    // A session with nothing in its transcript yet cannot have a title, and
+    // the lookup resolves the transcript by scanning the projects dirs.
+    const aiTitle = messages.length > 0 ? await readSessionAiTitle(session.cliSessionId, session.info.cwd) : null;
+    if (aiTitle) {
+      session.info.name = sessionName({ aiTitle, folder });
+      return;
+    }
+    if (session.info.name === folder) {
+      const prompt = promptName(messages);
+      if (prompt) session.info.name = sessionName({ prompt, folder });
+    }
   }
 
   async getSession(id: string): Promise<{
@@ -748,11 +950,7 @@ export class SessionManager {
     const clientMessages = messages.length > PAGE ? messages.slice(-PAGE) : messages;
     const hasMore = messages.length > PAGE || byteOffset > 0 || (stitching && session.previousCliSessionIds.length > 0);
 
-    const defaultName = path.basename(session.info.cwd) || session.info.cwd;
-    if (session.info.name === defaultName) {
-      const name = promptName(messages);
-      if (name) session.info.name = name;
-    }
+    await this.applyStoredName(session, messages);
     const { promptHistory: allPrompts, suggestionHistory } = await loadMergedPromptHistory(
       session.cliSessionId,
       session.previousCliSessionIds,
@@ -816,12 +1014,7 @@ export class SessionManager {
     const clientMessages = messages.length > PAGE ? messages.slice(-PAGE) : messages;
     const hasMore = messages.length > PAGE || byteOffset > 0 || (stitching && session.previousCliSessionIds.length > 0);
 
-    // Derive title from first user message if name is still the default
-    const defaultName = path.basename(cwd) || cwd;
-    if (session.info.name === defaultName) {
-      const name = promptName(messages);
-      if (name) session.info.name = name;
-    }
+    await this.applyStoredName(session, messages);
     const { promptHistory: allPrompts, suggestionHistory } = await loadMergedPromptHistory(
       session.cliSessionId,
       session.previousCliSessionIds,
@@ -873,13 +1066,16 @@ export class SessionManager {
     const PAGE = 50;
     const clientMessages = messages.length > PAGE ? messages.slice(-PAGE) : messages;
 
-    let name = path.basename(cwd) || cwd;
-    const derivedName = promptName(messages);
-    if (derivedName) name = derivedName;
+    const prefs = getSessionPrefs(cliId);
+    const folder = path.basename(cwd) || cwd;
+    const name = sessionName({
+      userTitle: isUserSetName(prefs?.name, folder) ? (prefs?.name ?? null) : null,
+      aiTitle: await readSessionAiTitle(cliId, cwd),
+      prompt: promptName(messages),
+      folder,
+    });
 
     const { promptHistory: allPrompts, suggestionHistory } = await loadMergedPromptHistory(cliId, prevIds, cwd);
-
-    const prefs = getSessionPrefs(cliId);
     const viewSize = prefs?.contextSize ?? prefs?.modelSlots?.mainContext ?? DEFAULT_CONTEXT_SIZE;
     const normalized = lastUsage ? { used: lastUsage.used, total: contextSizeToWindow(viewSize) } : null;
     return {
@@ -1031,6 +1227,84 @@ export class SessionManager {
     return !!session?.harnessProcess?.isAlive;
   }
 
+  /** Why this session cannot be hibernated right now, or null when it can. */
+  private hibernateBlock(session: Session, opts?: { manual?: boolean }): string | null {
+    if (session.sleeping) return "Session is already sleeping.";
+    if (!session.harnessProcess?.isAlive) return "Session is not running.";
+    if (session.spawning) return "Session is starting.";
+    if (session.info.status !== "idle") return "Session is still working.";
+    if (session.compacting) return "Session is compacting.";
+    if (session.pendingRequests.size > 0 || (session.info.pendingRequestCount ?? 0) > 0) return "Session is waiting for your answer.";
+    if (session.info.blocked) return "Session is waiting on a dialog.";
+    if (session.queuedMessages.length > 0) return "Session has queued messages.";
+    if ((session.info.agentCount ?? 0) > 0 || session.backgroundTasks.some((task) => task.status === "running")) {
+      return "Session has background work running.";
+    }
+    if ((session.harnessProcess.getRunningTaskIds?.().length ?? 0) > 0) return "Session has background work running.";
+    if (session.runContext || session.workflowContext) return "Session belongs to a running job or workflow.";
+    // The assistant has its own modal lifecycle and no transcript of its own to
+    // resume harmlessly; leave it out of hibernation entirely.
+    if (session.cockpitAgent) return "The Cockpit Assistant is not hibernated.";
+    // Automatic hibernation leaves the session the user is looking at alone;
+    // the manual Sleep action is explicit and may stop it.
+    if (!opts?.manual && isSessionViewed(session.info.id)) return "Session is open.";
+    return null;
+  }
+
+  /**
+   * Stop an idle session's CLI, keeping its record, transcript, tabs and
+   * scrollback. Opening the session or sending a message respawns it with
+   * --resume. Returns the reason when a guard says not now.
+   */
+  hibernateSession(sessionId: string, opts?: { manual?: boolean }): { ok: true } | { ok: false; reason: string } {
+    const session = this.sessions.get(sessionId);
+    if (!session) return { ok: false, reason: "Session is not running." };
+    const blocked = this.hibernateBlock(session, opts);
+    if (blocked) {
+      logDiag(sessionId, "hibernate:blocked", { reason: blocked, manual: opts?.manual === true });
+      return { ok: false, reason: blocked };
+    }
+    logDiag(sessionId, "hibernate", { manual: opts?.manual === true });
+    this.killProcess(session);
+    session.sleeping = true;
+    session.info.sleeping = true;
+    session.info.status = "idle";
+    session.lastActivityAt = Date.now();
+    // Nothing is running (the guards prove it), so these are stale rows only.
+    session.backgroundTasks = [];
+    session.taskNotificationAt.clear();
+    this.notifyAgentsChanged(session, sessionId, 0);
+    setSessionPrefs(sessionId, { sleeping: true });
+    this.emitInfoUpdated(session, sessionId);
+    return { ok: true };
+  }
+
+  /** Clear the sleeping flag and persist it. The caller decides whether to
+   *  spawn; a message's spawn carries its own text, while an open spawns
+   *  without continuing an interrupted turn. */
+  private wakeSession(session: Session, sessionId: string): void {
+    if (!session.sleeping) return;
+    session.sleeping = false;
+    delete session.info.sleeping;
+    session.lastActivityAt = Date.now();
+    setSessionPrefs(sessionId, { sleeping: false });
+    this.emitInfoUpdated(session, sessionId);
+  }
+
+  /** Auto-hibernation sweep, run on a timer: stop sessions that have sat idle
+   *  past the configured window. Reads the setting each time, so toggling it
+   *  takes effect without a restart. */
+  sweepIdleSessions(now = Date.now()): void {
+    const defaults = getDefaults();
+    if (!defaults.hibernateIdleSessions) return;
+    const idleMs = Math.max(1, defaults.hibernateIdleMinutes) * 60_000;
+    for (const [id, session] of this.sessions) {
+      if (!session.harnessProcess?.isAlive || session.sleeping) continue;
+      if (now - session.lastActivityAt < idleMs) continue;
+      this.hibernateSession(id);
+    }
+  }
+
   fixStaleStatus(id: string): void {
     const session = this.sessions.get(id);
     if (session && session.info.status === "running" && !session.harnessProcess?.isAlive) {
@@ -1048,12 +1322,17 @@ export class SessionManager {
       return false;
     }
 
+    // Restarting a sleeping session is an explicit wake: it starts a process,
+    // so it is no longer asleep, and a sleeping session should not have CK-121
+    // type the continuation prompt just because its harness was restarted.
+    const waking = session.sleeping === true;
+    if (waking) this.wakeSession(session, sessionId);
     this.killProcess(session);
     this.dropAllPendingRequests(session, sessionId);
     session.streamingSnapshot = null;
     session.info.status = "idle";
     session.emitter.emit("status", sessionId, "idle");
-    this.spawnProcess(session, sessionId);
+    this.spawnProcess(session, sessionId, undefined, undefined, undefined, { waking });
     this.emitSystem(session, sessionId, "Session restarted — agents and commands reloaded");
     return true;
   }
@@ -1082,6 +1361,7 @@ export class SessionManager {
         /* best effort */
       }
     }
+    this.dropAllPendingRequests(session, id);
     session.emitter.removeAllListeners();
     this.sessions.delete(id);
     return true;
@@ -1136,6 +1416,39 @@ export class SessionManager {
 
     session.emitter.on("agents", handler);
     return () => session.emitter.off("agents", handler);
+  }
+
+  onProgramStatus(id: string, listener: (snapshot: ProgramStatusSnapshot) => void): (() => void) | null {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+
+    const handler = (_sessionId: string, snapshot: ProgramStatusSnapshot) => {
+      listener(snapshot);
+    };
+
+    session.emitter.on("program_status", handler);
+    return () => session.emitter.off("program_status", handler);
+  }
+
+  /** Follow this session's CLI spawns. A terminal attached to the session uses
+   *  it to move to the new process rather than the dead one. The listener is
+   *  called once per ready spawn. */
+  onSpawn(id: string, listener: () => void): (() => void) | null {
+    const session = this.sessions.get(id);
+    if (!session) return null;
+    const handler = () => listener();
+    session.emitter.on("spawn", handler);
+    return () => session.emitter.off("spawn", handler);
+  }
+
+  /** The live CLI process a Claude TUI tab can attach to. Undefined when the
+   *  session is idle, has no attachable terminal (the stream runtime), or its
+   *  spawn is still coming up. */
+  getTerminalSource(sessionId: string): HarnessProcess | undefined {
+    const session = this.sessions.get(sessionId);
+    const process = session?.harnessProcess;
+    if (!process?.isAlive || !process.attachTerminal) return undefined;
+    return process;
   }
 
   onError(id: string, listener: (error: string) => void): (() => void) | null {
@@ -1193,6 +1506,7 @@ export class SessionManager {
     // early idle-reset is harmless there — its own Stop event still lands.
     // Unless a message sent mid-turn is still in the CLI's queue: Esc makes the
     // CLI take it up at once as a new turn, whose Stop ends it.
+    let cliTakesQueued = false;
     if (session.runtime === "pty" && session.info.status === "running") {
       session.streamingSnapshot = null;
       if (session.streamState) {
@@ -1203,11 +1517,21 @@ export class SessionManager {
         session.streamState.flushedOnMessageDone = false;
       }
       if (session.harnessProcess.holdsMidTurnMessages?.()) {
+        cliTakesQueued = true;
         logDiag(id, "interrupt:cli-takes-up-queued");
       } else {
         session.info.status = "idle";
         session.emitter.emit("status", id, "idle");
       }
+    }
+    // A turn the user stopped is not a crash. Persist that so a later open
+    // after a server restart spawns the CLI idle instead of sending CK-121's
+    // continuation prompt and running the turn again. The next message clears
+    // it. When the CLI takes up a queued message instead, the turn is not
+    // stopped, so there is nothing to suppress.
+    if (!cliTakesQueued) {
+      session.manualStop = true;
+      setSessionPrefs(id, { manualStop: true });
     }
     this.dropAllPendingRequests(session, id);
     return true;
@@ -1231,23 +1555,119 @@ export class SessionManager {
    *  a banner raised for it anywhere clears — including one raised by a push
    *  notification the user answered on their phone. */
   private dropPendingRequest(session: Session, sessionId: string, requestId: string): boolean {
+    // The agent id is read before the request goes: a child that was blocked on
+    // this request is running again once it is answered.
+    const request = session.pendingRequests.get(requestId);
     if (!session.pendingRequests.delete(requestId)) return false;
     // Broadcast, not per-session: the banner for this request may be on the
     // screen of someone watching a different session.
     emitSessionRequestResolved(sessionId, requestId);
+    // Another request naming the same child (a retried or parallel call) still
+    // holds it blocked.
+    if (request?.agent && !this.hasPendingRequestForAgent(session, request.agent.id)) {
+      this.unblockAgentTask(session, sessionId, request.agent.id);
+    }
     this.notifyPendingChanged(session, sessionId);
     return true;
   }
 
-  /** The same, for the paths that clear the lot: interrupt, exit, a stale
-   *  clear when a turn ends. */
+  /** Whether any request still waiting belongs to this child. */
+  private hasPendingRequestForAgent(session: Session, agentId: string): boolean {
+    for (const pending of session.pendingRequests.values()) {
+      if (pending.agent?.id === agentId) return true;
+    }
+    return false;
+  }
+
+  /** A turn ended. The parent's own requests are stale by then; a child's are
+   *  not, because the child is still waiting while the parent's turn is over. */
+  private dropParentPendingRequests(session: Session, sessionId: string): void {
+    for (const request of Array.from(session.pendingRequests.values())) {
+      if (!request.agent) this.dropPendingRequest(session, sessionId, request.requestId);
+    }
+  }
+
+  /** A child that failed or was killed cannot still be waiting on an answer:
+   *  drop every request it raised, so no card outlives it. The row is already
+   *  terminal by the time this runs, so dropping the request cannot put it
+   *  back to running. */
+  private dropPendingRequestsForAgent(session: Session, agentId: string): void {
+    for (const request of Array.from(session.pendingRequests.values())) {
+      if (request.agent?.id === agentId) this.dropPendingRequest(session, session.info.id, request.requestId);
+    }
+  }
+
+  /** The same, for the paths that clear the lot: interrupt, exit, plan-mode
+   *  changes. */
   private dropAllPendingRequests(session: Session, sessionId: string): void {
     if (session.pendingRequests.size === 0) return;
-    for (const requestId of Array.from(session.pendingRequests.keys())) {
-      emitSessionRequestResolved(sessionId, requestId);
+    const agents = new Set<string>();
+    for (const request of session.pendingRequests.values()) {
+      emitSessionRequestResolved(sessionId, request.requestId);
+      if (request.agent) agents.add(request.agent.id);
     }
     session.pendingRequests.clear();
+    for (const agentId of agents) this.unblockAgentTask(session, sessionId, agentId);
     this.notifyPendingChanged(session, sessionId);
+  }
+
+  /** The stored row for a child, by its agent id or its launching tool use. */
+  private agentTaskRow(session: Session, agentId: string): BackgroundTask | undefined {
+    return session.backgroundTasks.find((t) => t.taskId === agentId || t.toolUseId === agentId);
+  }
+
+  /**
+   * Mark the child's row blocked while its own request waits. The row normally
+   * exists already (SubagentStart or a prior tool hook); a request from an
+   * agent whose start was missed creates one here, so the card and the row
+   * agree. A request from the main thread never reaches this.
+   */
+  private blockAgentTask(session: Session, sessionId: string, agent: RequestAgent, kind: "permission" | "question"): void {
+    const existing = this.agentTaskRow(session, agent.id);
+    // An agent that already finished cannot be waiting on this: blocking it
+    // would overwrite the outcome its row is keeping.
+    if (existing && isTerminalTaskStatus(existing.status)) return;
+    const event: ParsedEvent = {
+      type: "task_update",
+      taskInfo: {
+        taskId: existing?.taskId ?? agent.id,
+        toolUseId: existing?.toolUseId ?? agent.id,
+        status: "blocked",
+        title: existing?.title ?? agent.type ?? "Agent",
+        // The request's description is the one the card names, so the row
+        // says the same thing even if an earlier update never reached it.
+        description: agent.description || existing?.description || agent.type || "Subagent",
+        blockedKind: kind,
+        lastActivityAt: Date.now(),
+      },
+    };
+    this.rememberBackgroundTasks(session, event);
+    session.emitter.emit("event", sessionId, event);
+  }
+
+  /**
+   * The child's row goes back to running once the request it was blocked on is
+   * gone. Only a row this feature blocked is touched, so a terminal outcome is
+   * never regressed; a row that no longer exists is not conjured back.
+   */
+  private unblockAgentTask(session: Session, sessionId: string, agentId: string): void {
+    const existing = this.agentTaskRow(session, agentId);
+    if (existing?.status !== "blocked") return;
+    const event: ParsedEvent = {
+      type: "task_update",
+      taskInfo: {
+        taskId: existing.taskId,
+        toolUseId: existing.toolUseId,
+        status: "running",
+        title: existing.title,
+        description: existing.description,
+        blockedKind: undefined,
+        clearBlocked: true,
+        lastActivityAt: Date.now(),
+      },
+    };
+    this.rememberBackgroundTasks(session, event);
+    session.emitter.emit("event", sessionId, event);
   }
 
   getPendingRequests(sessionId: string): PendingRequest[] {
@@ -1275,6 +1695,26 @@ export class SessionManager {
 
     this.dropPendingRequest(session, sessionId, requestId);
     return session.harnessProcess.respondToPermission(requestId, allowed, toolInput, permissionSuggestions, denyReason, answeredBy);
+  }
+
+  /** Answer a pending AskUserQuestion. False when the session or its CLI is gone. */
+  answerQuestion(sessionId: string, requestId: string, answers: Record<string, string>): boolean {
+    const pending = this.getPendingRequest(sessionId, requestId);
+    const asked = pending?.rawToolInput?.questions;
+    const questions = Array.isArray(asked) ? asked : [];
+    const responded = this.respondToPermission(sessionId, requestId, true, { questions, answers });
+    if (!responded) {
+      this.removePendingRequest(sessionId, requestId);
+      return false;
+    }
+    if (pending?.type === "question" && answers && typeof answers === "object" && !Array.isArray(answers)) {
+      const strings: Record<string, string> = {};
+      for (const [question, value] of Object.entries(answers)) {
+        if (typeof value === "string") strings[question] = value;
+      }
+      emitSessionQuestionAnswered({ sessionId, requestId, answers: strings });
+    }
+    return true;
   }
 
   private sendPermissionMode(session: Session, sessionId: string, mode: "manual" | "auto" | "bypassPermissions"): void {
@@ -1424,6 +1864,7 @@ export class SessionManager {
       cwd: session.info.cwd,
       notifications: session.notifications,
       isJobRun: getJobSessionIds().has(sessionId),
+      isWorkflowRun: !!session.workflowContext,
     };
   }
 
@@ -1740,6 +2181,30 @@ export class SessionManager {
     return result;
   }
 
+  /**
+   * A tool call that names an MCP tool the CLI does not have means its tool
+   * list predates a server reload. Reconnect that server once, so its new
+   * tools/list lands without restarting the session. Throttled per server: a
+   * reconnect that still does not offer the tool must not loop on every call.
+   */
+  private refreshStaleMcpTools(sessionId: string, events: ParsedEvent[]): void {
+    for (const event of events) {
+      if (event.type !== "tool_result") continue;
+      const match = /No such tool available: mcp__([A-Za-z0-9_.-]+)__/.exec(event.toolOutput ?? "");
+      if (!match) continue;
+      const server = match[1];
+      if (server === "cockpit-config") continue;
+      const key = `${sessionId}:${server}`;
+      const now = Date.now();
+      if (now - (this.mcpRefreshedAt.get(key) ?? 0) < 60_000) continue;
+      this.mcpRefreshedAt.set(key, now);
+      this.log(sessionId, `mcp tool miss on ${server}: reconnecting its tool list`);
+      this.mcpReconnect(sessionId, server).catch((err) => {
+        this.log(sessionId, `mcp reconnect after a tool miss failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+  }
+
   private updateMcpServerStatus(sessionId: string, serverName: string, status: string): void {
     const session = this.sessions.get(sessionId);
     if (!session?.initData) return;
@@ -1851,7 +2316,20 @@ export class SessionManager {
    * flip where the agent card's spinner vanished and then came back.
    */
   getBackgroundTasks(sessionId: string): BackgroundTask[] {
-    return this.sessions.get(sessionId)?.backgroundTasks ?? [];
+    const session = this.sessions.get(sessionId);
+    if (!session) return [];
+    // The runtime's own list wins on what is running: it is fed by the CLI's
+    // background_tasks, which keeps an agent visible after the turn that
+    // launched it ended, where the remembered list can be stale or empty.
+    return reconcileBackgroundTasks(session.backgroundTasks, session.harnessProcess?.getRunningTaskIds?.() ?? []);
+  }
+
+  /** Claude's own state for a live session, for a page that connects later or
+   *  the REST route. Empty when there is no live PTY. */
+  getProgramStatus(sessionId: string): ProgramStatusSnapshot {
+    const session = this.sessions.get(sessionId);
+    if (!session?.harnessProcess?.isAlive) return emptyProgramStatus();
+    return session.programStatus ?? emptyProgramStatus();
   }
 
   /** How long the running turn has gone since its user message was delivered,
@@ -1870,7 +2348,41 @@ export class SessionManager {
    *  one task, which may be new. */
   private rememberBackgroundTasks(session: Session, event: ParsedEvent): void {
     if (event.type === "task_sync" && Array.isArray(event.tasks)) {
-      session.backgroundTasks = event.tasks;
+      // A sync is authoritative for what is running, never for an outcome: the
+      // CLI's own list is where an agent that finished is simply absent, so a
+      // stored terminal row must survive both omission and being listed
+      // running. Only a stored running row follows the sync.
+      const finished = new Map(session.backgroundTasks.filter((t) => survivesTaskSync(t.status)).map((t) => [t.taskId, t] as const));
+      const merged = event.tasks.map((task): BackgroundTask => {
+        const held = finished.get(task.taskId) ?? [...finished.values()].find((t) => t.toolUseId === task.taskId);
+        if (!held) {
+          return { ...task, status: task.status === "progress" ? "running" : task.status };
+        }
+        // The sync carries none of the outcome, activity, timing or usage
+        // fields; what the row last knew about the agent comes from the held
+        // row.
+        return {
+          ...task,
+          // The notification's launching tool use id is what joins the row to
+          // the transcript's Agent card; the sync only knows the agent id.
+          toolUseId: held.toolUseId,
+          status: held.status,
+          title: held.title ?? task.title,
+          description: held.description || task.description,
+          activity: held.activity,
+          summary: held.summary,
+          startedAt: held.startedAt,
+          lastActivityAt: held.lastActivityAt,
+          blockedKind: held.blockedKind,
+          tokens: held.tokens,
+          toolUses: held.toolUses,
+          durationMs: held.durationMs,
+        };
+      });
+      const kept = [...finished.values()].filter(
+        (held) => !event.tasks?.some((task) => task.taskId === held.taskId || task.taskId === held.toolUseId),
+      );
+      session.backgroundTasks = capBackgroundTasks([...merged, ...kept]);
       return;
     }
     if (event.type !== "task_update" || !event.taskInfo) return;
@@ -1879,17 +2391,205 @@ export class SessionManager {
     // is identical to the one a client already connected would have received.
     // "progress" is an activity line on a task that is still running.
     const isProgress = info.status === "progress";
+    const existing = session.backgroundTasks.find((t) => t.taskId === info.taskId);
+    // Presence matters for activity: "" is the row's current tool clearing,
+    // while an omitted field is an update that says nothing about it. The same
+    // holds for summary, which a terminal notification may deliberately empty.
+    const hasActivity = Object.hasOwn(info, "activity");
+    const hasBlockedKind = Object.hasOwn(info, "blockedKind");
+    // A child can keep working while its own request waits (a second tool in
+    // the same message, say), and those activity updates say "running". Only
+    // the request's resolution may take the row off blocked.
+    const mappedStatus = info.status === "progress" ? "running" : info.status;
+    const holdBlocked = existing?.status === "blocked" && mappedStatus === "running" && info.clearBlocked !== true;
     const task: BackgroundTask = {
       taskId: info.taskId,
-      toolUseId: info.toolUseId,
-      status: isProgress ? "running" : (info.status as "running" | "completed"),
-      title: isProgress ? undefined : info.title || info.description,
-      description: info.description,
-      activity: isProgress ? info.description : undefined,
-      summary: info.summary,
+      // A task notification supplies the launching tool use id, the id the
+      // transcript's Agent tool use is keyed by; a later hook update must not
+      // throw that join away.
+      toolUseId: existing?.toolUseId || info.toolUseId,
+      status: holdBlocked ? "blocked" : mappedStatus,
+      title: (isProgress ? info.title || undefined : info.title || info.description) || existing?.title,
+      description: info.description || existing?.description || "",
+      activity: isProgress ? info.description : hasActivity ? info.activity || undefined : existing?.activity,
+      summary: info.summary !== undefined ? info.summary : existing?.summary,
+      startedAt: info.startedAt ?? existing?.startedAt,
+      lastActivityAt: info.lastActivityAt ?? existing?.lastActivityAt,
+      blockedKind: holdBlocked ? existing?.blockedKind : hasBlockedKind ? info.blockedKind : existing?.blockedKind,
+      tokens: info.tokens !== undefined ? info.tokens : existing?.tokens,
+      toolUses: info.toolUses !== undefined ? info.toolUses : existing?.toolUses,
+      durationMs: info.durationMs !== undefined ? info.durationMs : existing?.durationMs,
     };
     const rest = session.backgroundTasks.filter((t) => t.taskId !== task.taskId);
-    session.backgroundTasks = [...rest, task];
+    session.backgroundTasks = capBackgroundTasks([...rest, task]);
+    // A child that died cannot still be waiting on an answer. Its row is
+    // stored first, so dropping the request cannot unblock it back to running.
+    if (task.status === "failed" || task.status === "killed") {
+      this.dropPendingRequestsForAgent(session, task.taskId);
+    }
+  }
+
+  /** Fold the transcript's task notifications into the remembered list.
+   *
+   *  This is the CLI's own completion report, and the only source that carries
+   *  a finished agent's summary and usage. The watcher re-reads the same tail
+   *  on every write, so the per-task `at` watermark is what keeps a repeated
+   *  notice from re-completing a row that has since resumed. A notice older
+   *  than the latest user message belongs to a cleared turn and is ignored;
+   *  that keeps a server restart (which loses the in-memory watermark) from
+   *  resurrecting a finished row from the transcript tail. */
+  private applyTaskNotifications(session: Session, sessionId: string, notifications: TaskNotification[], lastUserTurnAt?: number): void {
+    for (const note of notifications) {
+      // The notice is proof the agent existed, even when it is too old to
+      // apply: it clears Phase 2's launch-never-started expectation.
+      session.harnessProcess?.noteAgentEvidence?.(note.taskId);
+      // An undated notice (at 0) is not evidence it predates the turn.
+      if (lastUserTurnAt !== undefined && lastUserTurnAt > 0 && note.at > 0 && note.at < lastUserTurnAt) continue;
+      const appliedAt = session.taskNotificationAt.get(note.taskId);
+      if (appliedAt !== undefined && note.at <= appliedAt) continue;
+      session.taskNotificationAt.set(note.taskId, note.at);
+      logDiag(sessionId, "task:notification", {
+        taskId: note.taskId,
+        status: note.status,
+        tokens: note.tokens,
+        toolUses: note.toolUses,
+        durationMs: note.durationMs,
+      });
+
+      const existing = session.backgroundTasks.find(
+        (t) => t.taskId === note.taskId || t.taskId === note.toolUseId || t.toolUseId === note.taskId || t.toolUseId === note.toolUseId,
+      );
+      // A notice with no <tool-use-id> falls back to the task id; it must not
+      // throw away the launching tool use id an earlier notice supplied.
+      const noticeToolUseId = note.toolUseId === note.taskId && existing ? existing.toolUseId : note.toolUseId;
+      const task: BackgroundTask = {
+        taskId: existing?.taskId ?? note.taskId,
+        // The notification names the launching Agent tool use, which is the id
+        // the transcript's tool use joins on; keep it so a page can fold the
+        // row into the card instead of listing the agent twice.
+        toolUseId: noticeToolUseId,
+        status: note.status,
+        title: existing?.title ?? "Agent",
+        description: existing?.description || note.summary || "Agent",
+        activity: existing?.activity,
+        summary: note.summary ?? existing?.summary,
+        startedAt: existing?.startedAt,
+        lastActivityAt: existing?.lastActivityAt,
+        tokens: note.tokens ?? existing?.tokens,
+        toolUses: note.toolUses ?? existing?.toolUses,
+        durationMs: note.durationMs ?? existing?.durationMs,
+      };
+      const changed =
+        !existing ||
+        existing.toolUseId !== task.toolUseId ||
+        existing.status !== task.status ||
+        existing.title !== task.title ||
+        existing.description !== task.description ||
+        existing.summary !== task.summary ||
+        existing.tokens !== task.tokens ||
+        existing.toolUses !== task.toolUses ||
+        existing.durationMs !== task.durationMs;
+      const dead = note.status === "failed" || note.status === "killed";
+      if (existing) {
+        if (!changed) {
+          if (dead) this.dropPendingRequestsForAgent(session, task.taskId);
+          continue;
+        }
+        session.backgroundTasks = session.backgroundTasks.map((t) => (t === existing ? task : t));
+      } else {
+        session.backgroundTasks.push(task);
+      }
+      session.emitter.emit("event", sessionId, {
+        type: "task_update",
+        taskInfo: {
+          taskId: task.taskId,
+          toolUseId: task.toolUseId,
+          status: task.status,
+          title: task.title,
+          description: task.description,
+          ...(task.activity !== undefined ? { activity: task.activity } : {}),
+          ...(task.summary !== undefined ? { summary: task.summary } : {}),
+          ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+          ...(task.lastActivityAt !== undefined ? { lastActivityAt: task.lastActivityAt } : {}),
+          ...(task.tokens !== undefined ? { tokens: task.tokens } : {}),
+          ...(task.toolUses !== undefined ? { toolUses: task.toolUses } : {}),
+          ...(task.durationMs !== undefined ? { durationMs: task.durationMs } : {}),
+        },
+      });
+      // A dead child's request can no longer be answered.
+      if (dead) this.dropPendingRequestsForAgent(session, task.taskId);
+    }
+    session.backgroundTasks = capBackgroundTasks(session.backgroundTasks);
+    // LRU by `at`, like the other task collections, so a long-lived session
+    // cannot grow the watermark without bound.
+    if (session.taskNotificationAt.size > TASK_NOTIFICATION_CAP) {
+      const oldest = [...session.taskNotificationAt.entries()].sort((a, b) => a[1] - b[1]);
+      for (const [id] of oldest.slice(0, session.taskNotificationAt.size - TASK_NOTIFICATION_CAP)) {
+        session.taskNotificationAt.delete(id);
+      }
+    }
+  }
+
+  /**
+   * Apply the transcript's newest `system/agents_killed` marker.
+   *
+   * The first read after a spawn is the baseline: a marker already in the tail
+   * belongs to an earlier process, and the agents this one has started must
+   * not be killed by it. A genuinely newer marker means every agent running at
+   * that moment is gone.
+   */
+  private applyAgentsKilled(session: Session, sessionId: string, agentsKilledAt: number | undefined): void {
+    if (session.agentsKilledBaselinePending) {
+      session.agentsKilledBaselinePending = false;
+      session.agentsKilledAt = agentsKilledAt;
+      return;
+    }
+    if (agentsKilledAt === undefined) return;
+    if (session.agentsKilledAt !== undefined && agentsKilledAt <= session.agentsKilledAt) return;
+    this.markAgentsKilled(session, sessionId, agentsKilledAt);
+  }
+
+  /**
+   * Every background agent was killed. CLI 2.1.326's marker names no ids, so
+   * the runtime's running set is the only list: mark those rows killed, drop
+   * their requests, clear the runtime's set and tell every page. The runtime's
+   * own `__agents::0` report takes the sidebar count to zero.
+   */
+  private markAgentsKilled(session: Session, sessionId: string, at: number): void {
+    session.agentsKilledAt = at;
+    const running = session.harnessProcess?.getRunningTaskIds?.() ?? [];
+    logDiag(sessionId, "task:agents-killed", { at, running: running.length });
+    // The runtime's set and any launch expectation go even when it lists
+    // nothing: an expectation armed for an agent this kill cancelled must not
+    // fail a spurious row when its window closes. Clearing an already-empty
+    // set is a no-op.
+    session.harnessProcess?.markAgentsKilled?.();
+    if (running.length === 0) return;
+    const ids = new Set(running);
+    let changed = false;
+    session.backgroundTasks = session.backgroundTasks.map((task) => {
+      if (!ids.has(task.taskId) && !ids.has(task.toolUseId)) return task;
+      // A row that already finished has an outcome; the marker cannot improve
+      // it and must not overwrite it.
+      if (isTerminalTaskStatus(task.status)) return task;
+      changed = true;
+      return { ...task, status: "killed", activity: undefined };
+    });
+    if (changed) session.emitter.emit("event", sessionId, { type: "task_sync", tasks: [...session.backgroundTasks] });
+    for (const agentId of ids) this.dropPendingRequestsForAgent(session, agentId);
+  }
+
+  /** A real user turn closes the previous one: finished rows clear. Engine
+   *  nudges and queue flushes do not come through here. */
+  private clearFinishedTasks(session: Session, sessionId: string): void {
+    const finished = session.backgroundTasks.filter((t) => isTerminalTaskStatus(t.status));
+    if (finished.length === 0) return;
+    session.backgroundTasks = session.backgroundTasks.filter((t) => !isTerminalTaskStatus(t.status));
+    session.emitter.emit("event", sessionId, {
+      type: "task_sync",
+      tasks: [...session.backgroundTasks],
+      clearFinished: true,
+    });
   }
 
   getInitData(sessionId: string): InitData | undefined {
@@ -1962,7 +2662,16 @@ export class SessionManager {
       const handle = session.harnessProcess;
       session.harnessProcess = null;
       handle.kill("session_reset");
+      // The exit cleanup skips a process killed here, so clear its status now.
+      this.clearProgramStatus(session, session.info.id);
     }
+    // The exit cleanup skips a process killed here, so the TUI button's state
+    // is cleared here too.
+    this.setProcessAlive(session, session.info.id, false);
+    // The process and every hook bridge it held are gone, so a request it was
+    // waiting on can no longer be answered. A child's request can now be
+    // pending while the session is idle, so this is not only a mid-turn case.
+    this.dropAllPendingRequests(session, session.info.id);
     // The exit handler skips a process killed here, so the mode it reported is
     // forgotten now. Otherwise the page would show it until the next process
     // reports, and a mode change that respawns would read as a mismatch.
@@ -2019,13 +2728,41 @@ export class SessionManager {
   private notifyAgentsChanged(session: Session, sessionId: string, count: number): void {
     if (session.info.agentCount === count) return;
     session.info.agentCount = count;
+    this.touchSession(session);
     session.emitter.emit("agents", sessionId, count);
+  }
+
+  /** Store a `__program_status::<json>` snapshot from the PTY runtime and tell
+   *  every open page, deduped so a repeated report is not re-sent. */
+  private applyProgramStatus(session: Session, sessionId: string, json: string): void {
+    let parsed: { root?: ProgramStatusSnapshot["root"]; children?: ProgramStatusSnapshot["children"] };
+    try {
+      parsed = JSON.parse(json);
+    } catch {
+      logDiag(sessionId, "sm:program-status-bad-json", { length: json.length });
+      return;
+    }
+    const snapshot: ProgramStatusSnapshot = {
+      root: parsed?.root ?? null,
+      children: Array.isArray(parsed?.children) ? parsed.children : [],
+    };
+    if (JSON.stringify(session.programStatus ?? null) === JSON.stringify(snapshot)) return;
+    session.programStatus = snapshot;
+    session.emitter.emit("program_status", sessionId, snapshot);
+  }
+
+  /** The PTY is gone, so its status is too. Emits the empty snapshot a client
+   *  needs to clear a blocked dot. */
+  private clearProgramStatus(session: Session, sessionId: string): void {
+    session.programStatus = undefined;
+    session.emitter.emit("program_status", sessionId, emptyProgramStatus());
   }
 
   private notifyPendingChanged(session: Session, sessionId: string): void {
     const count = session.pendingRequests.size;
     if (session.info.pendingRequestCount === count) return;
     session.info.pendingRequestCount = count;
+    this.touchSession(session);
     session.emitter.emit("pending", sessionId, count);
   }
 
@@ -2057,6 +2794,10 @@ export class SessionManager {
       }
       if (sysMsg.startsWith("__agents::")) {
         this.notifyAgentsChanged(session, sessionId, Number(sysMsg.slice("__agents::".length)) || 0);
+        continue;
+      }
+      if (sysMsg.startsWith("__program_status::")) {
+        this.applyProgramStatus(session, sessionId, sysMsg.slice("__program_status::".length));
         continue;
       }
       if (sysMsg.startsWith(REQUEST_SETTLED)) {
@@ -2228,8 +2969,9 @@ export class SessionManager {
         this.respondToPermission(sessionId, pa.requestId, true, pa.rawToolInput, undefined, undefined, "bypass");
         bypassedRequestIds.add(pa.requestId);
       } else {
-        const planPath = pa.toolName === "ExitPlanMode" ? findLatestPlanFile() : undefined;
+        const plan = pa.toolName === "ExitPlanMode" ? planFromRequest(pa.rawToolInput) : {};
         const reqType = pa.toolName === "AskUserQuestion" ? "question" : "permission";
+        const agent = requestAgentOf(pa);
         session.pendingRequests.set(pa.requestId, {
           type: reqType,
           requestId: pa.requestId,
@@ -2237,16 +2979,23 @@ export class SessionManager {
           toolInput: pa.toolInput || "",
           rawToolInput: pa.rawToolInput,
           permissionSuggestions: pa.permissionSuggestions,
-          planFilePath: planPath,
-          planContent: planPath ? readPlanFile(planPath) : undefined,
+          planFilePath: plan.planFilePath,
+          planContent: plan.planContent,
+          planVersion: rememberSessionPlan(sessionId, pa.requestId, plan),
+          ...(agent ? { agent, blockedKind: reqType } : {}),
         });
         this.notifyPendingChanged(session, sessionId);
+        // A child that raised the request is blocked on it: its row says so
+        // while the card is up, so the Background Tasks list and the card
+        // agree about who is waiting.
+        if (agent) this.blockAgentTask(session, sessionId, agent, reqType);
         // Everything above this point answered itself, so a request arriving
         // here is one the user actually has to deal with.
         notifySessionEvent(this.notifyContext(session, sessionId), reqType, {
           requestId: pa.requestId,
           toolName: pa.toolName,
           input: pa.toolInput || "",
+          ...(agent ? { agent } : {}),
         });
       }
     }
@@ -2288,15 +3037,17 @@ export class SessionManager {
         session.info.status = "idle";
         session.emitter.emit("status", sessionId, "idle");
       }
-      // A permission or AskUserQuestion ask blocks the turn from completing
-      // until it's resolved one way or another, so any pendingRequests entry
-      // still here once the turn produces a message_done is provably stale:
-      // either the user answered (which already clears it via
-      // respondToPermission) or the CLI's own internal fallback resolved it
-      // without ever telling cockpit. This is the only place that catches
-      // the second case, otherwise it orphans the sidebar's pending indicator.
+      // A permission or AskUserQuestion ask blocks the parent's turn from
+      // completing until it's resolved one way or another, so a parent's own
+      // pendingRequests entry still here once the turn produces a message_done
+      // is provably stale: either the user answered (which already clears it
+      // via respondToPermission) or the CLI's own internal fallback resolved it
+      // without ever telling cockpit. This is the only place that catches the
+      // second case, otherwise it orphans the sidebar's pending indicator. A
+      // child's request is not the parent's: the child keeps waiting after the
+      // parent's turn ends, so it stays until it is answered or settled.
       if (session.pendingRequests.size > 0) {
-        this.dropAllPendingRequests(session, sessionId);
+        this.dropParentPendingRequests(session, sessionId);
       }
     }
 
@@ -2307,6 +3058,7 @@ export class SessionManager {
       console.log(`[sm] turn ended, CLI taking up a queued message for ${sessionId.slice(0, 8)}; staying running`);
     } else if (result.statusChange === "idle") {
       session.info.status = "idle";
+      this.touchSession(session);
       // JOB-DEBUG: every idle emission with why + state, to catch a spurious idle
       // tearing down a job run mid-turn (this is what the scheduler ends a run on).
       const lastEmitEv = result.emit[result.emit.length - 1];
@@ -2341,6 +3093,20 @@ export class SessionManager {
 
   private emitInfoUpdated(session: Session, sessionId: string): void {
     session.emitter.emit("info_updated", sessionId, { ...session.info });
+  }
+
+  /** Mark activity on the hibernation clock. Anything the user or the CLI did
+   *  restarts the idle window. */
+  private touchSession(session: Session): void {
+    session.lastActivityAt = Date.now();
+  }
+
+  /** Keep the TUI button's enabled state in step with the process, without
+   *  re-sending info that did not change. */
+  private setProcessAlive(session: Session, sessionId: string, alive: boolean): void {
+    if (!!session.info.processAlive === alive) return;
+    session.info.processAlive = alive;
+    this.emitInfoUpdated(session, sessionId);
   }
 
   onSystem(id: string, listener: (text: string) => void): (() => void) | null {
@@ -2387,6 +3153,9 @@ export class SessionManager {
         session.queuedMessages.length = 0;
         session.queuePaused = false;
         session.info.status = "idle";
+        // A conversation reset is a user turn: the previous conversation's
+        // finished rows go with it, on every open page.
+        this.clearFinishedTasks(session, sessionId);
         session.emitter.emit("clear", sessionId);
         session.emitter.emit("status", sessionId, "idle");
         setSessionPrefs(sessionId, {
@@ -2589,6 +3358,16 @@ Additional Cockpit rules beyond the CLI's defaults:
       logDiag(sessionId, "send:no-session");
       return false;
     }
+    // A sleeping session wakes on the message; the spawn below carries the
+    // text, so CK-121's continuation prompt is not involved.
+    if (session.sleeping) this.wakeSession(session, sessionId);
+    // A new message supersedes a turn the user stopped: clear the persisted
+    // flag so a later restart does not try to continue the old turn.
+    if (session.manualStop) {
+      session.manualStop = false;
+      setSessionPrefs(sessionId, { manualStop: false });
+    }
+    this.touchSession(session);
     // A prompt just went in; the cross-session suggestion list must be rebuilt
     // for the next session that connects rather than served from before it.
     invalidateGlobalPromptHistory();
@@ -2613,6 +3392,12 @@ Additional Cockpit rules beyond the CLI's defaults:
         this.emitSystem(session, sessionId, "__compact::start");
       }
     }
+
+    // A message a person sent from a page opens a real turn: rows the last
+    // turn finished are no longer the current picture. Only this path passes
+    // userTurn, so an engine's continuation or a queue flush cannot erase a
+    // run's failed row.
+    if (opts?.userTurn) this.clearFinishedTasks(session, sessionId);
 
     // If the message would likely overflow the context window, compact first
     // and queue the message for delivery after compaction finishes.
@@ -2743,6 +3528,24 @@ Additional Cockpit rules beyond the CLI's defaults:
     return true;
   }
 
+  /** Put text into the CLI's own queue while it works. Resolves true only when the
+   *  CLI holds it. Nothing is queued in cockpit and nothing is sent when it does not. */
+  async sendDuringTurn(sessionId: string, text: string): Promise<boolean> {
+    const session = this.sessions.get(sessionId);
+    if (session?.info.status !== "running") return false;
+    const proc = session.harnessProcess;
+    if (!proc?.sendMidTurnMessage || !proc.isAlive || !proc.canTakeMidTurnMessage?.()) return false;
+    if (session.compacting || session.pendingRequests.size > 0 || session.queuedMessages.some((m) => !m.afterTurn)) return false;
+    if (text.trim().startsWith("/")) return false;
+    logDiag(sessionId, "send:during-turn", { textLen: text.length });
+    if (!(await proc.sendMidTurnMessage(text))) return false;
+    // The confirm can take seconds: the session may be gone or the turn over.
+    if (this.sessions.get(sessionId) !== session || !session.harnessProcess?.isAlive) return false;
+    if (session.info.status !== "running" && !session.harnessProcess.holdsMidTurnMessages?.()) return false;
+    session.emitter.emit("queued", sessionId, session.queuedMessages.length, text, true);
+    return true;
+  }
+
   private log(sessionId: string, msg: string): void {
     if (!isDebugEnabled()) return;
     const ts = new Date().toISOString().slice(11, 23);
@@ -2758,7 +3561,8 @@ Additional Cockpit rules beyond the CLI's defaults:
     // async start() resolves for pty), so a second ensureProcess (a WS
     // reconnect, or a startup race) would otherwise spawn a duplicate CLI for
     // the same session — two processes racing on the same --session-id.
-    if (!session || session.harnessProcess?.isAlive || session.spawning) return;
+    if (!session || session.sleeping) return;
+    if (session.harnessProcess?.isAlive || session.spawning) return;
     this.spawnProcess(session, sessionId);
   }
 
@@ -2790,9 +3594,29 @@ Additional Cockpit rules beyond the CLI's defaults:
     text?: string,
     images?: ImageAttachment[],
     documents?: DocumentAttachment[],
+    opts?: { waking?: boolean },
   ): void {
     const willResume = transcriptExists(session.cliSessionId, session.info.cwd);
     this.log(sessionId, `spawning CLI process (resume=${willResume}, model=${session.info.model || "sonnet"}, runtime=${session.runtime})`);
+
+    // A restored session whose last turn a restart cut short is sent the
+    // continuation prompt as its first message, which is what makes the CLI
+    // repair the orphaned tool call itself. A session that merely ended with
+    // background work pending is spawned idle: the pending result is collected
+    // by the user's next message (or a workflow's continuation prompt).
+    let initialText = text;
+    let continuing = false;
+    if (
+      !text &&
+      !opts?.waking &&
+      !session.manualStop &&
+      willResume &&
+      turnState(session.cliSessionId, session.info.cwd) === "interrupted"
+    ) {
+      initialText = CONTINUATION_PROMPT;
+      continuing = true;
+      this.log(sessionId, "restored session was mid-turn: continuing it");
+    }
 
     const resolved = resolveProviderModel(session.info.model ?? "sonnet");
 
@@ -2829,6 +3653,18 @@ Additional Cockpit rules beyond the CLI's defaults:
       session.info.contextSize === "1m" && !allowSonnet1m && modelOneMRequiresCredits(baseCliModel)
         ? "200k"
         : (session.info.contextSize ?? DEFAULT_CONTEXT_SIZE);
+    // The CLI's "auto" auto-compact tuning sits below the model's window (400k
+    // for Opus 5.5 even at 1M), so a 1M session compacted at 36% while
+    // cockpit's gauge showed the full window. Align the CLI with the window
+    // cockpit resolved, within the CLI's accepted 100k–1M range.
+    const autoCompactWindow = (() => {
+      const window = resolved?.model.contextSizes?.includes(effectiveContextSize)
+        ? contextSizeToWindow(effectiveContextSize)
+        : resolved?.model.contextLength && resolved.model.contextLength > 0
+          ? resolved.model.contextLength
+          : contextSizeToWindow(effectiveContextSize);
+      return window >= 100_000 && window <= 1_000_000 ? window : undefined;
+    })();
     this.log(
       sessionId,
       `spawn: info.model=${session.info.model}, resolved=${resolved ? `${resolved.provider.id}:${resolved.model.modelId}` : "null"}, cliModel=${cliModel}`,
@@ -2865,6 +3701,10 @@ Additional Cockpit rules beyond the CLI's defaults:
       // Kick a background catalog resync when the cache is older than a day.
       if (resolved.provider.id === OPENROUTER_PROVIDER_ID) ensureCatalogFresh();
     }
+    // The CLI's ToolSearch hands back Anthropic tool_reference blocks, which
+    // only Anthropic's API turns into schemas. Every other provider gets the
+    // proxy's "cannot be sent to this model" note instead, so inline the tools.
+    if (resolved) providerEnvVars = { ...providerEnvVars, ...toolSearchEnv(resolved.provider.id) };
 
     let appendSystemPrompt: string | undefined;
     let mcpConfigPath: string | undefined;
@@ -2889,6 +3729,8 @@ Additional Cockpit rules beyond the CLI's defaults:
         registerAuthToken(token);
       } else if (session.runContext) {
         registerRunContext(token, session.runContext);
+      } else if (session.workflowContext) {
+        registerWorkflowRunContext(token, { ...session.workflowContext, sessionId });
       } else {
         registerSessionContext(token, sessionId, session.info.name);
       }
@@ -2914,7 +3756,7 @@ Additional Cockpit rules beyond the CLI's defaults:
       cliSessionId: session.cliSessionId,
       willResume,
       model: cliModel ?? undefined,
-      providerEnvVars,
+      providerEnvVars: session.runEnv ? { ...providerEnvVars, ...session.runEnv } : providerEnvVars,
       // The session's own model, not the CLI's (which is the bare id): the
       // provider that answers for it decides whether auto mode's classifier
       // exists at all for this session.
@@ -2922,6 +3764,7 @@ Additional Cockpit rules beyond the CLI's defaults:
       providerId: this.slotProviderId(session.info.model),
       subagentModel,
       contextSize: effectiveContextSize,
+      autoCompactWindow,
       thinkingLevel: session.thinkingLevel,
       supportsEffort: this.modelEffortLevels(session.info.model).length > 0,
       planMode: session.planMode,
@@ -2941,7 +3784,7 @@ Additional Cockpit rules beyond the CLI's defaults:
       modelSlots: session.modelSlots,
       appendSystemPrompt,
       mcpConfigPath,
-      text,
+      text: initialText,
       images,
       documents,
       reminderText: reminder,
@@ -2952,12 +3795,20 @@ Additional Cockpit rules beyond the CLI's defaults:
 
     let handle: HarnessProcess;
     session.spawning = true;
+    // The TUI button is enabled only once the process can actually be
+    // attached; a spawn in progress is not attachable yet.
+    this.setProcessAlive(session, sessionId, false);
+    // The transcript's newest agents_killed marker predates this process. The
+    // watcher's first read establishes it as the baseline rather than killing
+    // an agent this spawn starts.
+    session.agentsKilledBaselinePending = true;
     try {
       handle = adapter.spawn(config);
     } catch (err) {
       session.spawning = false;
       const msg = err instanceof Error ? err.message : String(err);
       this.log(sessionId, `spawn failed: ${msg}`);
+      this.setProcessAlive(session, sessionId, false);
       session.info.status = "idle";
       session.emitter.emit("status", sessionId, "idle");
       session.emitter.emit("error", sessionId, msg);
@@ -2972,12 +3823,23 @@ Additional Cockpit rules beyond the CLI's defaults:
       .then(() => {
         session.spawning = false;
         this.log(sessionId, "CLI ready");
+        // A handle killed while it was starting is not the session's process
+        // any more, and must not report the replacement alive. Attachable only
+        // now the PTY exists.
+        if (session.harnessProcess !== handle) return;
+        this.setProcessAlive(session, sessionId, true);
+        // A Claude TUI tab attached to the old process moves to this one.
+        session.emitter.emit("spawn", sessionId);
+        if (continuing) this.emitSystem(session, sessionId, "Cockpit restarted; continuing the unfinished turn.");
       })
       .catch((err: unknown) => {
         session.spawning = false;
         const msg = err instanceof Error ? err.message : String(err);
         this.log(sessionId, `runtime start failed: ${msg}`);
-        if (session.harnessProcess === handle) session.harnessProcess = null;
+        if (session.harnessProcess === handle) {
+          session.harnessProcess = null;
+          this.setProcessAlive(session, sessionId, false);
+        }
         // A workspace the CLI will not open is the one spawn failure the user
         // can fix from here, so it goes out as its own signal and the client
         // offers the grant. Everything else is just an error.
@@ -3017,6 +3879,7 @@ Additional Cockpit rules beyond the CLI's defaults:
         }
       },
       onParsedEvents: (events) => {
+        this.refreshStaleMcpTools(sessionId, events);
         const result = processEvents(events, streamState, { planMode: session.planMode, compacting: session.compacting });
         this.applyProcessedResult(session, sessionId, result);
       },
@@ -3037,6 +3900,29 @@ Additional Cockpit rules beyond the CLI's defaults:
         session.harnessProcess = null;
         session.spawning = false;
         session.streamingSnapshot = null;
+        // Nothing can be attached to a process that is gone.
+        this.setProcessAlive(session, sessionId, false);
+        // The process's background work died with it, and the runtime clears
+        // its own set without an event (a late exit must not zero a newer
+        // process's count). This guarded callback is the safe place to drop
+        // the sidebar's count, so an idle session stops pulsing.
+        this.notifyAgentsChanged(session, sessionId, 0);
+        // The process and every hook bridge it held are gone, so a request it
+        // was waiting on can no longer be answered. Dropping it also returns a
+        // blocked child's row to running for the dead-work cleanup below.
+        this.dropAllPendingRequests(session, sessionId);
+        // An agent's row that was still running died with the process. Terminal
+        // rows keep their outcome (and summary) until the next user turn, but a
+        // spinner for work that no longer exists would stay until the next
+        // Stop sync. Say so now, on every open page.
+        const liveTasks = session.backgroundTasks.filter((t) => t.status !== "running");
+        if (liveTasks.length !== session.backgroundTasks.length) {
+          session.backgroundTasks = capBackgroundTasks(liveTasks);
+          session.emitter.emit("event", sessionId, { type: "task_sync", tasks: [...session.backgroundTasks] });
+        }
+        // The process's status died with it; say so, or a dead session keeps
+        // showing the blocked dot it had a moment before the exit.
+        this.clearProgramStatus(session, sessionId);
         // Whatever mode that process ran in, it is gone: until the next one
         // reports, the page shows the requested mode rather than a stale one.
         if (session.cliPermissionMode !== undefined) {
@@ -3045,6 +3931,7 @@ Additional Cockpit rules beyond the CLI's defaults:
         }
         logDiag(sessionId, "idle:harness-exit", { code, signal: signal ?? null, flushedOnMessageDone: streamState.flushedOnMessageDone });
         session.info.status = "idle";
+        this.touchSession(session);
         session.emitter.emit("status", sessionId, "idle");
 
         if (session.compacting) {
@@ -3070,7 +3957,9 @@ Additional Cockpit rules beyond the CLI's defaults:
         // EnterWorktree moves the CLI into a git worktree. The session keeps
         // its original cwd as who it is; the worktree is where its files and
         // diffs are now, and the UI points at it until the CLI comes back.
-        const worktreeCwd = cwd === session.info.cwd ? undefined : cwd;
+        // A cwd inside the original checkout is a tool's directory, not a
+        // worktree, and must not retag the session.
+        const worktreeCwd = isWorktreeCwd(session.info.cwd, cwd) ? cwd : undefined;
         if (worktreeCwd === session.info.worktreeCwd) return;
         this.log(sessionId, `cwd changed: ${cwd}`);
         if (worktreeCwd) session.info.worktreeCwd = worktreeCwd;
@@ -3082,7 +3971,21 @@ Additional Cockpit rules beyond the CLI's defaults:
         setSessionPrefs(sessionId, { worktreeCwd: worktreeCwd ?? null });
         session.emitter.emit("info_updated", sessionId, { ...session.info });
       },
-      onTranscriptUpdate: (messages, lastUsage) => {
+      onTranscriptUpdate: (messages, lastUsage, taskNotifications, agentsKilledAt) => {
+        // The CLI's own completion reports. Applied before the message dedupe:
+        // a notification can be the only new line in a write. A notice older
+        // than the latest user message belongs to a cleared turn.
+        let lastUserTurnAt: number | undefined;
+        for (let i = messages.length - 1; i >= 0; i--) {
+          if (messages[i].role === "user" && !messages[i].isCompactSummary) {
+            lastUserTurnAt = messages[i].timestamp;
+            break;
+          }
+        }
+        this.applyTaskNotifications(session, sessionId, taskNotifications ?? [], lastUserTurnAt);
+        // The CLI's "all agents stopped" marker: the first read is the
+        // baseline, a newer one kills what is running.
+        this.applyAgentsKilled(session, sessionId, agentsKilledAt);
         // The watcher reports every write to the file, and most of the CLI's
         // writes are records the chat never shows (each API request and its
         // blobs). Each update is the whole tail, tens to hundreds of KB, so a

@@ -29,6 +29,18 @@ describe("providers", () => {
     expect(anthropic!.models.length).toBeGreaterThan(0);
   });
 
+  it("keeps tool search for providers whose wire can expand a reference", async () => {
+    const { toolSearchEnv } = await import("@/server/providers");
+    for (const id of ["anthropic", "zen", "zen-go", "groq", "gemini", "nvidia"]) {
+      expect(toolSearchEnv(id), id).toEqual({});
+    }
+    // The anthropic passthrough providers, CommandCode's relayed models and
+    // custom endpoints cannot expand a tool_reference, so they inline instead.
+    for (const id of ["deepseek", "openrouter", "commandcode", "custom"]) {
+      expect(toolSearchEnv(id), id).toEqual({ ENABLE_TOOL_SEARCH: "false" });
+    }
+  });
+
   // CommandCode shipped with a sync, a connect route and a proxy entry but no
   // line in the providers list, so the settings page had no card for it and
   // there was no way to connect a key. Nothing asserted the list, so this is

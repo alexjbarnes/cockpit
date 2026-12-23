@@ -34,6 +34,18 @@ export function getIssueAttachmentsRoot(): string {
   return path.join(getCockpitDir(), "issue-attachments");
 }
 
+/** Root for pictures attached to inbox messages, one directory per message.
+ *  Serving is confined to this root. */
+export function getInboxAttachmentsRoot(): string {
+  return path.join(getCockpitDir(), "inbox-attachments");
+}
+
+/** Pictures and documents from chats, stored once by hash so the socket can
+ *  send a link instead of the bytes (attachment-links). */
+export function getChatAttachmentsRoot(): string {
+  return path.join(getCockpitDir(), "chat-attachments");
+}
+
 export function getClaudeDir(): string {
   return process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude");
 }

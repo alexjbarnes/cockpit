@@ -7,16 +7,7 @@ import type { ModelSlots, SandboxConfig, SessionPermissionMode } from "@/types";
 export type DiffStyle = "split" | "unified";
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
 export type TerminalTheme =
-  | "cockpit"
-  | "dark"
-  | "dracula"
-  | "catppuccin"
-  | "tokyoNight"
-  | "nord"
-  | "gruvbox"
-  | "solarized"
-  | "monokai"
-  | "oneDark";
+  "cockpit" | "dark" | "dracula" | "catppuccin" | "tokyoNight" | "nord" | "gruvbox" | "solarized" | "monokai" | "oneDark";
 
 export interface Settings {
   diffStyle: DiffStyle;
@@ -34,11 +25,17 @@ export interface Settings {
   reviewsEnabled: boolean;
   issuesEnabled: boolean;
   modalPagesEnabled: boolean;
+  workflowsEnabled: boolean;
+  workflowsPaused: boolean;
+  workflowMaxParallel: number;
+  planReviewAutoOpen: boolean;
   telemetryEnabled: boolean;
   allowSonnet1m: boolean;
   sessionAlerts: boolean;
   streamRuntimeEnabled: boolean;
   ignoredSessionFolders: string[];
+  hibernateIdleSessions: boolean;
+  hibernateIdleMinutes: number;
   terminalFontSize: number;
   terminalTheme: TerminalTheme;
   terminalScrollback: number;
@@ -60,11 +57,17 @@ const defaultSettings: Settings = {
   reviewsEnabled: true,
   issuesEnabled: false,
   modalPagesEnabled: true,
+  workflowsEnabled: false,
+  workflowsPaused: false,
+  workflowMaxParallel: 2,
+  planReviewAutoOpen: true,
   telemetryEnabled: false,
   allowSonnet1m: false,
   sessionAlerts: false,
   streamRuntimeEnabled: false,
   ignoredSessionFolders: [],
+  hibernateIdleSessions: true,
+  hibernateIdleMinutes: 30,
   terminalFontSize: 14,
   terminalTheme: "dark" as TerminalTheme,
   terminalScrollback: 1000,

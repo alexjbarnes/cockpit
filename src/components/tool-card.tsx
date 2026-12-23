@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useSettings } from "@/hooks/use-settings";
 import { agentIdFromOutput } from "@/lib/agent-tasks";
 import { agentFromTool } from "@/lib/agent-transcript";
+import { attachmentSrc } from "@/lib/attachment-src";
 import { shortPath } from "@/lib/path";
 import { cn } from "@/lib/utils";
 import type { ImageAttachment, ToolUse } from "@/types";
@@ -12,8 +13,8 @@ import { useAgentTranscripts } from "./agent-transcript-modal";
 import { useShell } from "./app-shell";
 import { CodeBlock, languageFromPath, prehighlight } from "./code-block";
 import { DiffViewer } from "./diff-viewer";
+import { ImageLightbox } from "./image-lightbox";
 import { PlanViewModal } from "./plan-view-modal";
-import { Dialog, DialogContent } from "./ui/dialog";
 
 function parseInput(input: string): Record<string, unknown> {
   if (!input) return {};
@@ -440,7 +441,7 @@ function ToolImages({ images }: { images: ImageAttachment[] }) {
     <>
       <div className="flex gap-2 flex-wrap">
         {images.map((img, i) => {
-          const src = `data:${img.mediaType};base64,${img.data}`;
+          const src = attachmentSrc(img);
           return (
             <img
               key={i}
@@ -456,11 +457,7 @@ function ToolImages({ images }: { images: ImageAttachment[] }) {
           );
         })}
       </div>
-      <Dialog open={preview !== null} onOpenChange={(open) => !open && setPreview(null)}>
-        <DialogContent className="max-h-[80vh] overflow-auto" onClose={() => setPreview(null)}>
-          {preview && <img src={preview} className="w-full rounded object-contain" alt="" />}
-        </DialogContent>
-      </Dialog>
+      {preview !== null && <ImageLightbox src={preview} alt="" onClose={() => setPreview(null)} />}
     </>
   );
 }

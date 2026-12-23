@@ -22,6 +22,7 @@ import {
   FormatProxy,
   openAIToAnthropicResponse,
   StreamTranslator,
+  upstreamSilenceFor,
 } from "@/server/format-proxy";
 
 describe("anthropicToOpenAIRequest", () => {
@@ -45,6 +46,28 @@ describe("anthropicToOpenAIRequest", () => {
     expect(out.stream).toBe(true);
     expect(out.stream_options).toEqual({ include_usage: true });
     expect(out.max_tokens).toBe(300);
+  });
+
+  it("turns a mid-conversation system message into user context", () => {
+    // Claude Code's SDK wire carries system reminders as role "system" in the
+    // messages array. OpenAI-style providers accept one leading system message
+    // only; NVIDIA answers any later one with 400 "Invalid request", which is
+    // what broke every request after the first turn of a Mistral session.
+    const out = anthropicToOpenAIRequest({
+      model: "m",
+      system: "You are terse.",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "system", content: "<system-reminder>today</system-reminder>" },
+        { role: "user", content: "there" },
+      ],
+    });
+    expect(out.messages).toEqual([
+      { role: "system", content: "You are terse." },
+      { role: "user", content: "hi" },
+      { role: "user", content: "<system-reminder>today</system-reminder>" },
+      { role: "user", content: "there" },
+    ]);
   });
 
   it("maps assistant tool_use and user tool_result into tool_calls / tool messages", () => {
@@ -167,6 +190,77 @@ describe("anthropicToOpenAIRequest", () => {
         { type: "image_url", image_url: { url: "data:image/jpeg;base64,CCCC" } },
       ],
     });
+  });
+
+  it("turns a deferred ToolSearch reference into a loaded-tool note", () => {
+    const out = anthropicToOpenAIRequest({
+      model: "m",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_1", name: "ToolSearch", input: { query: "select:Monitor" } }],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_1",
+              content: [{ type: "tool_reference", tool_name: "Monitor" }],
+            },
+          ],
+        },
+      ],
+      tools: [
+        { name: "ToolSearch", description: "search", input_schema: { type: "object" } },
+        { name: "Monitor", description: "watch", input_schema: { type: "object" }, defer_loading: true },
+        { name: "DeferredToolPlaceholder", description: "placeholder", input_schema: { type: "object" }, defer_loading: true },
+      ],
+    });
+
+    const msgs = out.messages as Array<Record<string, unknown>>;
+    expect(msgs[1]).toEqual({
+      role: "tool",
+      tool_call_id: "toolu_1",
+      content: "Loaded tool schema: Monitor. The tool is now callable.",
+    });
+    const tools = out.tools as Array<{ function: { name: string } }>;
+    expect(tools.map((t) => t.function.name)).toEqual(["ToolSearch", "Monitor"]);
+  });
+
+  it("carries an array-typed argument through as an array, even for a just-loaded tool", () => {
+    const out = anthropicToOpenAIRequest({
+      model: "m",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_flags",
+              name: "mcp__roasta_admin__set_roaster_flags",
+              input: { endpoints: ["https://a.example", "https://b.example"], dry_run: true },
+            },
+          ],
+        },
+      ],
+      tools: [
+        {
+          name: "mcp__roasta_admin__set_roaster_flags",
+          description: "flags",
+          input_schema: {
+            type: "object",
+            properties: { endpoints: { type: "array", items: { type: "string" } } },
+          },
+          defer_loading: true,
+        },
+      ],
+    });
+
+    const messages = out.messages as Array<{ tool_calls: Array<{ function: { arguments: string } }> }>;
+    const input = JSON.parse(messages[0].tool_calls[0].function.arguments) as { endpoints: unknown };
+    expect(input.endpoints).toEqual(["https://a.example", "https://b.example"]);
+    expect(Array.isArray(input.endpoints)).toBe(true);
   });
 
   it("keeps tool_choice none as none rather than allowing tools", () => {
@@ -1960,5 +2054,18 @@ describe("reasoning effort mapping", () => {
       anthropicToOpenAIRequest({ ...base, thinking: { type: "enabled", budget_tokens: 4000 } }, { effortLevels: ["bogus"] }),
     ).not.toHaveProperty("reasoning_effort");
     expect(anthropicToOpenAIRequest(base, { effortLevels: ["high"] })).not.toHaveProperty("reasoning_effort");
+  });
+});
+
+describe("upstreamSilenceFor", () => {
+  it("gives NVIDIA a longer stream silence budget than the default", () => {
+    // A Mistral Large 4 turn went silent for 2m 8s after its thinking block;
+    // the 2-minute default aborted it and the CLI called it a server error.
+    expect(upstreamSilenceFor("nvidia", 120_000)).toBe(300_000);
+  });
+
+  it("keeps the default for every other provider", () => {
+    expect(upstreamSilenceFor("openrouter", 120_000)).toBe(120_000);
+    expect(upstreamSilenceFor("zen-go", 80)).toBe(80);
   });
 });

@@ -1,27 +1,90 @@
 "use client";
 
-import { ArrowLeft, Loader2, MessageSquarePlus, Paperclip, Pencil, Trash2, X } from "lucide-react";
+import { ArrowLeft, ChevronRight, Loader2, MessageSquarePlus, Paperclip, Pencil, Trash2, X } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { usePageHeader } from "@/components/app-shell";
 import { CopyIssueKey } from "@/components/issues/copy-issue-key";
+import { IssuePlanSection } from "@/components/issues/issue-plan";
+import { IssueWorkflowSection } from "@/components/issues/issue-workflow";
+import { MarkdownImage } from "@/components/markdown-image";
 import { MarkdownRender } from "@/components/markdown-render";
+import { QuestionPrompt, QuestionResult } from "@/components/question-card";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useEmbedded } from "@/hooks/use-embedded";
 import { useSettings } from "@/hooks/use-settings";
-import { actorHref, actorLabel, describeActivityAction, issueReturnPath, resolveProjectStatuses, statusColor } from "@/lib/issue-display";
-import { pageModalMessage } from "@/lib/page-modal";
+import {
+  actorHref,
+  actorLabel,
+  commentsNewestFirst,
+  describeActivityAction,
+  issueReturnPath,
+  resolveProjectStatuses,
+  statusColor,
+} from "@/lib/issue-display";
+import { attachmentHref, isImagePath } from "@/lib/markdown-images";
+import { toggleTaskItem } from "@/lib/markdown-tasks";
+import { isModalPath, pageModalMessage } from "@/lib/page-modal";
 import { cn } from "@/lib/utils";
-import type { Issue, IssueActor, Project } from "@/types";
+import type { Issue, IssueActor, IssueAttachment, Project } from "@/types";
 
 const SELECT_CLASS = "rounded-md border bg-background px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
+/** What the attach picker offers; the upload route enforces the same list. */
+const ATTACHMENT_ACCEPT = ".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt";
 
 /** The actor's name, as a link to its session transcript or job page when it
  *  has one (session/job), plain text otherwise (user, assistant). */
+/** A card that folds away, for what is reference rather than reading: closed
+ *  until opened, with its count in the heading. `actions` sits beside the
+ *  toggle, so a control stays reachable while the card is shut. */
+function CollapsibleCard({
+  title,
+  count,
+  testId,
+  actions,
+  children,
+}: {
+  title: string;
+  count?: number;
+  testId?: string;
+  actions?: ReactNode;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Card data-testid={testId}>
+      <CardHeader className="pb-2">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            data-testid={testId ? `${testId}-toggle` : undefined}
+          >
+            {/* Nudged up so its centre lines up with the cap height of the
+                title rather than the middle of its line box, which sits lower
+                because of the descenders. */}
+            <ChevronRight
+              className={cn("h-4 w-4 shrink-0 -translate-y-0.5 text-muted-foreground transition-transform", open && "rotate-90")}
+            />
+            <CardTitle className="text-base">
+              {title}
+              {count !== undefined ? ` (${count})` : ""}
+            </CardTitle>
+          </button>
+          {actions}
+        </div>
+      </CardHeader>
+      {open && <CardContent>{children}</CardContent>}
+    </Card>
+  );
+}
+
 function ActorName({ actor, className }: { actor: IssueActor; className?: string }) {
   const href = actorHref(actor);
   const label = actorLabel(actor);
@@ -58,11 +121,12 @@ export default function IssueDetailPage() {
   const searchParams = useSearchParams();
   const backTo = issueReturnPath(searchParams.get("from"));
   const embedded = useEmbedded();
-  // Inside the page modal, back closes the modal and reveals whatever opened
-  // it (the session's issue list) rather than navigating the iframe to the
-  // session page.
+  // Inside the page modal, an issue opened over a session goes back by
+  // closing the modal, which reveals the session's own issue list: the frame
+  // cannot show a session. One opened from a page the modal does show (the
+  // Issues list, reached from the sidebar) goes back to that page inside it.
   const goBack = useCallback(() => {
-    if (embedded) {
+    if (embedded && !isModalPath(backTo.split("?")[0])) {
       window.parent.postMessage(pageModalMessage({ type: "close" }), window.location.origin);
       return;
     }
@@ -82,6 +146,8 @@ export default function IssueDetailPage() {
   const [issue, setIssue] = useState<Issue | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
+  // Counts loads of the issue, so the plan beside it is read again with each.
+  const [revision, setRevision] = useState(0);
   const [notFound, setNotFound] = useState(false);
 
   const [editing, setEditing] = useState(false);
@@ -102,6 +168,19 @@ export default function IssueDetailPage() {
 
   const [commentDraft, setCommentDraft] = useState("");
   const [savingComment, setSavingComment] = useState(false);
+  // Comments start open; this only remembers the ones the reader folded away.
+  const [collapsedComments, setCollapsedComments] = useState<Record<string, boolean>>({});
+  // A failed answer save remounts that question card (its retry count is part
+  // of its key), so the reader can try again rather than the card locking on
+  // its first failed submit.
+  const [answerErrors, setAnswerErrors] = useState<Record<string, string>>({});
+  const [answerAttempts, setAnswerAttempts] = useState<Record<string, number>>({});
+  const [answering, setAnswering] = useState<string | null>(null);
+
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
+  const commentRef = useRef<HTMLTextAreaElement>(null);
 
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -117,11 +196,26 @@ export default function IssueDetailPage() {
     }
     const data = await res.json();
     setIssue(data.issue);
+    setRevision((n) => n + 1);
     setLoading(false);
   }, [key]);
 
   useEffect(() => {
     fetchIssue();
+  }, [fetchIssue]);
+
+  // An agent may have written a plan, commented or moved the issue while this
+  // page sat in the background; coming back to it shows what is there now.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") fetchIssue();
+    };
+    window.addEventListener("focus", onVisible);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", onVisible);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [fetchIssue]);
 
   useEffect(() => {
@@ -158,14 +252,36 @@ export default function IssueDetailPage() {
     setSavingDetails(false);
   }
 
-  async function changeStatus(status: string) {
-    if (!issue || status === issue.status) return;
+  /** Tick or untick a task in the rendered description, saving the markdown
+   *  immediately. The optimistic value is what the next click reads, so rapid
+   *  toggles accumulate instead of overwriting each other; a failed save puts
+   *  back the text only if no later toggle has replaced it. */
+  async function toggleDescriptionTask(index: number, checked: boolean) {
+    if (!issue) return;
+    const next = toggleTaskItem(issue.description, index, checked);
+    if (next === issue.description) return;
+    const previous = issue.description;
+    setDetailsError(null);
+    setIssue({ ...issue, description: next });
+    const result = await patchIssue(issue.key, { description: next });
+    if (!result.ok) {
+      setIssue((current) => (current && current.description === next ? { ...current, description: previous } : current));
+      setDetailsError(result.error);
+      return;
+    }
+    setIssue((current) => (current && current.description === next ? result.issue : current));
+  }
+
+  /** True when the move was saved. */
+  async function changeStatus(status: string): Promise<boolean> {
+    if (!issue || status === issue.status) return false;
     setSavingStatus(true);
     setStatusError(null);
     const result = await patchIssue(issue.key, { status });
     if (result.ok) setIssue(result.issue);
     else setStatusError(result.error);
     setSavingStatus(false);
+    return result.ok;
   }
 
   async function changePriority(priority: number) {
@@ -232,6 +348,92 @@ export default function IssueDetailPage() {
     }
   }
 
+  async function submitAnswers(commentId: string, answers: Record<string, string>) {
+    if (!issue) return;
+    setAnswering(commentId);
+    setAnswerErrors((prev) => ({ ...prev, [commentId]: "" }));
+    try {
+      const res = await fetch(`/api/issues/${encodeURIComponent(issue.key)}/comments/${commentId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answers }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAnswerErrors((prev) => ({ ...prev, [commentId]: data.error || "Failed to save answers" }));
+        setAnswerAttempts((prev) => ({ ...prev, [commentId]: (prev[commentId] ?? 0) + 1 }));
+        return;
+      }
+      setIssue(data.issue);
+      // Answers can release a workflow stage that was held waiting on them.
+      setRevision((n) => n + 1);
+    } catch {
+      setAnswerErrors((prev) => ({ ...prev, [commentId]: "Failed to connect" }));
+      setAnswerAttempts((prev) => ({ ...prev, [commentId]: (prev[commentId] ?? 0) + 1 }));
+    } finally {
+      setAnswering(null);
+    }
+  }
+
+  async function uploadAttachments(files: File[], inline: boolean): Promise<{ added: IssueAttachment[]; error: string | null }> {
+    if (!issue || files.length === 0) return { added: [], error: null };
+    setUploading(true);
+    const added: IssueAttachment[] = [];
+    let error: string | null = null;
+    try {
+      // One at a time: each response carries the whole issue, so overlapping
+      // writes would let an older answer put the list back.
+      for (const file of files) {
+        const form = new FormData();
+        form.append("file", file);
+        if (inline) form.append("inline", "1");
+        const res = await fetch(`/api/issues/${encodeURIComponent(issue.key)}/attachments`, { method: "POST", body: form });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          error = data.error || `Upload failed (${res.status})`;
+          continue;
+        }
+        setIssue(data.issue);
+        if (data.attachment) added.push(data.attachment as IssueAttachment);
+      }
+    } catch {
+      error = "Failed to connect";
+    } finally {
+      setUploading(false);
+    }
+    return { added, error };
+  }
+
+  async function handleAttachmentFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    // Cleared now, so choosing the same file again still fires a change.
+    e.target.value = "";
+    const { error } = await uploadAttachments(files, false);
+    setUploadError(error);
+  }
+
+  // A pasted screenshot is stored as an inline picture and written into the
+  // comment as markdown, so it reads where it was pasted rather than only
+  // turning up in the Attachments card.
+  async function handleCommentPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/"));
+    if (!issue || files.length === 0) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? commentDraft.length;
+    const end = el.selectionEnd ?? start;
+    const { added, error } = await uploadAttachments(files, true);
+    setCommentError(error);
+    if (added.length === 0) return;
+    const markdown = added.map((a) => `![${a.title}](${attachmentHref(issue.key, a.id)})`).join("\n");
+    setCommentDraft((draft) => draft.slice(0, start) + markdown + draft.slice(end));
+    requestAnimationFrame(() => {
+      const pos = start + markdown.length;
+      commentRef.current?.focus();
+      commentRef.current?.setSelectionRange(pos, pos);
+    });
+  }
+
   async function deleteIssue() {
     if (!issue) return;
     setDeleting(true);
@@ -283,6 +485,14 @@ export default function IssueDetailPage() {
   // in a disabled/removed one — so it's always visible and changeable.
   const statusNames = resolveProjectStatuses(project).map((s) => s.name);
   const statusOptions = statusNames.includes(issue.status) ? statusNames : [issue.status, ...statusNames];
+
+  // A picture written into a comment or the plan is shown there, so it is not
+  // listed again. A stored file is only reachable through the serving route; a
+  // remote address links directly.
+  const listed = issue.attachments.filter((a) => !a.inline);
+  const attachmentSrc = (a: IssueAttachment) => (a.url.startsWith("/") ? attachmentHref(issue.key, a.id) : a.url);
+  const pictures = listed.filter((a) => isImagePath(a.url));
+  const files = listed.filter((a) => !isImagePath(a.url));
 
   return (
     <div className="flex-1 min-h-0 overflow-y-auto p-4">
@@ -336,7 +546,13 @@ export default function IssueDetailPage() {
 
             <div className="flex flex-wrap items-center gap-2">
               <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", statusColor(issue.status, project))} />
-              <select value={issue.status} disabled={savingStatus} onChange={(e) => changeStatus(e.target.value)} className={SELECT_CLASS}>
+              <select
+                value={issue.status}
+                disabled={savingStatus}
+                onChange={(e) => changeStatus(e.target.value)}
+                className={SELECT_CLASS}
+                data-testid="issue-status"
+              >
                 {statusOptions.map((s) => (
                   <option key={s} value={s}>
                     {s}
@@ -394,7 +610,7 @@ export default function IssueDetailPage() {
 
             {!editing ? (
               <div className="border-t pt-4">
-                <MarkdownRender content={issue.description || "*No description.*"} variant="full" />
+                <MarkdownRender content={issue.description || "*No description.*"} variant="full" onTaskToggle={toggleDescriptionTask} />
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -422,30 +638,76 @@ export default function IssueDetailPage() {
           </CardContent>
         </Card>
 
-        {issue.attachments.length > 0 && (
-          <Card>
-            <CardHeader className="pb-2">
-              <CardTitle className="text-base">Attachments</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-1.5">
-              {issue.attachments.map((a) => (
-                <a
-                  key={a.id}
-                  // A local file path (the ui-reviewer's screenshots) is only
-                  // reachable through the serving route; a remote url links
-                  // directly.
-                  href={a.url.startsWith("/") ? `/api/issues/${issue.key}/attachments/${a.id}` : a.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center gap-2 text-sm text-primary hover:underline"
-                >
-                  <Paperclip className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{a.title}</span>
-                </a>
-              ))}
-            </CardContent>
-          </Card>
+        <IssuePlanSection issueKey={issue.key} status={issue.status} revision={revision} onIssueChange={setIssue} />
+
+        {settings.workflowsEnabled && (
+          <IssueWorkflowSection
+            issueKey={issue.key}
+            status={issue.status}
+            revision={revision}
+            onMove={changeStatus}
+            onChanged={fetchIssue}
+          />
         )}
+
+        <CollapsibleCard
+          title="Attachments"
+          count={listed.length}
+          testId="issue-attachments"
+          actions={
+            <>
+              <input
+                ref={attachmentInputRef}
+                type="file"
+                multiple
+                accept={ATTACHMENT_ACCEPT}
+                className="hidden"
+                data-testid="issue-attachment-input"
+                onChange={handleAttachmentFiles}
+              />
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 shrink-0"
+                title="Add a picture or file"
+                aria-label="Add a picture or file"
+                data-testid="issue-attachment-add"
+                disabled={uploading}
+                onClick={() => attachmentInputRef.current?.click()}
+              >
+                {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Paperclip className="h-4 w-4" />}
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-3">
+            {uploadError && <p className="text-xs text-destructive">{uploadError}</p>}
+            {listed.length === 0 && <p className="text-sm text-muted-foreground">No attachments yet.</p>}
+            {pictures.length > 0 && (
+              <div data-testid="issue-attachment-images">
+                {pictures.map((a) => (
+                  <MarkdownImage key={a.id} src={attachmentSrc(a)} alt={a.title} />
+                ))}
+              </div>
+            )}
+            {files.length > 0 && (
+              <div className="space-y-1.5">
+                {files.map((a) => (
+                  <a
+                    key={a.id}
+                    href={attachmentSrc(a)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center gap-2 text-sm text-primary hover:underline"
+                  >
+                    <Paperclip className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{a.title}</span>
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+        </CollapsibleCard>
 
         <Card>
           <CardHeader className="pb-2">
@@ -453,29 +715,68 @@ export default function IssueDetailPage() {
           </CardHeader>
           <CardContent className="space-y-3">
             {issue.comments.length === 0 && <p className="text-sm text-muted-foreground">No comments yet.</p>}
-            {issue.comments.map((c) => (
-              <div key={c.id} className="border rounded-md p-3">
-                <div className="flex items-center gap-2 text-xs text-muted-foreground mb-1">
-                  <ActorName actor={c.author} className="font-medium text-foreground" />
-                  <span>{formatDate(c.createdAt)}</span>
+            {commentsNewestFirst(issue.comments).map((c) => {
+              const answered = c.questions?.length ? c.answers : undefined;
+              const open = !collapsedComments[c.id];
+              return (
+                <div
+                  key={`${c.id}-${answerAttempts[c.id] ?? 0}`}
+                  className="border rounded-md p-3"
+                  data-testid={`issue-comment-card-${c.id}`}
+                >
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground mb-1">
+                    <button
+                      type="button"
+                      onClick={() => setCollapsedComments((prev) => ({ ...prev, [c.id]: !prev[c.id] }))}
+                      aria-expanded={open}
+                      aria-label={open ? "Collapse comment" : "Expand comment"}
+                      className="shrink-0 rounded p-0.5 hover:bg-muted/60 focus:outline-none focus:ring-1 focus:ring-ring"
+                      data-testid={`issue-comment-toggle-${c.id}`}
+                    >
+                      <ChevronRight className={cn("h-3.5 w-3.5 transition-transform", open && "rotate-90")} />
+                    </button>
+                    <ActorName actor={c.author} className="font-medium text-foreground" />
+                    <span>{formatDate(c.createdAt)}</span>
+                  </div>
+                  {/* Kept mounted while collapsed: a half-answered question
+                      card must not lose the reader's selections. */}
+                  <div className={open ? undefined : "hidden"} data-testid={`issue-comment-body-${c.id}`}>
+                    {/* The description's rendering, not the lite one: comments carry
+                        the same long paths and code, and lite has nothing to wrap
+                        them, so on a phone they ran off the card. */}
+                    {c.body && <MarkdownRender content={c.body} variant="full" />}
+                    {c.questions?.length ? (
+                      answered ? (
+                        <div className="mt-2 space-y-3 rounded-lg border border-border bg-background/50 p-3" data-testid="issue-answers">
+                          <QuestionResult questions={c.questions} answers={new Map(Object.entries(answered))} />
+                          {c.answeredAt && <div className="text-[11px] text-muted-foreground">Answered {formatDate(c.answeredAt)}</div>}
+                        </div>
+                      ) : (
+                        <div className="mt-2" data-testid="issue-question-prompt">
+                          <QuestionPrompt questions={c.questions} requestId={c.id} onSubmit={submitAnswers} submitLabel="Save answers" />
+                          {answering === c.id && <p className="mt-1 text-xs text-muted-foreground">Saving...</p>}
+                          {answerErrors[c.id] && <p className="mt-1 text-xs text-destructive">{answerErrors[c.id]}</p>}
+                        </div>
+                      )
+                    ) : null}
+                  </div>
                 </div>
-                {/* The description's rendering, not the lite one: comments carry
-                    the same long paths and code, and lite has nothing to wrap
-                    them, so on a phone they ran off the card. */}
-                <MarkdownRender content={c.body} variant="full" />
-              </div>
-            ))}
+              );
+            })}
 
             <div className="space-y-2 pt-2 border-t">
               <textarea
+                ref={commentRef}
+                data-testid="comment-input"
                 value={commentDraft}
                 onChange={(e) => setCommentDraft(e.target.value)}
-                placeholder="Add a comment (markdown supported)"
+                onPaste={handleCommentPaste}
+                placeholder="Add a comment (markdown supported; paste a screenshot to attach it)"
                 className="w-full min-h-[80px] rounded-md border bg-background px-3 py-2 text-sm resize-y focus:outline-none focus:ring-2 focus:ring-ring"
               />
               {commentError && <p className="text-xs text-destructive">{commentError}</p>}
               <div className="flex justify-end">
-                <Button size="sm" onClick={submitComment} disabled={savingComment || !commentDraft.trim()}>
+                <Button size="sm" onClick={submitComment} disabled={savingComment || uploading || !commentDraft.trim()}>
                   {savingComment ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : null}
                   Comment
                 </Button>
@@ -484,11 +785,8 @@ export default function IssueDetailPage() {
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">Activity</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-2">
+        <CollapsibleCard title="Activity" count={issue.activity.length} testId="issue-activity">
+          <div className="space-y-2">
             {[...issue.activity].reverse().map((entry) => (
               <div key={entry.id} className="flex items-center gap-2 text-xs text-muted-foreground">
                 <span>
@@ -498,8 +796,8 @@ export default function IssueDetailPage() {
                 <span>{formatDate(entry.createdAt)}</span>
               </div>
             ))}
-          </CardContent>
-        </Card>
+          </div>
+        </CollapsibleCard>
       </div>
 
       <Dialog open={confirmDelete} onOpenChange={(open) => !deleting && setConfirmDelete(open)}>

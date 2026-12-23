@@ -47,6 +47,9 @@ function PageModalFrame({ path, onClose, onOpenInApp }: { path: string; onClose:
   // Hidden until the page inside says its embedded layout is up, so its first
   // paint (rendered as a full page, sidebar and all) never shows.
   const [ready, setReady] = useState(false);
+  // The page inside asked for room: an issue's plan under review gets the box
+  // it has on the issue's own page, not the issue's narrow one.
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
@@ -55,6 +58,7 @@ function PageModalFrame({ path, onClose, onOpenInApp }: { path: string; onClose:
       if (msg?.type === "ready") setReady(true);
       else if (msg?.type === "close") onClose();
       else if (msg?.type === "open-in-app") onOpenInApp(msg.url);
+      else if (msg?.type === "expand") setExpanded(msg.expanded);
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -80,7 +84,11 @@ function PageModalFrame({ path, onClose, onOpenInApp }: { path: string; onClose:
 
   return (
     <div
-      className={cn("fixed inset-0 z-[60] flex justify-center bg-black/60 p-3 sm:p-6", issue ? "items-start" : "items-center")}
+      className={cn(
+        "fixed inset-0 z-[60] flex justify-center bg-black/60 sm:p-6",
+        expanded ? "items-center p-0" : "p-3",
+        !expanded && (issue ? "items-start" : "items-center"),
+      )}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -89,12 +97,15 @@ function PageModalFrame({ path, onClose, onOpenInApp }: { path: string; onClose:
         ref={panelRef}
         tabIndex={-1}
         className={cn(
-          "relative flex w-full flex-col overflow-hidden bg-background outline-none shadow-lg",
-          issue
-            ? "h-[min(85vh,44rem)] max-h-[85vh] max-w-2xl rounded-lg border"
-            : "h-full sm:h-[85dvh] sm:max-w-5xl sm:rounded-lg sm:border",
+          "relative flex w-full flex-col overflow-hidden bg-background outline-none shadow-lg transition-[max-width,height] duration-200 ease-out",
+          expanded
+            ? "h-full sm:h-[90dvh] sm:max-w-5xl sm:rounded-lg sm:border"
+            : issue
+              ? "h-[min(85vh,44rem)] max-h-[85vh] max-w-2xl rounded-lg border"
+              : "h-full sm:h-[85dvh] sm:max-w-5xl sm:rounded-lg sm:border",
         )}
         data-testid="page-modal"
+        data-expanded={expanded || undefined}
       >
         {!ready && (
           <div className="absolute inset-0 flex items-center justify-center">

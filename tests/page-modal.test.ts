@@ -26,6 +26,14 @@ describe("page modal messages", () => {
       type: "open-in-app",
       url: "/sessions/abc?cwd=%2Ftmp",
     });
+    expect(parsePageModalMessage(pageModalMessage({ type: "expand", expanded: true }))).toEqual({ type: "expand", expanded: true });
+    expect(parsePageModalMessage(pageModalMessage({ type: "expand", expanded: false }))).toEqual({ type: "expand", expanded: false });
+  });
+
+  it("asks to expand only with a yes or a no", () => {
+    for (const expanded of [undefined, "true", 1, null]) {
+      expect(parsePageModalMessage({ source: "cockpit-page-modal", type: "expand", expanded }), String(expanded)).toBeNull();
+    }
   });
 
   it("ignores messages that are not the modal's", () => {
