@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.12.0] - 2026-12-22
+## [0.12.0] - 2026-12-23
 
 ### Added
 - **Claude Opus 5.6 and Claude Sonnet 5.6.** Both are in every model picker and are now what `opus` and `sonnet` mean; Opus 5.5 and Sonnet 5.5 stay selectable as the previous generation. A session needs Claude Code 2.1.355 or later to run them.
