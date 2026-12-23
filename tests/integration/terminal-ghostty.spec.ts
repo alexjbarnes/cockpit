@@ -7,7 +7,7 @@
 // handling, websocket and buffer API together.
 
 import { execSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { textResponse } from "../mock-api/builder";
@@ -274,6 +274,69 @@ test("the terminal's cursor is hidden while the chat has focus", async ({ page, 
     await expect(canvas).toBeVisible();
     await canvas.click();
     await expect(focus).toHaveAttribute("data-terminal-focused", "true");
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("links in the output do not freeze the page when the terminal resizes", async ({ page, harness }) => {
+  test.setTimeout(120_000);
+  const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-terminal-links-"));
+  mkdirSync(path.join(workDir, ".git"), { recursive: true });
+  harness.trustWorkDir(workDir);
+  // OSC 8 links, the way Claude Code prints file paths and URLs. ghostty-web
+  // 0.4.0 loops forever resizing a buffer that holds them
+  // (coder/ghostty-web#240), which locked the whole page.
+  let links = "";
+  for (let i = 0; i < 200; i++) {
+    links += `Line ${i} \x1b]8;;https://example.com/item/${i}\x07link-${i}-very-long-label-for-wrapping\x1b]8;;\x07 ${"x".repeat(60)}\r\n`;
+  }
+  writeFileSync(path.join(workDir, "links.txt"), links);
+
+  try {
+    harness.mock.setScript([{ events: textResponse("ok") }]);
+    const created = await page.request.post(`${harness.cockpitUrl}/api/sessions`, {
+      data: { cwd: workDir, runtime: "pty" },
+    });
+    expect(created.ok()).toBe(true);
+    const { sessionId } = (await created.json()) as { sessionId: string };
+
+    await page.goto(`${harness.cockpitUrl}/sessions/${sessionId}?cwd=${encodeURIComponent(workDir)}`);
+    await expect(page.getByTestId("message-input")).toBeVisible();
+    await page.waitForTimeout(5000);
+    await page.getByTitle("New terminal (Ctrl+`)").click();
+    const canvas = page.getByTestId("terminal-viewport").locator("canvas");
+    await expect(canvas).toBeVisible({ timeout: 30_000 });
+
+    await canvas.click();
+    await page.keyboard.type("cat links.txt; echo LINKS-DONE");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(2000);
+
+    // Narrow then widen the pane, so the terminal rewraps the links each time.
+    const responsive = () =>
+      Promise.race([page.evaluate(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 10_000))]);
+    for (const size of [
+      { width: 600, height: 500 },
+      { width: 900, height: 650 },
+      { width: 450, height: 420 },
+      { width: 1100, height: 700 },
+    ]) {
+      await page.setViewportSize(size);
+      await page.waitForTimeout(800);
+      expect(await responsive(), `page answers after resizing to ${size.width}x${size.height}`).toBe(true);
+    }
+
+    // The link text itself is still there, as plain text.
+    await page.setViewportSize({ width: 393, height: 800 });
+    await page.waitForTimeout(800);
+    await page.setViewportSize({ width: 393, height: 400 });
+    const select = page.getByTestId("terminal-select");
+    await expect(select).toBeVisible({ timeout: 10_000 });
+    await select.click();
+    const text = (await page.getByTestId("terminal-select-overlay").textContent()) ?? "";
+    expect(text).toContain("LINKS-DONE");
+    expect(text).toContain("link-199-very-long-label");
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

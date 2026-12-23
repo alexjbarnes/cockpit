@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.12.0] - 2026-12-22
+## [0.12.0] - 2026-12-23
 
 ### Added
 - **Claude Opus 5.6 and Claude Sonnet 5.6.** Both are in every model picker and are now what `opus` and `sonnet` mean; Opus 5.5 and Sonnet 5.5 stay selectable as the previous generation. A session needs Claude Code 2.1.355 or later to run them.
@@ -59,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **One background agent's error no longer fails the session.** Claude Code prints a failed subagent's API error on its screen, and cockpit took it for the session's own failure. Now only the agent's row reads Failed, with the provider's message, and the session carries on.
 - **A dragged issue lands where you drop it.** Starting a drag added a full group for every empty status, pushing the list down under the pointer, and a long drag upwards scrolled the list away from the row. Empty statuses are now one compact drop target after the list, and the list no longer scrolls on its own. In a filtered list a row also no longer lands beside an issue the filter hid, or flies to the wrong slot before it settles.
 - **Open terminals no longer keep the browser busy.** Every terminal, hidden and cached ones included, was redrawn on every frame and fully repainted at a fractional pixel ratio, which held a Mac browser at 100% CPU. A terminal off screen is no longer drawn.
+- **Links in terminal output no longer freeze the page.** Ghostty's WebAssembly build can loop forever on the clickable links that Claude Code and some command-line tools print, when the terminal resizes or when a burst of them arrives ([coder/ghostty-web#240](https://github.com/coder/ghostty-web/issues/240), [#186](https://github.com/coder/ghostty-web/issues/186)). That locked up the whole page, even with the terminal or the Claude TUI tab hidden behind the chat, until the browser offered to close it. Links are taken out of the output before it reaches the terminal, so their text still shows but is not clickable there.
 - **A terminal shows its cursor only while it has focus.** It blinked regardless, so a terminal beside the chat looked selected while your typing went to the chat.
 - **A subfolder is no longer taken for a worktree.** Claude Code's reported directory can follow the folder a tool works in, so writing a file under the repository put a Worktree tag on the session and pointed its file tree, diffs and new terminals at that folder. Only a git worktree of the session's own repository counts now.
 - **The message box keeps its height when you come back to Chat.** On a phone, the keyboard opening or closing while a file or terminal tab was in front shrank the box to one line until you tapped into it.
