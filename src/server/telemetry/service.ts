@@ -8,7 +8,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { InsightsQuery, TelemetryPage, TelemetryQuery, TelemetryStats } from "@/types";
+import type { InsightsQuery, TelemetryPage, TelemetryQuery, TelemetryStats, TelemetrySummary } from "@/types";
 import { TELEMETRY_TOKEN_HEADER } from "./env";
 import { InsightsReader, type RawInsights } from "./insights-sql";
 import type { OtlpKind } from "./otlp";
@@ -250,18 +250,31 @@ export class TelemetryService implements TelemetrySpawner {
     return store.insights(q);
   }
 
+  /** Whether telemetry can be stored at all, and why not. */
+  private availability(store: StoreLike | null): { available: boolean; reason?: string } {
+    if (store) return { available: store.available, ...(store.reason ? { reason: store.reason } : {}) };
+    this.probed ??= this.probe();
+    return { available: !!this.probed.sqlite, ...(this.probed.reason ? { reason: this.probed.reason } : {}) };
+  }
+
+  /** What a page needs before it reads anything: stats() without the counts,
+   *  which scan the whole store. */
+  async summary(): Promise<TelemetrySummary> {
+    const store = await this.readableStore();
+    let hasRecords = false;
+    if (store?.available) {
+      try {
+        hasRecords = (await store.query({ order: "ingest", limit: 1 })).records.length > 0;
+      } catch {
+        // the worker is gone or slow; the page treats it as nothing stored
+      }
+    }
+    return { ...this.availability(store), enabled: this.isEnabled(), hasRecords };
+  }
+
   async stats(sessionId?: string): Promise<TelemetryStats> {
     const store = await this.readableStore();
-    let available: boolean;
-    let reason: string | undefined;
-    if (store) {
-      available = store.available;
-      reason = store.reason;
-    } else {
-      this.probed ??= this.probe();
-      available = !!this.probed.sqlite;
-      reason = this.probed.reason;
-    }
+    const { available, reason } = this.availability(store);
     let storeStats: TelemetryStats["store"] = null;
     if (store?.available) {
       try {

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Insights opens quickly on a large telemetry store.** Its charts read whole telemetry records scattered across the database, so on a gigabyte store the first open of a 30-day view took up to half a minute and could time out, and opening the page also counted every record stored. Each kind of record now has a small index holding only the fields the charts use, and views open in well under a second. A store from before this gets the indexes in the background the first time cockpit opens it; Insights works meanwhile, at its old speed.
+
 ## [0.12.0] - 2026-12-23
 
 ### Added

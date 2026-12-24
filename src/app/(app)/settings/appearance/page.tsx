@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { usePageHeader } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
 import { type DiffStyle, useSettings } from "@/hooks/use-settings";
+import type { TelemetrySummary } from "@/types";
 
 type Theme = "light" | "dark" | "system";
 
@@ -120,10 +121,10 @@ export default function AppearanceSettingsPage() {
   const [telemetryBlocked, setTelemetryBlocked] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch("/api/telemetry/stats")
+    fetch("/api/telemetry/summary")
       .then((r) => (r.ok ? r.json() : null))
-      .then((stats: { available?: boolean; reason?: string } | null) => {
-        if (stats && stats.available === false) setTelemetryBlocked(stats.reason ?? "Telemetry cannot be stored on this server.");
+      .then((summary: TelemetrySummary | null) => {
+        if (summary && !summary.available) setTelemetryBlocked(summary.reason ?? "Telemetry cannot be stored on this server.");
       })
       .catch(() => {});
   }, []);

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TelemetryDb } from "@/server/telemetry/db";
+import { INSIGHTS_INDEXES } from "@/server/telemetry/insights-sql";
 import type { WorkerResponse } from "@/server/telemetry/protocol";
 import { loadSqlite } from "@/server/telemetry/sqlite";
 import { createWorkerCore, openStore } from "@/server/telemetry/worker-core";
@@ -153,6 +154,58 @@ describe.skipIf(!sqlite)("createWorkerCore", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("builds the insights indexes an older store lacks, once, and answers between builds", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      // A new store already has them, so there is nothing to do or say.
+      await core.buildIndexes();
+      expect(log).not.toHaveBeenCalled();
+
+      close();
+      const file = join(dir, "telemetry.db");
+      const raw = new (sqlite as NonNullable<typeof sqlite>).DatabaseSync(file);
+      for (const name of Object.keys(INSIGHTS_INDEXES)) raw.exec(`DROP INDEX ${name}`);
+      raw.close();
+      const reopened = openStore({ file });
+      if ("reason" in reopened) throw new Error(reopened.reason);
+      close = () => reopened.db.close();
+      const later = createWorkerCore(reopened.db, (r) => posted.push(r));
+
+      // What a message arriving meanwhile sees: the builds leave the event
+      // loop turning, so it is handled between two of them, not after all.
+      const missingWhenAsked: number[] = [];
+      let building = true;
+      const ask = () => {
+        if (!building) return;
+        later.handle({ type: "stats", id: 9 });
+        missingWhenAsked.push(reopened.db.missingIndexes().length);
+        setImmediate(ask);
+      };
+      setImmediate(ask);
+      await later.buildIndexes();
+      building = false;
+      expect(missingWhenAsked.some((n) => n > 0 && n < Object.keys(INSIGHTS_INDEXES).length)).toBe(true);
+      expect(posted).toContainEqual(expect.objectContaining({ type: "result", id: 9 }));
+      expect(reopened.db.missingIndexes()).toEqual([]);
+      expect(log).toHaveBeenCalledWith(expect.stringMatching(/^\[telemetry\] built 14 insights indexes in \d+s$/));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("logs an index build that fails and leaves the store in use", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(db, "missingIndexes").mockReturnValue(["insights_tool"]);
+    vi.spyOn(db, "buildNextIndex").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    await core.buildIndexes();
+    expect(error).toHaveBeenCalledWith("[telemetry] building insights indexes failed:", "disk full");
+    core.handle({ type: "stats", id: 4 });
+    expect(posted.at(-1)).toMatchObject({ type: "result", id: 4 });
+    error.mockRestore();
   });
 
   it("logs a pruning failure instead of crashing", async () => {

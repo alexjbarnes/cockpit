@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseInsightsQuery } from "@/lib/insights/query";
 import { TelemetryDb } from "@/server/telemetry/db";
-import type { RawInsights } from "@/server/telemetry/insights-sql";
+import { INSIGHTS_INDEXES, InsightsReader, type RawInsights } from "@/server/telemetry/insights-sql";
 import { parseOtlp } from "@/server/telemetry/otlp";
 import { decodeOtlpProtobuf } from "@/server/telemetry/otlp-proto";
 import { loadSqlite } from "@/server/telemetry/sqlite";
@@ -196,6 +196,67 @@ describe.skipIf(!sqlite)("Insights views", () => {
       [10_000, false],
       [13_000, false],
     ]);
+  });
+
+  it("answers every view from its indexes, never by visiting the records", () => {
+    // A record holds its whole attribute JSON, so a query that goes back to
+    // the records for one event reads the store at random: tens of seconds
+    // on a big one. Each statement's plan must stay on an insights index.
+    const raw = new (sqlite as NonNullable<typeof sqlite>).DatabaseSync(join(dir, "telemetry.db"), { readOnly: true });
+    try {
+      const strays: string[] = [];
+      const views: InsightsView[] = ["overview", "spend", "speed", "tools", "health", "activity", "turns", "turn", "context"];
+      for (const session of [undefined, SEED.anthropic.id]) {
+        for (const v of views) {
+          if (["turns", "turn", "context"].includes(v) && !session) continue;
+          const parsed = parseInsightsQuery(
+            new URLSearchParams({
+              view: v,
+              range: "30d",
+              ...(session ? { session } : {}),
+              ...(v === "turn" ? { turn: SEED.anthropic.trace } : {}),
+            }),
+            NOW,
+          );
+          if ("error" in parsed) throw new Error(parsed.error);
+          const select = (sql: string, ...params: (string | number | null)[]) => {
+            const plan = raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+            // Only a handful of these events exist in any range, so a query for one is not worth an index.
+            const rare = /r\.name = 'claude_code\.(api_error|commit\.count|pull_request\.count)'/.test(sql);
+            for (const { detail } of plan) {
+              if (!/^(SEARCH|SCAN) [riec]\b/.test(detail) || rare || /content_record/.test(detail)) continue;
+              // One turn's rows are read whole; the index only finds them.
+              const wholeTurn = v === "turn" && /USING INDEX insights_turn_spans/.test(detail);
+              if (!wholeTurn && !/USING COVERING INDEX insights_/.test(detail)) strays.push(`${v}: ${detail}`);
+            }
+            return raw.prepare(sql).all(...params) as Record<string, unknown>[];
+          };
+          new InsightsReader(select, parsed.query).read();
+        }
+      }
+      expect(strays).toEqual([]);
+    } finally {
+      raw.close();
+    }
+  });
+
+  it("answers the same from a store that predates the indexes, before and after they are built", () => {
+    const everything = () => (["overview", "spend", "speed", "tools", "health", "activity"] as const).map((v) => view(v, { range: "30d" }));
+    const indexed = everything();
+    db.close();
+    const file = join(dir, "telemetry.db");
+    const raw = new (sqlite as NonNullable<typeof sqlite>).DatabaseSync(file);
+    for (const name of Object.keys(INSIGHTS_INDEXES)) raw.exec(`DROP INDEX ${name}`);
+    raw.close();
+
+    db = TelemetryDb.open(file, sqlite as NonNullable<typeof sqlite>, { now: () => NOW });
+    expect(db.missingIndexes()).toEqual(Object.keys(INSIGHTS_INDEXES));
+    expect(everything()).toEqual(indexed);
+    const built: string[] = [];
+    for (let name = db.buildNextIndex(); name; name = db.buildNextIndex()) built.push(name);
+    expect(built).toEqual(Object.keys(INSIGHTS_INDEXES));
+    expect(db.missingIndexes()).toEqual([]);
+    expect(everything()).toEqual(indexed);
   });
 
   it("reads every view from a real CLI capture without tripping on its shapes", () => {

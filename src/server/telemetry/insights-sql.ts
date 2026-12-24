@@ -190,6 +190,82 @@ const TOOL_EXECUTION = "claude_code.tool.execution";
 const TOOL_BLOCKED = "claude_code.tool.blocked_on_user";
 export const PERMISSION_ANSWER = "cockpit.permission_answer";
 const PREVIEW = 160;
+const TOOL_RESULT = "claude_code.tool_result";
+const TOOL_DECISION = "claude_code.tool_decision";
+const USER_PROMPT = "claude_code.user_prompt";
+const HOOK_COMPLETE = "claude_code.hook_execution_complete";
+const LINES_OF_CODE = "claude_code.lines_of_code.count";
+const EDIT_DECISION = "claude_code.code_edit_tool.decision";
+const MCP_CONNECTION = "claude_code.mcp_server_connection";
+const API_ERROR = "claude_code.api_error";
+
+function sqlNames(names: string[]): string {
+  return names.map((name) => `'${name}'`).join(", ");
+}
+/** The spans a turn's time is split between. */
+const TURN_SPANS = sqlNames([LLM_REQUEST, TOOL, TOOL_EXECUTION, TOOL_BLOCKED]);
+/** Every record a single turn's view reads. insights_turn_spans holds these
+ *  and no others, so a query repeats this list exactly to use it. */
+const TURN_RECORDS = sqlNames([LLM_REQUEST, TOOL, TOOL_EXECUTION, TOOL_BLOCKED, INTERACTION, API_REQUEST, HOOK_COMPLETE, API_ERROR]);
+
+/** An attribute as an index column. */
+const attrColumn = (key: string) => `(attrs ->> '${key}')`;
+/** What textAttr reads of a long attribute, as index columns. */
+const textColumns = (key: string) => `(json_type(attrs, '$."${key}"')), (substr(attrs ->> '${key}', 1, ${PREVIEW}))`;
+
+/**
+ * One covering index per event the views read, holding the columns and
+ * attributes they read of it, in time order. A record carries its whole
+ * attribute JSON, so finding a month of one event through records_name_time
+ * visited a page per record, scattered over the file: tens of seconds on a
+ * gigabyte store the first time.
+ *
+ * For SQLite to answer from an index alone, a query names its event as a
+ * literal (scope() writes it in), repeats the index's expressions exactly
+ * (textAttr and attrColumn), and reads rows before it groups them (a MATERIALIZED
+ * CTE, see usageRows). The name leads each index although it is constant in
+ * it: without it SQLite prefers records_name_time.
+ *
+ * Created with a new store, and built in the background by the worker on one
+ * that predates them (TelemetryDb.buildNextIndex). The queries work without
+ * them, only slowly, so a store may be read while they are being built.
+ */
+export const INSIGHTS_INDEXES: Readonly<Record<string, string>> = {
+  insights_api_request: `records(name, time_ms, session_id, source_id, prompt_id, trace_id, ${[
+    "model",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+    "cost_usd",
+    "query_source",
+    "effort",
+    "ttft_ms",
+    "duration_ms",
+  ]
+    .map(attrColumn)
+    .join(", ")}) WHERE name = '${API_REQUEST}'`,
+  insights_tool: `records(name, time_ms, session_id, trace_id, span_id, end_ms, value, ${attrColumn("tool_name")}, ${attrColumn("bash_argv0")}, ${textColumns("full_command")}, ${textColumns("file_path")}) WHERE name = '${TOOL}'`,
+  insights_tool_execution: `records(name, trace_id, parent_span_id, ${attrColumn("success")}) WHERE name = '${TOOL_EXECUTION}'`,
+  insights_turn_spans: `records(trace_id, name, time_ms, end_ms, value) WHERE name IN (${TURN_RECORDS})`,
+  insights_tool_result: `records(name, time_ms, session_id, trace_id, ${attrColumn("success")}) WHERE name = '${TOOL_RESULT}'`,
+  insights_llm_request: `records(name, time_ms, session_id, ${attrColumn("model")}, ${attrColumn("attempt")}) WHERE name = '${LLM_REQUEST}'`,
+  insights_hook_complete: `records(name, time_ms, session_id, ${[
+    "hook_event",
+    "total_duration_ms",
+    "num_blocking",
+    "num_non_blocking_error",
+  ]
+    .map(attrColumn)
+    .join(", ")}) WHERE name = '${HOOK_COMPLETE}'`,
+  insights_tool_decision: `records(name, time_ms, session_id, ${attrColumn("source")}, ${attrColumn("decision")}) WHERE name = '${TOOL_DECISION}'`,
+  insights_permission_answer: `records(name, time_ms, session_id, value, ${["tool_name", "answered_by", "decision"].map(attrColumn).join(", ")}) WHERE name = '${PERMISSION_ANSWER}'`,
+  insights_interaction: `records(name, time_ms, session_id, trace_id, end_ms, value, ${textColumns("user_prompt")}) WHERE name = '${INTERACTION}'`,
+  insights_user_prompt: `records(name, time_ms, session_id, prompt_id, ${textColumns("prompt")}) WHERE name = '${USER_PROMPT}'`,
+  insights_lines_of_code: `records(name, time_ms, session_id, value, ${attrColumn("type")}) WHERE name = '${LINES_OF_CODE}'`,
+  insights_edit_decision: `records(name, time_ms, session_id, value, ${attrColumn("language")}, ${attrColumn("decision")}) WHERE name = '${EDIT_DECISION}'`,
+  insights_mcp_connection: `records(name, time_ms, session_id, ${["server_name", "status", "duration_ms"].map(attrColumn).join(", ")}) WHERE name = '${MCP_CONNECTION}'`,
+};
 
 function n(v: unknown): number {
   if (typeof v === "bigint") return Number(v);
@@ -208,16 +284,41 @@ function success(v: unknown): boolean | null {
 }
 
 /** An attribute's text, or the opening of it from `content` when it was
- *  long enough to be stored apart. `r` is the records alias. */
+ *  long enough to be stored apart, leaving a `{ $content }` object in its
+ *  place. `r` is the records alias. */
 function textAttr(key: string, r = "r"): string {
-  return `COALESCE(
-    CASE WHEN json_type(${r}.attrs, '$."${key}"') = 'text' THEN substr(${r}.attrs ->> '${key}', 1, ${PREVIEW}) END,
-    (SELECT substr(c.value, 1, ${PREVIEW}) FROM content c WHERE c.record_id = ${r}.id AND c.path = 'attrs.${key}')
-  )`;
+  return `CASE json_type(${r}.attrs, '$."${key}"')
+    WHEN 'text' THEN substr(${r}.attrs ->> '${key}', 1, ${PREVIEW})
+    WHEN 'object' THEN (SELECT substr(c.value, 1, ${PREVIEW}) FROM content c WHERE c.record_id = ${r}.id AND c.path = 'attrs.${key}')
+  END`;
 }
 
-function bucketExpr(r = "r"): string {
-  return `(CAST((${r}.time_ms + ?) / ? AS INTEGER) * ? - ?)`;
+function bucketExpr(time = "r.time_ms"): string {
+  return `(CAST((${time} + ?) / ? AS INTEGER) * ? - ?)`;
+}
+
+/** The same usage without its finer grouping, so a view that reads it grouped
+ *  further needs no second pass over the requests for `seen`. */
+export function foldUsage(rows: RawUsage[]): RawUsage[] {
+  const out = new Map<string, RawUsage>();
+  for (const row of rows) {
+    const key = `${row.session}\n${row.model}\n${row.provider}`;
+    const into = out.get(key);
+    if (!into) {
+      const { session, model, provider, requests, tokens, cliCost, firstMs, lastMs } = row;
+      out.set(key, { session, model, provider, requests, tokens: { ...tokens }, cliCost, firstMs, lastMs });
+      continue;
+    }
+    into.requests += row.requests;
+    into.cliCost += row.cliCost;
+    into.tokens.input += row.tokens.input;
+    into.tokens.output += row.tokens.output;
+    into.tokens.cacheRead += row.tokens.cacheRead;
+    into.tokens.cacheWrite += row.tokens.cacheWrite;
+    into.firstMs = Math.min(into.firstMs, row.firstMs);
+    into.lastMs = Math.max(into.lastMs, row.lastMs);
+  }
+  return [...out.values()];
 }
 
 export class InsightsReader {
@@ -236,10 +337,13 @@ export class InsightsReader {
     return [this.offsetMs, this.q.bucketMs, this.q.bucketMs, this.offsetMs];
   }
 
-  /** `name = ? AND time in range [AND session]`, with its parameters. */
+  /** `name = '...' AND time in range [AND session]`, with its parameters.
+   *  The name is one of this file's constants, written in rather than bound
+   *  so SQLite can see that an event's index applies. */
   private scope(name: string, r = "r"): [string, Param[]] {
-    const clauses = [`${r}.name = ?`, `${r}.time_ms >= ?`, `${r}.time_ms < ?`];
-    const params: Param[] = [name, this.q.since, this.q.until];
+    if (!/^[\w.]+$/.test(name)) throw new Error(`not an event name: ${name}`);
+    const clauses = [`${r}.name = '${name}'`, `${r}.time_ms >= ?`, `${r}.time_ms < ?`];
+    const params: Param[] = [this.q.since, this.q.until];
     if (this.q.session) {
       clauses.push(`${r}.session_id = ?`);
       params.push(this.q.session);
@@ -279,18 +383,41 @@ export class InsightsReader {
     }
   }
 
+  /** Every request in range as rows, for grouping. Materialized, because
+   *  SQLite reads an aggregate over an index's expressions from the records
+   *  instead, unless the rows are taken from the index first. */
+  private usageRows(): [string, Param[]] {
+    const [clause, params] = this.scope(API_REQUEST);
+    return [
+      `WITH req AS MATERIALIZED (
+         SELECT r.session_id AS session, r.source_id AS source_id, r.time_ms AS t, r.prompt_id AS prompt_id, r.trace_id AS trace,
+           coalesce(r.attrs ->> 'model', 'unknown') AS model, r.attrs ->> 'query_source' AS purpose, r.attrs ->> 'effort' AS effort,
+           CAST(r.attrs ->> 'input_tokens' AS REAL) AS input, CAST(r.attrs ->> 'output_tokens' AS REAL) AS output,
+           CAST(r.attrs ->> 'cache_read_tokens' AS REAL) AS cache_read, CAST(r.attrs ->> 'cache_creation_tokens' AS REAL) AS cache_write,
+           CAST(r.attrs ->> 'cost_usd' AS REAL) AS cost
+         FROM records r WHERE ${clause}
+       )`,
+      params,
+    ];
+  }
+
+  /** What every usage query sums, from a `req` row. */
+  private static readonly USAGE_SUMS = `count(*) AS requests, sum(q.input) AS input, sum(q.output) AS output,
+         sum(q.cache_read) AS cache_read, sum(q.cache_write) AS cache_write, sum(q.cost) AS cli_cost,
+         min(q.t) AS first_ms, max(q.t) AS last_ms`;
+
   /** Usage grouped by session, model and provider, plus whatever `dims`
    *  adds: the bucket, the purpose, the effort, or one request each. */
   usage(dims: { bucket?: boolean; purpose?: boolean; effort?: boolean } = {}): RawUsage[] {
-    const [clause, params] = this.scope(API_REQUEST);
+    const [rowsCte, params] = this.usageRows();
     const extra: string[] = [];
     const extraParams: Param[] = [];
     if (dims.bucket) {
-      extra.push(`${bucketExpr()} AS bucket`);
+      extra.push(`${bucketExpr("q.t")} AS bucket`);
       extraParams.push(...this.bucketParams());
     }
-    if (dims.purpose) extra.push("r.attrs ->> 'query_source' AS purpose");
-    if (dims.effort) extra.push("r.attrs ->> 'effort' AS effort");
+    if (dims.purpose) extra.push("q.purpose AS purpose");
+    if (dims.effort) extra.push("q.effort AS effort");
     const groups = [
       "session",
       "model",
@@ -300,21 +427,14 @@ export class InsightsReader {
       ...(dims.effort ? ["effort"] : []),
     ];
     const rows = this.select(
-      `SELECT r.session_id AS session, coalesce(r.attrs ->> 'model', 'unknown') AS model,
-         src.resource ->> 'cockpit.provider' AS provider,
+      `${rowsCte}
+       SELECT q.session AS session, q.model AS model, src.resource ->> 'cockpit.provider' AS provider,
          ${extra.length ? `${extra.join(", ")},` : ""}
-         count(*) AS requests,
-         sum(CAST(r.attrs ->> 'input_tokens' AS REAL)) AS input,
-         sum(CAST(r.attrs ->> 'output_tokens' AS REAL)) AS output,
-         sum(CAST(r.attrs ->> 'cache_read_tokens' AS REAL)) AS cache_read,
-         sum(CAST(r.attrs ->> 'cache_creation_tokens' AS REAL)) AS cache_write,
-         sum(CAST(r.attrs ->> 'cost_usd' AS REAL)) AS cli_cost,
-         min(r.time_ms) AS first_ms, max(r.time_ms) AS last_ms
-       FROM records r LEFT JOIN sources src ON src.id = r.source_id
-       WHERE ${clause}
+         ${InsightsReader.USAGE_SUMS}
+       FROM req q LEFT JOIN sources src ON src.id = q.source_id
        GROUP BY ${groups.join(", ")}`,
-      ...extraParams,
       ...params,
+      ...extraParams,
     );
     return rows.map((row) => ({
       session: String(row.session),
@@ -362,7 +482,7 @@ export class InsightsReader {
   }
 
   private failedTools(): number {
-    return this.count("claude_code.tool_result", " AND (r.attrs ->> 'success') IN (0, 'false')");
+    return this.count(TOOL_RESULT, " AND (r.attrs ->> 'success') IN (0, 'false')");
   }
 
   overview(): RawOverview {
@@ -372,7 +492,7 @@ export class InsightsReader {
     const usage = this.usage({ bucket: true });
     return {
       view: "overview",
-      seen: this.seen(),
+      seen: foldUsage(usage),
       usage,
       turnsBySession,
       turns: turns.length,
@@ -380,38 +500,32 @@ export class InsightsReader {
         turns.map((t) => t.durationMs),
         0.5,
       ),
-      toolCalls: this.count("claude_code.tool_result"),
+      toolCalls: this.count(TOOL_RESULT),
       toolFailures: this.failedTools(),
       waitingMs: this.sum(PERMISSION_ANSWER, "r.value", " AND r.attrs ->> 'answered_by' = 'you'"),
       waits: this.count(PERMISSION_ANSWER, " AND r.attrs ->> 'answered_by' = 'you'"),
-      apiErrors: this.count("claude_code.api_error"),
+      apiErrors: this.count(API_ERROR),
       retries: this.sum(LLM_REQUEST, "max(CAST(coalesce(r.attrs ->> 'attempt', 1) AS INTEGER) - 1, 0)"),
-      linesAdded: this.sum("claude_code.lines_of_code.count", "r.value", " AND r.attrs ->> 'type' = 'added'"),
-      linesRemoved: this.sum("claude_code.lines_of_code.count", "r.value", " AND r.attrs ->> 'type' = 'removed'"),
-      prompts: this.count("claude_code.user_prompt"),
+      linesAdded: this.sum(LINES_OF_CODE, "r.value", " AND r.attrs ->> 'type' = 'added'"),
+      linesRemoved: this.sum(LINES_OF_CODE, "r.value", " AND r.attrs ->> 'type' = 'removed'"),
+      prompts: this.count(USER_PROMPT),
     };
   }
 
   spend(): RawSpend {
-    const [clause, params] = this.scope(API_REQUEST);
+    const [rowsCte, params] = this.usageRows();
     const turnRows = this.select(
-      `SELECT r.session_id AS session, coalesce(r.attrs ->> 'model', 'unknown') AS model,
-         src.resource ->> 'cockpit.provider' AS provider, r.prompt_id AS prompt_id, min(r.trace_id) AS trace,
-         count(*) AS requests,
-         sum(CAST(r.attrs ->> 'input_tokens' AS REAL)) AS input,
-         sum(CAST(r.attrs ->> 'output_tokens' AS REAL)) AS output,
-         sum(CAST(r.attrs ->> 'cache_read_tokens' AS REAL)) AS cache_read,
-         sum(CAST(r.attrs ->> 'cache_creation_tokens' AS REAL)) AS cache_write,
-         sum(CAST(r.attrs ->> 'cost_usd' AS REAL)) AS cli_cost,
-         min(r.time_ms) AS first_ms, max(r.time_ms) AS last_ms
-       FROM records r LEFT JOIN sources src ON src.id = r.source_id
-       WHERE ${clause} AND r.prompt_id IS NOT NULL
+      `${rowsCte}
+       SELECT q.session AS session, q.model AS model, src.resource ->> 'cockpit.provider' AS provider, q.prompt_id AS prompt_id,
+         min(q.trace) AS trace, ${InsightsReader.USAGE_SUMS}
+       FROM req q LEFT JOIN sources src ON src.id = q.source_id
+       WHERE q.prompt_id IS NOT NULL
        GROUP BY session, model, provider, prompt_id`,
       ...params,
     );
     // The prompt's opening words, from its user_prompt event.
     const prompts = new Map<string, string | null>();
-    const [pClause, pParams] = this.scope("claude_code.user_prompt");
+    const [pClause, pParams] = this.scope(USER_PROMPT);
     for (const row of this.select(
       `SELECT r.prompt_id AS id, ${textAttr("prompt")} AS prompt FROM records r WHERE ${pClause}`,
       ...pParams,
@@ -434,7 +548,8 @@ export class InsightsReader {
     }));
     const turnsBySession: Record<string, number> = {};
     for (const t of this.interactions()) turnsBySession[t.session] = (turnsBySession[t.session] ?? 0) + 1;
-    return { view: "spend", seen: this.seen(), usage: this.usage({ bucket: true, purpose: true, effort: true }), turns, turnsBySession };
+    const usage = this.usage({ bucket: true, purpose: true, effort: true });
+    return { view: "spend", seen: foldUsage(usage), usage, turns, turnsBySession };
   }
 
   /** Each turn's span intervals by category, keyed by trace id. */
@@ -448,12 +563,8 @@ export class InsightsReader {
     const rows = this.select(
       `SELECT c.trace_id AS trace, c.name AS name, c.time_ms AS a, coalesce(c.end_ms, c.time_ms + c.value, c.time_ms) AS b
        FROM records i JOIN records c ON c.trace_id = i.trace_id
-       WHERE ${clause} AND c.name IN (?, ?, ?, ?)`,
+       WHERE ${clause} AND c.name IN (${TURN_RECORDS}) AND c.name IN (${TURN_SPANS})`,
       ...params,
-      LLM_REQUEST,
-      TOOL,
-      TOOL_EXECUTION,
-      TOOL_BLOCKED,
     );
     for (const row of rows) {
       const entry = out.get(String(row.trace));
@@ -479,7 +590,7 @@ export class InsightsReader {
       ...params,
     );
     const errors = new Map<string, number>();
-    const [eClause, eParams] = this.scope("claude_code.api_error");
+    const [eClause, eParams] = this.scope(API_ERROR);
     for (const row of this.select(
       `SELECT coalesce(r.attrs ->> 'model', 'unknown') AS model, count(*) AS n FROM records r WHERE ${eClause} GROUP BY model`,
       ...eParams,
@@ -692,16 +803,13 @@ export class InsightsReader {
         allowed,
         denied,
         totalMs: waitTotal,
-        rulesApproved: this.count(
-          "claude_code.tool_decision",
-          " AND r.attrs ->> 'source' = 'config' AND r.attrs ->> 'decision' = 'accept'",
-        ),
+        rulesApproved: this.count(TOOL_DECISION, " AND r.attrs ->> 'source' = 'config' AND r.attrs ->> 'decision' = 'accept'"),
       },
     };
   }
 
   health(): RawHealth {
-    const [eClause, eParams] = this.scope("claude_code.api_error");
+    const [eClause, eParams] = this.scope(API_ERROR);
     const errorRows = this.select(
       `SELECT coalesce(r.attrs ->> 'model', 'unknown') AS model, coalesce(r.attrs ->> 'status_code', 'none') AS status, r.time_ms AS t,
          ${textAttr("error")} AS message
@@ -724,9 +832,11 @@ export class InsightsReader {
     }
     const [rClause, rParams] = this.scope(LLM_REQUEST);
     const retries = this.select(
-      `SELECT coalesce(r.attrs ->> 'model', 'unknown') AS model, count(*) AS requests,
-         sum(max(CAST(coalesce(r.attrs ->> 'attempt', 1) AS INTEGER) - 1, 0)) AS retries
-       FROM records r WHERE ${rClause} GROUP BY model`,
+      `WITH llm AS MATERIALIZED (
+         SELECT coalesce(r.attrs ->> 'model', 'unknown') AS model, CAST(coalesce(r.attrs ->> 'attempt', 1) AS INTEGER) AS attempt
+         FROM records r WHERE ${rClause}
+       )
+       SELECT model, count(*) AS requests, sum(max(attempt - 1, 0)) AS retries FROM llm GROUP BY model`,
       ...rParams,
     )
       .map((row) => ({ model: String(row.model), retries: n(row.retries), requests: n(row.requests) }))
@@ -753,7 +863,7 @@ export class InsightsReader {
       .map(([tool, e]) => ({ tool, ...e }))
       .sort((a, b) => b.failures - a.failures);
 
-    const [mClause, mParams] = this.scope("claude_code.mcp_server_connection");
+    const [mClause, mParams] = this.scope(MCP_CONNECTION);
     const connections = new Map<string, { attempts: number; failures: number; ms: number[]; lastStatus: string | null }>();
     for (const row of this.select(
       `SELECT coalesce(r.attrs ->> 'server_name', 'unknown') AS server, r.attrs ->> 'status' AS status, CAST(r.attrs ->> 'duration_ms' AS REAL) AS ms
@@ -779,7 +889,7 @@ export class InsightsReader {
       }))
       .sort((a, b) => b.failures - a.failures || b.attempts - a.attempts);
 
-    const [hClause, hParams] = this.scope("claude_code.hook_execution_complete");
+    const [hClause, hParams] = this.scope(HOOK_COMPLETE);
     const hookMap = new Map<string, { ms: number[]; blocking: number; errors: number }>();
     for (const row of this.select(
       `SELECT coalesce(r.attrs ->> 'hook_event', 'unknown') AS event, CAST(r.attrs ->> 'total_duration_ms' AS REAL) AS ms,
@@ -823,20 +933,24 @@ export class InsightsReader {
       const [clause, params] = this.scope(name);
       const values = this.zeros();
       for (const row of this.select(
-        `SELECT ${bucketExpr()} AS bucket, sum(${expr}) AS v FROM records r WHERE ${clause}${extra} GROUP BY bucket`,
-        ...this.bucketParams(),
+        `WITH hit AS MATERIALIZED (SELECT r.time_ms AS t, ${expr} AS v FROM records r WHERE ${clause}${extra})
+         SELECT ${bucketExpr("hit.t")} AS bucket, sum(hit.v) AS v FROM hit GROUP BY bucket`,
         ...params,
+        ...this.bucketParams(),
       )) {
         const i = this.index(n(row.bucket));
         if (i >= 0) values[i] += n(row.v);
       }
       return values;
     };
-    const [dClause, dParams] = this.scope("claude_code.code_edit_tool.decision");
+    const [dClause, dParams] = this.scope(EDIT_DECISION);
     const languages = new Map<string, { accepted: number; rejected: number }>();
     for (const row of this.select(
-      `SELECT coalesce(r.attrs ->> 'language', 'unknown') AS language, r.attrs ->> 'decision' AS decision, sum(r.value) AS v
-       FROM records r WHERE ${dClause} GROUP BY language, decision`,
+      `WITH edit AS MATERIALIZED (
+         SELECT coalesce(r.attrs ->> 'language', 'unknown') AS language, r.attrs ->> 'decision' AS decision, r.value AS v
+         FROM records r WHERE ${dClause}
+       )
+       SELECT language, decision, sum(v) AS v FROM edit GROUP BY language, decision`,
       ...dParams,
     )) {
       const entry = languages.get(String(row.language)) ?? { accepted: 0, rejected: 0 };
@@ -845,7 +959,7 @@ export class InsightsReader {
       languages.set(String(row.language), entry);
     }
     const heatmap = Array.from({ length: 7 }, () => new Array(24).fill(0) as number[]);
-    const [pClause, pParams] = this.scope("claude_code.user_prompt");
+    const [pClause, pParams] = this.scope(USER_PROMPT);
     for (const row of this.select(`SELECT r.time_ms AS t FROM records r WHERE ${pClause}`, ...pParams)) {
       const local = new Date(n(row.t) + this.offsetMs);
       heatmap[(local.getUTCDay() + 6) % 7][local.getUTCHours()]++;
@@ -854,15 +968,15 @@ export class InsightsReader {
       view: "activity",
       seen: this.seen(),
       lines: {
-        added: perBucket("claude_code.lines_of_code.count", "r.value", " AND r.attrs ->> 'type' = 'added'"),
-        removed: perBucket("claude_code.lines_of_code.count", "r.value", " AND r.attrs ->> 'type' = 'removed'"),
+        added: perBucket(LINES_OF_CODE, "r.value", " AND r.attrs ->> 'type' = 'added'"),
+        removed: perBucket(LINES_OF_CODE, "r.value", " AND r.attrs ->> 'type' = 'removed'"),
       },
       editsByLanguage: [...languages]
         .map(([language, e]) => ({ language, ...e }))
         .sort((a, b) => b.accepted + b.rejected - (a.accepted + a.rejected)),
       commits: this.sum("claude_code.commit.count", "r.value"),
       pullRequests: this.sum("claude_code.pull_request.count", "r.value"),
-      prompts: perBucket("claude_code.user_prompt", "1"),
+      prompts: perBucket(USER_PROMPT, "1"),
       heatmap,
     };
   }
@@ -871,18 +985,13 @@ export class InsightsReader {
   private usageByTrace(traceIds: string[]): Map<string, RawUsage[]> {
     const out = new Map<string, RawUsage[]>();
     if (traceIds.length === 0) return out;
-    const [clause, params] = this.scope(API_REQUEST);
+    const [rowsCte, params] = this.usageRows();
     const rows = this.select(
-      `SELECT r.trace_id AS trace, r.session_id AS session, coalesce(r.attrs ->> 'model', 'unknown') AS model,
-         src.resource ->> 'cockpit.provider' AS provider, count(*) AS requests,
-         sum(CAST(r.attrs ->> 'input_tokens' AS REAL)) AS input,
-         sum(CAST(r.attrs ->> 'output_tokens' AS REAL)) AS output,
-         sum(CAST(r.attrs ->> 'cache_read_tokens' AS REAL)) AS cache_read,
-         sum(CAST(r.attrs ->> 'cache_creation_tokens' AS REAL)) AS cache_write,
-         sum(CAST(r.attrs ->> 'cost_usd' AS REAL)) AS cli_cost,
-         min(r.time_ms) AS first_ms, max(r.time_ms) AS last_ms
-       FROM records r LEFT JOIN sources src ON src.id = r.source_id
-       WHERE ${clause} AND r.trace_id IS NOT NULL
+      `${rowsCte}
+       SELECT q.trace AS trace, q.session AS session, q.model AS model, src.resource ->> 'cockpit.provider' AS provider,
+         ${InsightsReader.USAGE_SUMS}
+       FROM req q LEFT JOIN sources src ON src.id = q.source_id
+       WHERE q.trace IS NOT NULL
        GROUP BY trace, session, model, provider`,
       ...params,
     );
@@ -908,14 +1017,14 @@ export class InsightsReader {
 
   private errorsByTrace(): Map<string, number> {
     const out = new Map<string, number>();
-    const [clause, params] = this.scope("claude_code.api_error");
+    const [clause, params] = this.scope(API_ERROR);
     for (const row of this.select(
       `SELECT r.trace_id AS trace, count(*) AS n FROM records r WHERE ${clause} AND r.trace_id IS NOT NULL GROUP BY trace`,
       ...params,
     )) {
       out.set(String(row.trace), n(row.n));
     }
-    const [tClause, tParams] = this.scope("claude_code.tool_result");
+    const [tClause, tParams] = this.scope(TOOL_RESULT);
     for (const row of this.select(
       `SELECT r.trace_id AS trace, count(*) AS n FROM records r WHERE ${tClause} AND r.trace_id IS NOT NULL AND (r.attrs ->> 'success') IN (0, 'false') GROUP BY trace`,
       ...tParams,
@@ -954,7 +1063,9 @@ export class InsightsReader {
     const params: Param[] = [trace];
     let sessionClause = "";
     if (this.q.session) {
-      sessionClause = " AND r.session_id = ?";
+      // The + keeps SQLite from finding the turn by reading its whole session,
+      // which on a big store it reckons cheaper than the turn's own index.
+      sessionClause = " AND +r.session_id = ?";
       params.push(this.q.session);
     }
     const records = this.select(
@@ -967,7 +1078,7 @@ export class InsightsReader {
          r.attrs ->> 'cost_usd' AS cost, r.attrs ->> 'hook_event' AS hook_event, r.attrs ->> 'hook_name' AS hook_name,
          r.attrs ->> 'total_duration_ms' AS hook_ms, src.resource ->> 'cockpit.provider' AS provider, r.session_id AS session
        FROM records r LEFT JOIN sources src ON src.id = r.source_id
-       WHERE r.trace_id = ?${sessionClause} ORDER BY r.time_ms, r.id`,
+       WHERE r.trace_id = ? AND r.name IN (${TURN_RECORDS})${sessionClause} ORDER BY r.time_ms, r.id`,
       ...params,
     );
     const root = records.find((r) => r.name === INTERACTION);
@@ -1041,7 +1152,7 @@ export class InsightsReader {
           success: toolSuccess.get(String(r.span)) ?? null,
           segments,
         });
-      } else if (r.name === "claude_code.hook_execution_complete") {
+      } else if (r.name === HOOK_COMPLETE) {
         const ms = n(r.hook_ms);
         rows.push({
           id: `hook-${r.id}`,
@@ -1073,8 +1184,7 @@ export class InsightsReader {
       into.tokens.cacheRead += row.usage.tokens.cacheRead;
       into.tokens.cacheWrite += row.usage.tokens.cacheWrite;
     }
-    const errors =
-      records.filter((r) => r.name === "claude_code.api_error").length + [...toolSuccess.values()].filter((v) => v === false).length;
+    const errors = records.filter((r) => r.name === API_ERROR).length + [...toolSuccess.values()].filter((v) => v === false).length;
     return {
       traceId: trace,
       startMs: start,

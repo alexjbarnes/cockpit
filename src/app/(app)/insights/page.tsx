@@ -21,7 +21,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 import { INSIGHTS_RANGES } from "@/lib/insights/query";
 import { cn } from "@/lib/utils";
-import type { InsightsPayload, InsightsRangeKey, InsightsView, TelemetryStats } from "@/types";
+import type { InsightsPayload, InsightsRangeKey, InsightsView, TelemetrySummary } from "@/types";
 
 type TabId = Exclude<InsightsView, "turn">;
 
@@ -100,12 +100,12 @@ function InsightsPage() {
     tabStrip.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [tab, session]);
 
-  const [stats, setStats] = useState<TelemetryStats | null>(null);
+  const [store, setStore] = useState<TelemetrySummary | null>(null);
   useEffect(() => {
-    fetch("/api/telemetry/stats")
+    fetch("/api/telemetry/summary")
       .then((r) => (r.ok ? r.json() : null))
-      .then((s: TelemetryStats | null) => setStats(s))
-      .catch(() => setStats(null));
+      .then((s: TelemetrySummary | null) => setStore(s))
+      .catch(() => setStore(null));
   }, []);
 
   /** Change the URL's filters: a push for a step the device's Back should
@@ -145,7 +145,7 @@ function InsightsPage() {
   const ctx: TabContext = { nav, rangeTitle: RANGE_TITLES[range], scoped: !!session };
   const shown = data && data.view === view ? data : undefined;
   const scope = session ? shown?.sessions[session] : undefined;
-  const nothingStored = stats !== null && !stats.enabled && (stats.store?.records ?? 0) === 0;
+  const nothingStored = store !== null && !store.enabled && !store.hasRecords;
 
   return (
     <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4" data-testid="insights-page">
@@ -219,9 +219,9 @@ function InsightsPage() {
         </div>
       </div>
 
-      {stats && !stats.available ? (
+      {store && !store.available ? (
         <p className="py-16 text-center text-sm text-muted-foreground">
-          Telemetry is unavailable here: {stats.reason ?? "this Node has no SQLite"}.
+          Telemetry is unavailable here: {store.reason ?? "this Node has no SQLite"}.
         </p>
       ) : nothingStored ? (
         <div className="py-16 text-center text-sm text-muted-foreground" data-testid="insights-off">

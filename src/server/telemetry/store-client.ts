@@ -48,7 +48,9 @@ export interface StoreClientOptions {
   workerFactory?: WorkerFactory;
   readyTimeoutMs?: number;
   requestTimeoutMs?: number;
-  /** An Insights view reads a range of records, so it gets longer than a page. */
+  /** An Insights view reads a range of records, so it gets longer than a
+   *  page: a big store whose indexes are still being built can take tens of
+   *  seconds, and an answer late beats an error. */
   insightsTimeoutMs?: number;
   /** Bytes handed to the worker and not yet stored, past which ingest says "full". */
   queueLimitBytes?: number;
@@ -90,7 +92,7 @@ export class TelemetryStoreClient implements StoreLike {
     opts: StoreClientOptions,
   ) {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 10_000;
-    this.insightsTimeoutMs = opts.insightsTimeoutMs ?? 20_000;
+    this.insightsTimeoutMs = opts.insightsTimeoutMs ?? 60_000;
     this.queueLimitBytes = opts.queueLimitBytes ?? 256 * 1024 * 1024;
   }
 

@@ -21,7 +21,7 @@ import type {
   TelemetrySource,
   TelemetryStoreStats,
 } from "@/types";
-import { InsightsReader, type RawInsights } from "./insights-sql";
+import { INSIGHTS_INDEXES, InsightsReader, type RawInsights } from "./insights-sql";
 import type { ParsedBatch } from "./otlp";
 import type { SqliteModule } from "./sqlite";
 
@@ -249,9 +249,31 @@ export class TelemetryDb {
     if (version < 1) {
       this.transaction(() => {
         this.db.exec(SCHEMA);
+        for (const name of Object.keys(INSIGHTS_INDEXES)) this.createIndex(name);
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       });
     }
+  }
+
+  private createIndex(name: string): void {
+    this.db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${INSIGHTS_INDEXES[name]}`);
+  }
+
+  /** The Insights indexes this store does not have yet: all of them when it
+   *  predates them. They are not a schema change, so an older cockpit can
+   *  still open the store, and keeps them up to date as it writes. */
+  missingIndexes(): string[] {
+    const have = new Set(this.all("SELECT name FROM sqlite_schema WHERE type = 'index'").map((r) => String(r.name)));
+    return Object.keys(INSIGHTS_INDEXES).filter((name) => !have.has(name));
+  }
+
+  /** Build one missing Insights index and name it, or null when none is
+   *  missing. Each reads the whole store, so the worker spaces them out. */
+  buildNextIndex(): string | null {
+    const [name] = this.missingIndexes();
+    if (!name) return null;
+    this.createIndex(name);
+    return name;
   }
 
   close(): void {

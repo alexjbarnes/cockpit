@@ -3,6 +3,7 @@
  * (worker.ts) so it can be tested in-process.
  */
 
+import { createReadStream } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { TelemetryDb, TelemetryDbError } from "./db";
 import { type ParsedBatch, parseOtlp } from "./otlp";
@@ -34,6 +35,18 @@ export interface WorkerCore {
   prune(): Promise<void>;
   /** Prune now and then on a timer. Returns a function that stops the timer. */
   startPruning(): () => void;
+  /** Build the Insights indexes a store from before them lacks, one at a time
+   *  so batches and questions are still handled between them. */
+  buildIndexes(): Promise<void>;
+}
+
+/** Read a file through without keeping it, so the disk cache holds it. The
+ *  first index build reads every record, and doing the disk's part here, off
+ *  the worker's thread, leaves it only the quick part to hold the worker for. */
+async function readThrough(file: string): Promise<void> {
+  for await (const _chunk of createReadStream(file, { highWaterMark: 4 * 1024 * 1024 })) {
+    // only the cache matters
+  }
 }
 
 export function createWorkerCore(db: TelemetryDb, post: (r: WorkerResponse) => void, opts: { pruneEveryMs?: number } = {}): WorkerCore {
@@ -106,5 +119,23 @@ export function createWorkerCore(db: TelemetryDb, post: (r: WorkerResponse) => v
     return () => clearInterval(timer);
   };
 
-  return { handle, prune, startPruning };
+  const buildIndexes = async (): Promise<void> => {
+    try {
+      if (db.missingIndexes().length === 0) return;
+      const started = Date.now();
+      await prune();
+      await readThrough(db.file);
+      let built = 0;
+      while (db.buildNextIndex()) {
+        built++;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      console.log(`[telemetry] built ${built} insights indexes in ${Math.round((Date.now() - started) / 1000)}s`);
+    } catch (err) {
+      // Insights still works without them, slowly; the next start tries again.
+      console.error("[telemetry] building insights indexes failed:", err instanceof Error ? err.message : err);
+    }
+  };
+
+  return { handle, prune, startPruning, buildIndexes };
 }

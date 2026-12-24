@@ -17,6 +17,7 @@ if (port) {
     const core = createWorkerCore(opened.db, post, { pruneEveryMs: init.pruneEveryMs });
     port.on("message", (msg: WorkerRequest) => core.handle(msg));
     core.startPruning();
+    void core.buildIndexes();
     post({ type: "ready", available: true });
   }
 }

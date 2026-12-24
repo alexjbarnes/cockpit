@@ -18,6 +18,8 @@ class FakeStore implements StoreLike {
   received: { meta: IngestMeta; body: Uint8Array }[] = [];
   local: { sessionId: string; receivedMs: number; records: LocalRecord[] }[] = [];
   statsError = false;
+  queryError = false;
+  stored: unknown[] = [];
   ingest(meta: IngestMeta, body: Uint8Array): IngestResult {
     this.received.push({ meta, body });
     return this.next;
@@ -39,7 +41,8 @@ class FakeStore implements StoreLike {
     };
   }
   async query() {
-    return { records: [], sources: {}, nextCursor: "next" };
+    if (this.queryError) throw new Error("slow");
+    return { records: this.stored as never[], sources: {}, nextCursor: "next" };
   }
   async stats() {
     if (this.statsError) throw new Error("slow");
@@ -236,6 +239,28 @@ describe("TelemetryService", () => {
       at: now,
     });
     expect(vi.mocked(console.log).mock.calls.filter(([m]) => String(m).includes("leaving sessions' telemetry alone"))).toHaveLength(1);
+  });
+
+  it("tells a page what it needs before reading, without the counts", async () => {
+    enabled = false;
+    expect(await service.summary()).toEqual({ available: false, reason: "probe says no", enabled: false, hasRecords: false });
+    expect(startStore).not.toHaveBeenCalled();
+
+    enabled = true;
+    await service.query({});
+    const stats = vi.spyOn(store, "stats");
+    const query = vi.spyOn(store, "query");
+    expect(await service.summary()).toEqual({ available: true, enabled: true, hasRecords: false });
+    store.stored = [{}];
+    expect(await service.summary()).toEqual({ available: true, enabled: true, hasRecords: true });
+    // One record by arrival, which is the cheapest question there is.
+    expect(query).toHaveBeenLastCalledWith({ order: "ingest", limit: 1 });
+    expect(stats).not.toHaveBeenCalled();
+    store.queryError = true;
+    expect(await service.summary()).toMatchObject({ available: true, hasRecords: false });
+    store.available = false;
+    store.reason = "worker exited";
+    expect(await service.summary()).toEqual({ available: false, reason: "worker exited", enabled: true, hasRecords: false });
   });
 
   it("reads through the store, and without starting it when there is nothing to read", async () => {

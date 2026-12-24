@@ -1176,6 +1176,16 @@ export interface TelemetryStats {
   store: TelemetryStoreStats | null;
 }
 
+/** What a page needs to know about telemetry before it reads any of it. */
+export interface TelemetrySummary {
+  /** Whether this Node can store telemetry at all, and why not. */
+  available: boolean;
+  reason?: string;
+  enabled: boolean;
+  /** Whether anything is stored, on or off. */
+  hasRecords: boolean;
+}
+
 /** The Insights page's tabs, and the two views a session or turn adds. */
 export type InsightsView = "overview" | "spend" | "speed" | "tools" | "health" | "activity" | "turns" | "turn" | "context";
 export type InsightsRangeKey = "24h" | "7d" | "30d";
