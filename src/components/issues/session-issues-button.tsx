@@ -160,33 +160,40 @@ export function SessionIssuesButton() {
 
   const matched = useMemo(() => projectForCwd(projects, cwd), [projects, cwd]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [issuesRes, projectsRes] = await Promise.all([fetch("/api/issues"), fetch("/api/projects")]);
-      // Read both bodies before touching state. Setting issues first let the
-      // list paint in the canonical status order while projects (and so the
-      // project's stored order) had not arrived yet, then jump to its order.
-      const [issuesData, projectsData] = await Promise.all([
-        issuesRes.ok ? (issuesRes.json() as Promise<{ issues?: Issue[] }>) : Promise.resolve({ issues: [] }),
-        projectsRes.ok ? (projectsRes.json() as Promise<{ projects?: Project[] }>) : Promise.resolve({ projects: [] }),
-      ]);
-      setIssues(issuesData.issues ?? []);
-      setProjects(projectsData.projects ?? []);
-      setProjectId((current) => {
-        if (current !== null) return current;
-        let stored: string | null = null;
-        try {
-          stored = sessionStorage.getItem(projectKey);
-        } catch {
-          // storage unavailable: fall back to this session's project
-        }
-        return stored ?? projectForCwd(projectsData.projects ?? [], cwd)?.id ?? "";
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [cwd, projectKey]);
+  // The loading body takes the rows' place, and with them the list's height and
+  // so its scroll position. A list already on screen is therefore refreshed in
+  // place: its rows stay up until the new ones are here, or if none come.
+  const load = useCallback(
+    async (opts?: { inPlace: boolean }) => {
+      if (!opts?.inPlace) setLoading(true);
+      try {
+        const [issuesRes, projectsRes] = await Promise.all([fetch("/api/issues"), fetch("/api/projects")]);
+        if (opts?.inPlace && !(issuesRes.ok && projectsRes.ok)) return;
+        // Read both bodies before touching state. Setting issues first let the
+        // list paint in the canonical status order while projects (and so the
+        // project's stored order) had not arrived yet, then jump to its order.
+        const [issuesData, projectsData] = await Promise.all([
+          issuesRes.ok ? (issuesRes.json() as Promise<{ issues?: Issue[] }>) : Promise.resolve({ issues: [] }),
+          projectsRes.ok ? (projectsRes.json() as Promise<{ projects?: Project[] }>) : Promise.resolve({ projects: [] }),
+        ]);
+        setIssues(issuesData.issues ?? []);
+        setProjects(projectsData.projects ?? []);
+        setProjectId((current) => {
+          if (current !== null) return current;
+          let stored: string | null = null;
+          try {
+            stored = sessionStorage.getItem(projectKey);
+          } catch {
+            // storage unavailable: fall back to this session's project
+          }
+          return stored ?? projectForCwd(projectsData.projects ?? [], cwd)?.id ?? "";
+        });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [cwd, projectKey],
+  );
 
   const chooseProject = useCallback(
     (id: string) => {
@@ -210,10 +217,11 @@ export function SessionIssuesButton() {
 
   // The page modal shows an issue over the session without unmounting this
   // list, so an edit made in there (a status change, say) would leave these
-  // rows as they were. Read them again when the modal closes.
+  // rows as they were. Read them again when the modal closes, and come back to
+  // the list where it was left.
   useEffect(() => {
     const onClosed = () => {
-      if (shown) load();
+      if (shown) load({ inPlace: true }).catch(() => {});
     };
     window.addEventListener("cockpit:page-modal-closed", onClosed);
     return () => window.removeEventListener("cockpit:page-modal-closed", onClosed);
