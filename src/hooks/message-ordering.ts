@@ -54,6 +54,16 @@ export function pushPendingRequest<T extends { requestId: string }>(prev: T[], r
   return prev.some((p) => p.requestId === request.requestId) ? prev : [...prev, request];
 }
 
+/**
+ * The requests still open once the page is back in its session. The server
+ * sends each one it holds again, so any other was settled in the meantime. The
+ * rest keep the entry they had, and so the card they had, with whatever was
+ * being written in it.
+ */
+export function keepOpenRequests<T extends { requestId: string }>(prev: T[], open: ReadonlySet<string>): T[] {
+  return prev.every((p) => open.has(p.requestId)) ? prev : prev.filter((p) => open.has(p.requestId));
+}
+
 /** Build the optimistic user bubble for a flushed queued message.
  *  `sentText` is the EXPANDED apiText the server echoes back. Content is set
  *  to the cleaned (collapsed) form so it equals what the transcript parser

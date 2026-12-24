@@ -177,6 +177,9 @@ export function PlanReviewSurface({
   const unsaved = useRef<Omit<PlanDraft, "hash"> | null | undefined>(undefined);
   const emit = useRef(onDraftChange);
   emit.current = onDraftChange;
+  /** The markup went with an answer given here. The last save of it can land
+   *  after the answer, so a draft still stored then is not one to take back. */
+  const sentHere = useRef(false);
 
   const flush = useCallback(() => {
     clearTimeout(saveTimer.current);
@@ -219,7 +222,7 @@ export function PlanReviewSurface({
   // A draft stored after this one was last touched came from another device
   // (or another tab), and it wins.
   useEffect(() => {
-    if (!draft || draft.updatedAt <= stamp.current) return;
+    if (!draft || reviewable === null || draft.updatedAt <= stamp.current) return;
     stamp.current = draft.updatedAt;
     setAnnotations(draft.annotations);
     setEditedText(draft.version === reviewable ? draft.editedText : undefined);
@@ -234,11 +237,15 @@ export function PlanReviewSurface({
     if (foreignDraft) change([], undefined);
   }, [foreignDraft, change]);
 
-  // The plan was answered somewhere else: what was drafted here is spent.
+  // The plan was answered somewhere else: what was drafted here is spent. Or
+  // it only went away, as when Cockpit restarts under it, and then the draft is
+  // still stored and is there to take when the plan comes back.
   const answered = useRef(reviewable);
   useEffect(() => {
     if (answered.current === reviewable) return;
     answered.current = reviewable;
+    if (reviewable === null && !sentHere.current) stamp.current = 0;
+    sentHere.current = false;
     if (draft) return;
     clearTimeout(saveTimer.current);
     unsaved.current = undefined;
@@ -370,6 +377,7 @@ export function PlanReviewSurface({
     clearTimeout(saveTimer.current);
     unsaved.current = undefined;
     stamp.current = Date.now();
+    sentHere.current = true;
     setAnnotations([]);
     setEditedText(undefined);
     setEditing(false);

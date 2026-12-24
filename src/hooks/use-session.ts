@@ -30,6 +30,7 @@ import {
   applyTranscript,
   buildQueuedUserMessage,
   buildUserMessage,
+  keepOpenRequests,
   pushPendingQuestion,
   pushPendingRequest,
   type QueuedText,
@@ -246,6 +247,9 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
   // so rapid-fire messages don't overwrite each other.
   const queuedTextsRef = useRef<QueuedText[]>([]);
   const loadedSessionRef = useRef<string | null>(null);
+  /** Permission and question requests the server has sent since the page last
+   *  connected. */
+  const openRequestsRef = useRef<Set<string>>(new Set());
 
   // Reset when switching sessions
   if (loadedSessionRef.current !== null && loadedSessionRef.current !== sessionId) {
@@ -271,10 +275,19 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
    * without inventing a prompt for a session that never ran one.
    */
   const connectSession = useCallback(() => {
-    // Clear stale client-side state before server re-sends current state
-    setPendingPermissions([]);
-    setPendingQuestions([]);
     const isReconnect = loadedSessionRef.current === sessionId;
+    // The server sends every request it still holds, and then the history. On
+    // a reconnect the cards on screen wait for that to say which are still
+    // open: taking them down first closed the one being written in, and told
+    // the Plan tab its plan had been answered. An answered question does go,
+    // since one sent again is one whose answer never arrived.
+    openRequestsRef.current = new Set();
+    if (isReconnect) {
+      setPendingQuestions((prev) => prev.filter((q) => !q.answered));
+    } else {
+      setPendingPermissions([]);
+      setPendingQuestions([]);
+    }
     console.log(`[session] sending session:connect for ${sessionId.slice(0, 8)}`);
     (window as unknown as Record<string, unknown>).__sessionConnectTime = performance.now();
     send({
@@ -323,6 +336,10 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
 
       switch (msg.type) {
         case "history": {
+          const openRequests = openRequestsRef.current;
+          setPendingPermissions((prev) => keepOpenRequests(prev, openRequests));
+          setPendingQuestions((prev) => keepOpenRequests(prev, openRequests));
+
           // Update last known server message ID from the history payload
           const serverMsgs = msg.messages as ChatMessage[];
           if (serverMsgs.length > 0) {
@@ -1127,6 +1144,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
         }
 
         case "permission:request": {
+          openRequestsRef.current.add(msg.requestId);
           setPendingPermissions((prev) =>
             pushPendingRequest(prev, {
               requestId: msg.requestId,
@@ -1144,6 +1162,7 @@ export function useSession(sessionId: string, cwd?: string, historyView?: boolea
         }
 
         case "question:request": {
+          openRequestsRef.current.add(msg.requestId);
           // The server can forward the same pending request more than once (the
           // live emission plus the transcript re-parse of the same tool block),
           // so never stack a second entry for a request id already held. Two

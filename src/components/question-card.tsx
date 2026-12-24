@@ -111,9 +111,8 @@ interface QuestionPromptProps {
 
 const OTHER_LABEL = "__other__";
 
-/** What has been picked so far, by request. A page clears its cards when it
- *  reconnects and draws them again from what the server still holds, and each
- *  would come back blank. Kept after a submit too: an answer lost with the
+/** What has been picked so far, by request, so that leaving the session and
+ *  coming back finds it. Kept after a submit too: an answer lost with the
  *  connection brings the question back, ready to be sent again. */
 const drafts = new Map<string, { selections: Record<string, string>; otherTexts: Record<string, string> }>();
 

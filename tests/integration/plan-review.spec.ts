@@ -15,6 +15,7 @@ import type { Page } from "@playwright/test";
 import { textResponse, toolUseResponse } from "../mock-api/builder";
 import { expect, test } from "./fixtures";
 import type { Harness } from "./harness";
+import { controlSocket } from "./page-socket";
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN ?? "claude";
 const CLAUDE_AVAILABLE = (() => {
@@ -314,6 +315,68 @@ test("a plan is marked up beside the chat, sent back, and its revision compared 
     await page.getByTestId("plan-approve-keep-auto").click();
     await expect(page.getByText("Starting on the greeting.")).toBeVisible({ timeout: 45_000 });
     await expect(page.getByTestId("plan-outcome")).toContainText("Approved", { timeout: 15_000 });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("what is being written about a plan is kept when the page reconnects", async ({ page, harness }) => {
+  test.setTimeout(240_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  let restarted = false;
+  const socket = await controlSocket(page, (frame) => restarted && frame.includes('"type":"permission:request"'));
+  const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-planreconnect-"));
+  mkdirSync(path.join(workDir, ".git"), { recursive: true });
+  harness.trustWorkDir(workDir);
+
+  try {
+    await proposePlan(page, harness, workDir, [{ events: textResponse("Noted.") }]);
+
+    // On the card: the words so far, and the box they are being typed into.
+    const card = page.getByTestId("plan-approval-prompt");
+    const feedback = card.getByPlaceholder("Describe what you'd like to change about the plan...");
+    await card.getByText("Tell Claude what to change").click();
+    await page.keyboard.type("Put the file");
+    await socket.reconnect();
+    await expect(card).toHaveCount(1);
+    await expect(feedback).toBeFocused();
+    await page.keyboard.type(" in docs");
+    await expect(feedback).toHaveValue("Put the file in docs");
+
+    // In the Plan tab: a note already made, and one still being written.
+    const doc = page.getByTestId("plan-document");
+    await doc.getByText("Create hello.txt").click({ clickCount: 3 });
+    await expect(page.getByTestId("plan-toolbar")).toBeVisible();
+    await page.keyboard.press("d");
+    await expect(page.getByTestId("plan-notes-count")).toHaveText("1");
+    await doc.getByText("Write the word hello into it").click({ clickCount: 3 });
+    await page.getByTestId("plan-act-comment").click();
+    const note = page.getByTestId("plan-composer-input");
+    await note.pressSequentially("Say which");
+    await socket.reconnect();
+    await expect(page.getByTestId("plan-notes-count")).toHaveText("1");
+    await expect(note).toBeFocused();
+    await page.keyboard.type(" language");
+    await expect(note).toHaveValue("Say which language");
+    await page.getByTestId("plan-composer-save").click();
+    await expect(page.getByTestId("plan-notes-count")).toHaveText("2");
+    await page.waitForTimeout(800); // stored a moment after the last change
+
+    // As when Cockpit is restarted under it: the plan's request is gone once
+    // the page is back, and comes again when the session has picked up.
+    restarted = true;
+    await socket.reconnect();
+    await expect(card).toHaveCount(0);
+    socket.release();
+    await expect(card).toHaveCount(1);
+    await expect(page.getByTestId("plan-notes-count")).toHaveText("2");
+
+    // Both notes reach the model.
+    await page.getByTestId("plan-send-feedback").click();
+    await expect(page.getByText("Noted.")).toBeVisible({ timeout: 45_000 });
+    const sent = messageBodies(harness).find((body) => body.includes("Say which language"));
+    expect(sent, "the notes reached the model").toBeTruthy();
+    expect(sent).toContain("Remove this");
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

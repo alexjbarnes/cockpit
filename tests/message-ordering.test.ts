@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { applyMessageDone, applyTranscript, buildUserMessage, pushPendingQuestion, pushPendingRequest } from "@/hooks/message-ordering";
+import {
+  applyMessageDone,
+  applyTranscript,
+  buildUserMessage,
+  keepOpenRequests,
+  pushPendingQuestion,
+  pushPendingRequest,
+} from "@/hooks/message-ordering";
 import { extractTextFiles } from "@/lib/paste-detect";
 import type { ChatMessage } from "@/types";
 
@@ -336,5 +343,25 @@ describe("pushPendingRequest", () => {
     expect(replayed).toBe(first);
     const second = pushPendingRequest(replayed, { requestId: "p2", toolName: "Bash" });
     expect(second.map((p) => p.requestId)).toEqual(["p1", "p2"]);
+  });
+});
+
+describe("keepOpenRequests", () => {
+  const plan = { requestId: "plan", toolName: "ExitPlanMode" };
+  const bash = { requestId: "bash", toolName: "Bash" };
+
+  it("drops what was settled while the page was away, and keeps the entries that are still open", () => {
+    const kept = keepOpenRequests([plan, bash], new Set(["plan"]));
+    expect(kept).toHaveLength(1);
+    // The entry itself, not a copy: the card and the Plan tab are drawn from it.
+    expect(kept[0]).toBe(plan);
+    expect(keepOpenRequests([plan, bash], new Set())).toEqual([]);
+  });
+
+  it("changes nothing when everything on screen is still open", () => {
+    const prev = [plan, bash];
+    expect(keepOpenRequests(prev, new Set(["bash", "plan", "another"]))).toBe(prev);
+    const none: (typeof plan)[] = [];
+    expect(keepOpenRequests(none, new Set(["plan"]))).toBe(none);
   });
 });
