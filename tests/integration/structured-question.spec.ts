@@ -18,7 +18,9 @@
 //
 // Fix: on session:connect the server now re-sends pending question/permission
 // requests BEFORE history, so the client has pendingQuestions populated
-// before processing the history snapshot.
+// before processing the history snapshot. (The chat has one place for a waiting
+// question now, drawn from the pending entry alone, so the order still decides
+// how soon the card is there.)
 
 import { execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";

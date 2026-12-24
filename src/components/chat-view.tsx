@@ -15,7 +15,7 @@ import { formatDuration } from "@/lib/format-time";
 import { pathBasename } from "@/lib/path";
 import { anchorCorrection, anchorFromItems, type ReadingAnchor } from "@/lib/reading-anchor";
 import { grownRenderWindow, type ListShape } from "@/lib/render-window";
-import { pairQuestionBlocks, splitAtQuestion } from "@/lib/split-question-blocks";
+import { splitAtQuestion } from "@/lib/split-question-blocks";
 import { turnStartAnchor } from "@/lib/turn-anchor";
 import { cn } from "@/lib/utils";
 import type { Provider } from "@/types";
@@ -180,14 +180,10 @@ export function ChatView({
   const visibleMessages = useMemo(() => uniqueMessages.slice(startIndex), [uniqueMessages, startIndex]);
   const hasMoreAbove = startIndex > 0;
 
-  // One card per pending question: each unanswered question block gets the
-  // request at its own position, rather than every block getting the first.
+  // One card per question still waiting, at the foot of the chat and nowhere
+  // else. The message that asked arrives after the question does, and a card
+  // that moved into it then was a new card, without the answer being picked.
   const unansweredQuestions = useMemo(() => pendingQuestions.filter((q) => !q.answered), [pendingQuestions]);
-  // Only a question the parent itself asked has a block in this transcript. A
-  // child's question is never inline, so pairing skips agent-tagged requests;
-  // otherwise the parent's block would render the child's question and agent.
-  const inlineQuestions = useMemo(() => unansweredQuestions.filter((q) => !q.agent), [unansweredQuestions]);
-  const questionPairing = useMemo(() => pairQuestionBlocks(visibleMessages), [visibleMessages]);
 
   // "Worked for" duration, keyed by the assistant message that ENDS a turn:
   // the next visible message is a user prompt, or it is the last message and the
@@ -574,13 +570,6 @@ export function ChatView({
                 const { before, questionBlock, after } = splitAtQuestion(msg.blocks || []);
 
                 if (questionBlock) {
-                  // Pair this block with its OWN pending request by position (see
-                  // pairQuestionBlocks). Taking the first unanswered one for every
-                  // block rendered a single request as several identical cards.
-                  const slot = questionPairing.get(msg.id);
-                  const pending = slot === undefined ? undefined : inlineQuestions[slot];
-                  const hasOutput = !!questionBlock.toolUse.output;
-
                   return (
                     <div key={msg.id} data-message-id={msg.id} className="space-y-4">
                       {before.length > 0 && (
@@ -594,20 +583,15 @@ export function ChatView({
                           onToggleSelect={toggleSelect}
                         />
                       )}
-                      <div className="flex w-full justify-start">
-                        <div className="max-w-[85%]">
-                          {hasOutput ? (
+                      {/* Until it is answered, the question is the card at the
+                          foot of the chat (see unansweredQuestions). */}
+                      {questionBlock.toolUse.output && (
+                        <div className="flex w-full justify-start">
+                          <div className="max-w-[85%]">
                             <QuestionCard tool={questionBlock.toolUse} />
-                          ) : pending ? (
-                            <QuestionPrompt
-                              questions={parseQuestionsFromInput(pending.questions)}
-                              onSubmit={respondToQuestion}
-                              requestId={pending.requestId}
-                              agent={pending.agent}
-                            />
-                          ) : null}
+                          </div>
                         </div>
-                      </div>
+                      )}
                       {after.length > 0 && (
                         <MessageBubble
                           message={{ ...msg, blocks: after, content: "" }}
@@ -640,7 +624,7 @@ export function ChatView({
                 </div>
               );
             })}
-            {(isResponding || errorActive) && pendingPermissions.length === 0 && !pendingQuestions.some((q) => !q.answered) && (
+            {(isResponding || errorActive) && pendingPermissions.length === 0 && unansweredQuestions.length === 0 && (
               <div className="flex items-center gap-2 text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 {elapsedMs != null && (
@@ -733,31 +717,18 @@ export function ChatView({
                 <PermissionPrompt key={p.requestId} permission={p} onRespond={respondToPermission} />
               ),
             )}
-            {pendingQuestions.some((q) => !q.answered) &&
-              (() => {
-                // Only an UNANSWERED inline block (no output) means Place1 is
-                // already showing the prompt. An answered block (output set)
-                // renders as a QuestionCard and must NOT suppress a new question's
-                // standalone prompt — that stranded follow-up questions. A child's
-                // question has no block here, so it is never covered by one.
-                const hasUnansweredInline = visibleMessages.some(
-                  (m) =>
-                    m.role === "assistant" &&
-                    (m.blocks || []).some((b) => b.type === "tool_use" && b.toolUse.name === "AskUserQuestion" && !b.toolUse.output),
-                );
-                return pendingQuestions.filter((q) => !q.answered && (q.agent || !hasUnansweredInline));
-              })().map((q) => (
-                <div key={q.requestId} className="flex w-full justify-start">
-                  <div className="max-w-[85%]">
-                    <QuestionPrompt
-                      questions={parseQuestionsFromInput(q.questions)}
-                      onSubmit={respondToQuestion}
-                      requestId={q.requestId}
-                      agent={q.agent}
-                    />
-                  </div>
+            {unansweredQuestions.map((q) => (
+              <div key={q.requestId} className="flex w-full justify-start">
+                <div className="max-w-[85%]">
+                  <QuestionPrompt
+                    questions={parseQuestionsFromInput(q.questions)}
+                    onSubmit={respondToQuestion}
+                    requestId={q.requestId}
+                    agent={q.agent}
+                  />
                 </div>
-              ))}
+              </div>
+            ))}
             {modelPicker !== null && (
               <ModelPicker
                 currentModel={modelPicker}

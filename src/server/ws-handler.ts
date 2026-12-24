@@ -441,8 +441,8 @@ export function createWebSocketHandler(
             // Re-emit any pending permission/question requests BEFORE the
             // history snapshot. Otherwise, on reconnect the client lands the
             // assistant message with the AskUserQuestion tool_use first, and
-            // chat-view's Place1 renders nothing until question:request
-            // arrives 80+ms later — the chat looks stuck.
+            // shows no card for it until question:request arrives 80+ms
+            // later — the chat looks stuck.
             const pendingReqsEarly = sessionManager.getPendingRequests(msg.sessionId);
             for (const req of pendingReqsEarly) {
               if (req.type === "question") {

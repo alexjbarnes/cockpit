@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, Circle, MessageCircleQuestion, Pencil } from "lucide-react";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RequestAgent, ToolUse } from "@/types";
 
 interface QuestionOption {
@@ -111,11 +111,21 @@ interface QuestionPromptProps {
 
 const OTHER_LABEL = "__other__";
 
+/** What has been picked so far, by request. A page clears its cards when it
+ *  reconnects and draws them again from what the server still holds, and each
+ *  would come back blank. Kept after a submit too: an answer lost with the
+ *  connection brings the question back, ready to be sent again. */
+const drafts = new Map<string, { selections: Record<string, string>; otherTexts: Record<string, string> }>();
+
 export function QuestionPrompt({ questions, requestId, onSubmit, agent, submitLabel = "Submit" }: QuestionPromptProps) {
-  const [selections, setSelections] = useState<Record<string, string>>({});
-  const [otherTexts, setOtherTexts] = useState<Record<string, string>>({});
+  const [selections, setSelections] = useState<Record<string, string>>(() => drafts.get(requestId)?.selections ?? {});
+  const [otherTexts, setOtherTexts] = useState<Record<string, string>>(() => drafts.get(requestId)?.otherTexts ?? {});
   const [submitted, setSubmitted] = useState(false);
   const otherInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+
+  useEffect(() => {
+    drafts.set(requestId, { selections, otherTexts });
+  }, [requestId, selections, otherTexts]);
 
   const toggleSelection = useCallback(
     (questionText: string, label: string) => {

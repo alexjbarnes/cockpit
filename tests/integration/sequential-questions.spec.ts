@@ -12,6 +12,7 @@
 //     question's now-answered block, and it also mapped answered entries.
 // Net: the follow-up question (only present in pendingQuestions, with no inline
 // block of its own yet) rendered nowhere. Single-question tests never hit it.
+// A waiting question has one place now, at the foot of the chat.
 
 import { execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
