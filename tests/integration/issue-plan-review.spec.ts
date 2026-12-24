@@ -32,6 +32,14 @@ const REQUIREMENT = "We need a greeting file.";
 const PLAN_V1 = "# Add a greeting\n\n1. Create hello.txt\n2. Write the word hello into it\n";
 const PLAN_V2 = "# Add a greeting\n\n1. Create hello.txt in the docs folder\n2. Write the word hello into it\n3. Add a test for it\n";
 
+function callId(events: ReturnType<typeof toolUseResponse>): string {
+  for (const e of events) {
+    const block = (e.data as { content_block?: { type?: string; id?: string } }).content_block;
+    if (block?.type === "tool_use" && block.id) return block.id;
+  }
+  throw new Error("no tool call in these events");
+}
+
 /** Set ISSUE_PLAN_SHOTS to a folder to keep a picture of each step. */
 const SHOTS = process.env.ISSUE_PLAN_SHOTS;
 async function shot(page: Page, name: string): Promise<void> {
@@ -83,10 +91,14 @@ test("an agent's plan is reviewed on the issue, sent back, revised and approved"
 
     // The agent's half: an unattended run writes the plan through the tool
     // and hands the issue to a person.
+    // Matched on what each request carries, not on their order: the CLI sends
+    // a request of its own beside the first, which would use up a turn.
+    const write = toolUseResponse("mcp__cockpit-config__set_issue_plan", { key, content: PLAN_V1 });
+    const move = toolUseResponse("mcp__cockpit-config__update_issue", { key, status: "Plan Review" });
     harness.mock.setScript([
-      { events: toolUseResponse("mcp__cockpit-config__set_issue_plan", { key, content: PLAN_V1 }) },
-      { events: toolUseResponse("mcp__cockpit-config__update_issue", { key, status: "Plan Review" }) },
-      { events: textResponse("Planned.") },
+      { match: callId(move), events: textResponse("Planned.") },
+      { match: callId(write), events: move },
+      { events: write },
     ]);
     const jobRes = await page.request.post(`${harness.cockpitUrl}/api/jobs`, {
       data: {

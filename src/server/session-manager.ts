@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { v4 as uuidv4 } from "uuid";
 import { capBackgroundTasks, isTerminalTaskStatus, reconcileBackgroundTasks } from "@/lib/agent-tasks";
@@ -61,6 +60,7 @@ import type { HarnessProcess, HarnessProcessCallbacks, HarnessSpawnConfig } from
 import type { PermissionAnswerer } from "./hook-router";
 import { getJob, getJobSessionIds } from "./job-storage";
 import { COCKPIT_AGENT_SYSTEM_PROMPT } from "./mcp/cockpit-agent-prompt";
+import { removeMcpConfigFile, writeMcpConfigFile } from "./mcp/config-file";
 import {
   clearToken,
   type RunContext,
@@ -68,6 +68,7 @@ import {
   registerRunContext,
   registerSessionContext,
   registerWorkflowRunContext,
+  registerWorkingDir,
   type WorkflowRunContext,
 } from "./mcp/run-context";
 import { getNotificationSettings } from "./notification-settings";
@@ -297,23 +298,6 @@ interface Session {
    *  tell "process died" from "still spawning". */
   spawning?: boolean;
   /** Cumulative token counts for the current session (used by /cost). */
-}
-
-export function buildMcpConfigArg(url: string, token: string): { path: string } {
-  const dir = path.join(tmpdir(), "cockpit-mcp-config");
-  mkdirSync(dir, { recursive: true });
-  const filePath = path.join(dir, `${token.slice(0, 16)}.json`);
-  const config = {
-    mcpServers: {
-      "cockpit-config": {
-        type: "http",
-        url: `${url}/mcp`,
-        headers: { Authorization: `Bearer ${token}` },
-      },
-    },
-  };
-  writeFileSync(filePath, JSON.stringify(config, null, 2), { mode: 0o600 });
-  return { path: filePath };
 }
 
 /**
@@ -1354,12 +1338,7 @@ export class SessionManager {
     }
     if (session.mcpToken) {
       clearToken(session.mcpToken);
-      const configPath = path.join(tmpdir(), "cockpit-mcp-config", `${session.mcpToken.slice(0, 16)}.json`);
-      try {
-        unlinkSync(configPath);
-      } catch {
-        /* best effort */
-      }
+      removeMcpConfigFile(session.mcpToken);
     }
     this.dropAllPendingRequests(session, id);
     session.emitter.removeAllListeners();
@@ -3718,11 +3697,7 @@ Additional Cockpit rules beyond the CLI's defaults:
     if (cockpitMcp) {
       if (session.mcpToken) {
         clearToken(session.mcpToken);
-        try {
-          unlinkSync(path.join(tmpdir(), "cockpit-mcp-config", `${session.mcpToken.slice(0, 16)}.json`));
-        } catch {
-          /* best effort */
-        }
+        removeMcpConfigFile(session.mcpToken);
       }
       const token = randomBytes(24).toString("hex");
       if (session.cockpitAgent) {
@@ -3734,8 +3709,9 @@ Additional Cockpit rules beyond the CLI's defaults:
       } else {
         registerSessionContext(token, sessionId, session.info.name);
       }
+      registerWorkingDir(token, session.info.cwd);
       session.mcpToken = token;
-      mcpConfigPath = buildMcpConfigArg(cockpitMcp.getUrl(), token).path;
+      mcpConfigPath = writeMcpConfigFile(cockpitMcp.getUrl(), token);
     }
 
     // Matches the original buildContent/buildPtyText call's unconditional side

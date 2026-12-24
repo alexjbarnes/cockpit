@@ -46,6 +46,7 @@ A skill a workflow runs has nobody watching it, so it must:
 - read the issue with `get_issue`: the description is the requirement, `plan` the plan with any review feedback, the comments what came before;
 - work in the directory it is given, and make no worktree or branch of its own;
 - write the plan with `set_issue_plan`, if planning is its job, and leave the description alone;
+- give long text it already has in a file as the file's path (`contentFile` for a plan, `bodyFile` for a comment, `descriptionFile` for a description), rather than writing it out again;
 - ask, with `add_issue_questions`, only when the outcome depends on the answer, then stop without moving the issue;
 - finish by moving the issue with `update_issue` to one of the statuses it is told it may use, and say itself which of them fits which outcome.
 

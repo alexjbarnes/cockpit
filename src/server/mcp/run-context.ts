@@ -31,6 +31,9 @@ export type McpCaller =
 
 const tokens = new Map<string, McpCaller>();
 
+/** The directory each token's CLI was started in. */
+const workingDirs = new Map<string, string>();
+
 export function registerAuthToken(token: string): void {
   tokens.set(token, { kind: "assistant" });
 }
@@ -45,6 +48,14 @@ export function registerWorkflowRunContext(token: string, ctx: WorkflowRunContex
 
 export function registerSessionContext(token: string, sessionId: string, sessionName: string): void {
   tokens.set(token, { kind: "session", sessionId, sessionName });
+}
+
+export function registerWorkingDir(token: string, cwd: string): void {
+  workingDirs.set(token, cwd);
+}
+
+export function lookupWorkingDir(token: string): string | undefined {
+  return workingDirs.get(token);
 }
 
 export function lookupCaller(token: string): McpCaller | null {
@@ -68,4 +79,5 @@ export function isValidToken(token: string): boolean {
 
 export function clearToken(token: string): void {
   tokens.delete(token);
+  workingDirs.delete(token);
 }

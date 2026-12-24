@@ -65,7 +65,9 @@ import type {
   WorkflowStatusRule,
 } from "@/types";
 import { ISSUE_STATUSES, SIMPLE_SCHEDULE_FREQUENCIES } from "@/types";
+import { removeMcpConfigFile } from "./config-file";
 import { isValidToken, lookupCaller, type McpCaller } from "./run-context";
+import { textArgument, textFileParam } from "./text-file";
 
 interface McpServerEntry {
   command?: string;
@@ -993,13 +995,14 @@ const TOOL_DEFINITIONS = [
   {
     name: "create_issue",
     description:
-      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one. It starts in the "Backlog" status unless `status` names another status on the project\'s board.',
+      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one. It starts in the "Backlog" status unless `status` names another status on the project\'s board. To file several issues, or long ones, call this once for each with the text in a file (`descriptionFile`), rather than reaching this server from a script.',
     inputSchema: {
       type: "object",
       properties: {
         project: { type: "string", description: 'Project id or prefix (e.g. "CK") to create the issue under.' },
         title: { type: "string" },
         description: { type: "string", description: "Markdown body. Optional." },
+        descriptionFile: textFileParam("description"),
         status: {
           type: "string",
           description: "A status on the project's board (from list_projects), e.g. Backlog or Refine Ready. Omit for Backlog.",
@@ -1020,6 +1023,7 @@ const TOOL_DEFINITIONS = [
         key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
         title: { type: "string" },
         description: { type: "string" },
+        descriptionFile: textFileParam("description"),
         status: {
           type: "string",
           description:
@@ -1082,9 +1086,10 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
-        body: { type: "string", description: "Markdown, as long as you need." },
+        body: { type: "string", description: "Markdown, as long as you need. Give this or `bodyFile`." },
+        bodyFile: textFileParam("body"),
       },
-      required: ["key", "body"],
+      required: ["key"],
     },
   },
   {
@@ -1160,9 +1165,13 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         key: { type: "string", description: 'Issue key, e.g. "CK-12".' },
-        content: { type: "string", description: "The whole plan, as markdown. Open with a top-level heading that names it." },
+        content: {
+          type: "string",
+          description: "The whole plan, as markdown. Open with a top-level heading that names it. Give this or `contentFile`.",
+        },
+        contentFile: textFileParam("content"),
       },
-      required: ["key", "content"],
+      required: ["key"],
     },
   },
   {
@@ -2287,14 +2296,15 @@ async function handleToolCall(
         if (!key) {
           return { content: [{ type: "text", text: JSON.stringify({ error: "key is required" }) }], isError: true };
         }
-        const written = writeIssuePlan(key, args.content, actorFromCaller(caller), Date.now(), { embedImages: true });
+        const { text, file } = textArgument(args, "content", token);
+        const written = writeIssuePlan(key, text, actorFromCaller(caller), Date.now(), { embedImages: true });
         return {
           content: [
             {
               type: "text",
               text: JSON.stringify(
                 written.created
-                  ? { written: { version: written.version.n } }
+                  ? { written: { version: written.version.n }, contentFile: file }
                   : {
                       unchanged: { version: written.version.n },
                       note: "This is the same text as the newest version, so no new version was made.",
@@ -2345,7 +2355,8 @@ async function handleToolCall(
           return { content: [{ type: "text", text: JSON.stringify({ error: `Unknown project: ${projectArg}` }) }], isError: true };
         }
 
-        const description = typeof args.description === "string" ? args.description : undefined;
+        const { text, file } = textArgument(args, "description", token);
+        const description = typeof text === "string" ? text : undefined;
         const status = typeof args.status === "string" ? args.status.trim() : undefined;
 
         let priority: 0 | 1 | 2 | 3 | 4 | undefined;
@@ -2375,7 +2386,8 @@ async function handleToolCall(
         const actor = actorFromCaller(caller);
         const issue = buildIssue({ projectId: project.id, title, description, status, priority, labels }, actor);
         saveIssue(issue);
-        return { content: [{ type: "text", text: JSON.stringify({ created: issue }, null, 2) }] };
+        const reply = file ? { created: issueSummary(issue), descriptionFile: file } : { created: issue };
+        return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }
       case "update_issue": {
         const key = typeof args.key === "string" ? args.key.trim() : "";
@@ -2394,11 +2406,12 @@ async function handleToolCall(
           }
           patch.title = args.title;
         }
-        if (args.description !== undefined) {
-          if (typeof args.description !== "string") {
+        const { text: description, file } = textArgument(args, "description", token);
+        if (description !== undefined) {
+          if (typeof description !== "string") {
             return { content: [{ type: "text", text: JSON.stringify({ error: "description must be a string" }) }], isError: true };
           }
-          patch.description = args.description;
+          patch.description = description;
         }
         const allowedStatuses = allowedStatusesFor(getProject(issue.projectId));
         if (args.status !== undefined) {
@@ -2441,7 +2454,10 @@ async function handleToolCall(
         // patch (see its own comment in issue-storage.ts), so this skips an
         // unnecessary write rather than re-saving unchanged data.
         if (updated !== issue) saveIssue(updated);
-        return { content: [{ type: "text", text: JSON.stringify({ before: issue, after: updated }, null, 2) }] };
+        const reply = file
+          ? { before: issueSummary(issue), after: issueSummary(updated), descriptionFile: file }
+          : { before: issue, after: updated };
+        return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }
       case "reorder_issue": {
         const key = typeof args.key === "string" ? args.key.trim() : "";
@@ -2560,10 +2576,13 @@ async function handleToolCall(
       }
       case "add_issue_comment": {
         const key = typeof args.key === "string" ? args.key.trim() : "";
-        const body = typeof args.body === "string" ? args.body : "";
+        const { text, file } = textArgument(args, "body", token);
+        const body = typeof text === "string" ? text : "";
         if (!key || !body.trim()) {
           return {
-            content: [{ type: "text", text: JSON.stringify({ error: "key and body are both required and must be non-empty" }) }],
+            content: [
+              { type: "text", text: JSON.stringify({ error: "key and body (or bodyFile) are both required and must be non-empty" }) },
+            ],
             isError: true,
           };
         }
@@ -2580,7 +2599,10 @@ async function handleToolCall(
         const updated = addIssueComment(embedded.issue, embedded.markdown, actor);
         saveIssue(updated);
         const comment = updated.comments[updated.comments.length - 1];
-        return { content: [{ type: "text", text: JSON.stringify({ added: comment, issue: updated }, null, 2) }] };
+        const reply = file
+          ? { added: { ...comment, body: undefined }, bodyFile: file, issue: issueSummary(updated) }
+          : { added: comment, issue: updated };
+        return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }
       case "add_issue_questions": {
         const key = typeof args.key === "string" ? args.key.trim() : "";
@@ -2694,6 +2716,8 @@ export class CockpitMcpServer {
           res.end(JSON.stringify({ error: "unauthorized" }));
           return;
         }
+        // The CLI has read its config file to get here, and reads it only once.
+        removeMcpConfigFile(token);
 
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         const mcpServer = new McpServer({ name: "cockpit-config", version: "1.0.0" }, { capabilities: { tools: {} } });

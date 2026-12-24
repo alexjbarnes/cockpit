@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Issue text can come from a file.** `create_issue` and `update_issue` take a `descriptionFile`, `add_issue_comment` a `bodyFile` and `set_issue_plan` a `contentFile`, each a file's path in place of the text. An agent with a long report on disk no longer has to write it all out again in the call, and the reply leaves the text out too, giving its length instead. The file must be in the agent's working directory or a temporary directory, a job's own storage counts as well, and nothing in Cockpit's own folder is read. Up to 200,000 characters.
+
 ### Fixed
+- **A session's access token is not left on disk.** The file that tells Claude Code how to reach the cockpit tools holds a token that says which session is calling, and it stayed in the temporary directory for as long as the session ran, where an agent could read it and call the tools from a script. It is now removed as soon as Claude Code has connected. Files left there by earlier runs are removed when cockpit starts, once they are a day old.
 - **Insights opens quickly on a large telemetry store.** Its charts read whole telemetry records scattered across the database, so on a gigabyte store the first open of a 30-day view took up to half a minute and could time out, and opening the page also counted every record stored. Each kind of record now has a small index holding only the fields the charts use, and views open in well under a second. A store from before this gets the indexes in the background the first time cockpit opens it; Insights works meanwhile, at its old speed.
 
 ## [0.12.0] - 2026-12-23

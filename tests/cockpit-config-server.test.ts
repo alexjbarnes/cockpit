@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,10 +16,28 @@ vi.mock("@/server/singleton", () => ({
 
 import { setDefaults } from "@/server/defaults";
 import { getInboxMessages } from "@/server/inbox";
-import { answerIssueQuestions, buildProject, getIssue, getProject, loadProjects, saveIssue, saveProject } from "@/server/issue-storage";
+import { readIssuePlan } from "@/server/issue-plan";
+import {
+  answerIssueQuestions,
+  buildProject,
+  getIssue,
+  getProject,
+  loadIssues,
+  loadProjects,
+  saveIssue,
+  saveProject,
+} from "@/server/issue-storage";
 import { saveRun } from "@/server/job-storage";
 import { CockpitMcpServer } from "@/server/mcp/cockpit-config-server";
-import { registerAuthToken, registerRunContext, registerSessionContext, registerWorkflowRunContext } from "@/server/mcp/run-context";
+import { writeMcpConfigFile } from "@/server/mcp/config-file";
+import {
+  clearToken,
+  registerAuthToken,
+  registerRunContext,
+  registerSessionContext,
+  registerWorkflowRunContext,
+  registerWorkingDir,
+} from "@/server/mcp/run-context";
 import { setNotificationSettings } from "@/server/notification-settings";
 import { getJobScheduler } from "@/server/singleton";
 import { setProjectWorkflow, workflowForProject } from "@/server/workflow-storage";
@@ -111,6 +129,28 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
   it("rejects request with invalid token", async () => {
     const res = await mcpPost({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }, "invalid-token-xyz");
     expect(res.status).toBe(401);
+  });
+
+  // The file holds the session's token, so it goes as soon as the CLI it was
+  // written for has read it and connected, and not because anybody else called.
+  it("removes a session's config file on its first request", async () => {
+    const owner = "c0ffee00c0ffee00-first-request";
+    registerSessionContext(owner, "session-first-request", "First Request");
+    const file = writeMcpConfigFile(baseUrl, owner);
+    try {
+      const list = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+      expect((await mcpPost(list)).status).toBe(200);
+      expect((await mcpPost(list, "c0ffee00c0ffee00-somebody-else")).status).toBe(401);
+      expect(existsSync(file)).toBe(true);
+
+      expect((await mcpPost(list, owner)).status).toBe(200);
+      expect(existsSync(file)).toBe(false);
+      // The token itself still works: the CLI goes on using it.
+      expect((await mcpPost(list, owner)).status).toBe(200);
+    } finally {
+      rmSync(file, { force: true });
+      clearToken(owner);
+    }
   });
 
   it("returns 404 for non-/mcp paths", async () => {
@@ -2520,6 +2560,97 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           const denied = (await callToolAsParsed(ISSUE_JOB_TOKEN, name, { reusable: "Frontend" })) as { error: string };
           expect(denied.error, name).toBe(`${name} is only available to: assistant, session`);
         }
+      });
+    });
+
+    describe("text from a file", () => {
+      let dir: string;
+      const MARK = "A line only the file has.";
+
+      beforeAll(() => {
+        dir = mkdtempSync(join(tmpdir(), "cockpit-issue-text-"));
+        registerWorkingDir(ISSUE_SESSION_TOKEN, dir);
+      });
+      afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+      function put(name: string, text: string): string {
+        const file = join(dir, name);
+        writeFileSync(file, text);
+        return file;
+      }
+
+      /** The reply as the model gets it, checked for not repeating the text. */
+      async function call(name: string, args: Record<string, unknown>): Promise<Record<string, any>> {
+        const reply = await callToolAsParsed(ISSUE_SESSION_TOKEN, name, args);
+        expect(JSON.stringify(reply)).not.toContain(MARK);
+        return reply as Record<string, any>;
+      }
+
+      it("becomes the description, comment and plan word for word, and the reply says only how long it was", async () => {
+        const body = `# Finding\n\n${MARK}\n\n| a | b |\n|---|---|\n| <1> | &amp; “x” |\n${"Evidence.\n".repeat(3000)}`;
+        const file = put("finding.md", body);
+        const from = { path: file, characters: body.length };
+
+        const created = await call("create_issue", {
+          project: "ISSA",
+          title: "From a file",
+          descriptionFile: file,
+          status: "Refine Ready",
+        });
+        const key = created.created.key as string;
+        expect(created).toMatchObject({ created: { title: "From a file", status: "Refine Ready" }, descriptionFile: from });
+        expect(getIssue(key)?.description).toBe(body);
+
+        const longer = `${body}One more.\n`;
+        const updated = await call("update_issue", { key, status: "Refining", descriptionFile: put("finding-2.md", longer) });
+        expect(updated).toMatchObject({
+          before: { key, status: "Refine Ready" },
+          after: { key, status: "Refining" },
+          descriptionFile: { characters: longer.length },
+        });
+        expect(getIssue(key)?.description).toBe(longer);
+
+        const commented = await call("add_issue_comment", { key, bodyFile: file });
+        expect(commented).toMatchObject({ added: { author: { kind: "session" } }, bodyFile: from, issue: { key, commentCount: 1 } });
+        expect(getIssue(key)?.comments[0]).toMatchObject({ id: commented.added.id, body });
+
+        const planned = await call("set_issue_plan", { key, contentFile: file });
+        expect(planned).toEqual({ written: { version: 1 }, contentFile: from });
+        expect(readIssuePlan(key).versions[0].content).toBe(body);
+      });
+
+      it("takes in the pictures a comment's file names, as it does for one written out", async () => {
+        const created = await call("create_issue", { project: "ISSA", title: "Pictures from a file" });
+        const key = created.created.key as string;
+        const picture = put("shot.png", "png bytes");
+        await call("add_issue_comment", { key, bodyFile: put("comment.md", `Done.\n\n![Phone width](${picture})`) });
+        const issue = getIssue(key);
+        expect(issue?.comments[0].body).toBe(`Done.\n\n![Phone width](/api/issues/${key}/attachments/${issue?.attachments[0].id})`);
+      });
+
+      it("refuses a file it cannot use, or both forms at once, and writes nothing", async () => {
+        const created = await call("create_issue", { project: "ISSA", title: "Refusals", description: "As it was" });
+        const key = created.created.key as string;
+        const file = put("text.md", MARK);
+        const count = loadIssues(projectA.id).length;
+
+        for (const [tool, args, reason] of [
+          ["create_issue", { project: "ISSA", title: "x", descriptionFile: join(dir, "missing.md") }, "does not exist"],
+          ["create_issue", { project: "ISSA", title: "x", description: "y", descriptionFile: file }, "not both"],
+          ["update_issue", { key, descriptionFile: "text.md" }, "absolute path"],
+          ["add_issue_comment", { key, bodyFile: join(process.cwd(), "package.json") }, "must be inside one of"],
+          [
+            "set_issue_plan",
+            { key, contentFile: join(process.env.COCKPIT_CONFIG_DIR as string, "projects.json") },
+            "must be inside one of",
+          ],
+        ] as const) {
+          expect((await call(tool, args)).error, `${tool} ${reason}`).toContain(reason);
+        }
+
+        expect(loadIssues(projectA.id)).toHaveLength(count);
+        expect(getIssue(key)).toMatchObject({ description: "As it was", comments: [] });
+        expect(readIssuePlan(key).versions).toEqual([]);
       });
     });
 

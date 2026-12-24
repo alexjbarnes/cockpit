@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("node:child_process", () => ({
   spawn: vi.fn(() => {
@@ -71,11 +72,13 @@ vi.mock("@/server/pty-runtime", () => {
 const mockRegisterAuthToken = vi.fn();
 const mockRegisterRunContext = vi.fn();
 const mockRegisterSessionContext = vi.fn();
+const mockRegisterWorkingDir = vi.fn();
 const mockClearToken = vi.fn();
 vi.mock("@/server/mcp/run-context", () => ({
   registerAuthToken: (t: string) => mockRegisterAuthToken(t),
   registerRunContext: (t: string, ctx: unknown) => mockRegisterRunContext(t, ctx),
   registerSessionContext: (t: string, sessionId: string, sessionName: string) => mockRegisterSessionContext(t, sessionId, sessionName),
+  registerWorkingDir: (t: string, cwd: string) => mockRegisterWorkingDir(t, cwd),
   isValidToken: vi.fn(() => true),
   lookupRunContext: vi.fn(() => null),
   lookupCaller: vi.fn(() => null),
@@ -115,6 +118,12 @@ describe("SessionManager MCP token lifecycle", () => {
     manager = new SessionManager({ defaultRuntime: "stream" });
   });
 
+  afterEach(() => {
+    // Each spawn writes a config file, and there is no CLI here to connect and
+    // have it removed.
+    for (const session of manager.listKnownSessions()) manager.destroySession(session.id);
+  });
+
   it("spawning a cockpit-agent session registers a token and sets mcpToken", () => {
     const info = manager.createSession("/tmp", undefined, { cockpitAgent: true });
     const mgr = manager as unknown as { sessions: Map<string, Record<string, unknown>>; spawnProcess: (s: unknown, id: string) => void };
@@ -145,6 +154,7 @@ describe("SessionManager MCP token lifecycle", () => {
     expect(sessionId).toBe(info.id);
     expect(sessionName).toBe("my-session-name");
     expect(s!.mcpToken).toBe(token);
+    expect(mockRegisterWorkingDir).toHaveBeenCalledWith(token, "/tmp");
     // A plain session must never be registered as the assistant or a job.
     expect(mockRegisterAuthToken).not.toHaveBeenCalled();
     expect(mockRegisterRunContext).not.toHaveBeenCalled();
@@ -199,6 +209,28 @@ describe("SessionManager MCP token lifecycle", () => {
     await manager.destroySession(info.id);
 
     expect(mockClearToken).toHaveBeenCalledWith(token);
+  });
+
+  it("a CLI that never connected leaves no config file behind once it is replaced or its session goes", () => {
+    const info = manager.createSession("/tmp");
+    const mgr = manager as unknown as { sessions: Map<string, unknown>; spawnProcess: (s: unknown, id: string) => void };
+    const configFile = (call: number) => {
+      const args = vi.mocked(spawn).mock.calls[call][1] as string[];
+      return args[args.indexOf("--mcp-config") + 1];
+    };
+    const s = mgr.sessions.get(info.id);
+
+    mgr.spawnProcess(s, info.id);
+    const first = configFile(0);
+    expect(existsSync(first)).toBe(true);
+
+    mgr.spawnProcess(s, info.id);
+    const second = configFile(1);
+    expect(second).not.toBe(first);
+    expect([existsSync(first), existsSync(second)]).toEqual([false, true]);
+
+    manager.destroySession(info.id);
+    expect(existsSync(second)).toBe(false);
   });
 
   it("cockpit-agent stream spawn includes --append-system-prompt", () => {

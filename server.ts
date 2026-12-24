@@ -13,6 +13,7 @@ import { startHealthProbe } from "./src/server/health-probe";
 import { HookRouter } from "./src/server/hook-router";
 import { JobScheduler } from "./src/server/job-scheduler";
 import { CockpitMcpServer } from "./src/server/mcp/cockpit-config-server";
+import { sweepMcpConfigFiles } from "./src/server/mcp/config-file";
 import { getCockpitDir } from "./src/server/paths";
 import { startCatalogSync } from "./src/server/provider-catalog";
 import { resolveProxyUpstream, startBuiltinModelSync } from "./src/server/providers";
@@ -122,6 +123,7 @@ async function main() {
     await cockpitMcp.start();
     setCockpitMcp(cockpitMcp);
     logDiag("-", "mcp-listening", { url: cockpitMcp.getUrl() });
+    void sweepMcpConfigFiles().then((removed) => logDiag("-", "mcp-config-swept", { removed }));
   } catch (err) {
     // As with the format proxy, a start FAILURE stays on stderr: debug logging
     // is off by default, so a debug-only record would be written nowhere.
