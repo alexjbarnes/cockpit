@@ -7451,6 +7451,7 @@ describe("SessionManager manual stop", () => {
 
       // A later open (or server restart) spawns the resumed CLI idle rather
       // than typing the continuation prompt and running the stopped turn.
+      session.harnessProcess = null;
       const mockSpawn = vi.mocked(spawn);
       const before = mockSpawn.mock.calls.length;
       (manager as any).spawnProcess(session, info.id);

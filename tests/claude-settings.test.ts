@@ -284,6 +284,21 @@ describe("prepareHookSettings", () => {
     expect(existsSync(settingsPath)).toBe(false);
   });
 
+  it("writes nothing for a spawn that has been called off", async () => {
+    // Its replacement writes the same file, so a late write from the old one
+    // would hand the new CLI the old one's settings.
+    const opts = { sessionId: "test-session-called-off", hookUrl: "http://127.0.0.1:1", hookToken: "tok" };
+    cleanupIds.push(opts.sessionId);
+    const stop = new AbortController();
+    const calledOff = expect(prepareHookSettings({ ...opts, allowList: ["Old(*)"], signal: stop.signal })).rejects.toThrow("called off");
+    stop.abort(new Error("called off"));
+    const { settingsPath } = await prepareHookSettings({ ...opts, allowList: ["New(*)"], signal: new AbortController().signal });
+    await calledOff;
+    const text = readFileSync(settingsPath, "utf-8");
+    expect(text).toContain("New(*)");
+    expect(text).not.toContain("Old(*)");
+  });
+
   it("quotes bridge paths containing spaces", async () => {
     const original = process.env.COCKPIT_HOOK_BRIDGE_BIN;
     // Force the resolver cache to miss by clearing and pointing at a temp file

@@ -87,6 +87,10 @@ export interface HookSettingsOptions {
   /** Send the CLI's OpenTelemetry to cockpit's receiver under this token,
    *  naming the provider that serves the spawn's model. */
   telemetry?: { token: string; baseUrl: string; providerId?: string };
+  /** Aborted when the spawn this is for has been called off. Nothing is
+   *  written then: the file goes by the session's id, and the session's next
+   *  spawn may already be writing its own. */
+  signal?: AbortSignal;
 }
 
 export interface HookSettingsArtifact {
@@ -163,6 +167,7 @@ export async function prepareHookSettings(opts: HookSettingsOptions): Promise<Ho
     ...(telemetry?.env ? { env: { ...(isPlainObject(base.env) ? base.env : {}), ...telemetry.env } } : {}),
   };
 
+  opts.signal?.throwIfAborted();
   const settingsPath = path.join(dir, `${opts.sessionId}.json`);
   await writeFile(settingsPath, JSON.stringify(settings, null, 2), { mode: 0o600 });
 

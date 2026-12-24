@@ -152,10 +152,11 @@ export class HookRouter {
    * session respawned before its old process finished cleaning up has already
    * registered again under the same id, and the old cleanup must not remove
    * the new spawn's registration (which turned every later hook into a 403).
+   * Returns false in that case, when the session's id belongs to a newer spawn.
    */
-  unregister(sessionId: string, token?: string): void {
+  unregister(sessionId: string, token?: string): boolean {
     const registered = this.sessions.get(sessionId);
-    if (registered && token !== undefined && registered.token !== token) return;
+    if (registered && token !== undefined && registered.token !== token) return false;
     if (registered) {
       for (const res of registered.pendingResponses) {
         if (!res.writableEnded) {
@@ -167,6 +168,7 @@ export class HookRouter {
       registered.pendingResponses.clear();
     }
     this.sessions.delete(sessionId);
+    return true;
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

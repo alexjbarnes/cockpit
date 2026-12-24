@@ -18,6 +18,15 @@ import type {
 // into later. Widen the union and add a HARNESS_REGISTRY entry when it lands.
 export type HarnessId = "claude";
 
+/** What a process's `ready` rejects with when it was killed while it was still
+ *  starting. That is not a failure: whoever killed it has said what comes next. */
+export class StartCancelledError extends Error {
+  constructor() {
+    super("Stopped while starting");
+    this.name = "StartCancelledError";
+  }
+}
+
 export interface HarnessCapabilities {
   supportsPty: boolean;
   supportsSkills: boolean;

@@ -176,7 +176,7 @@ describe("HookRouter + bridge round-trip", () => {
     const sessionId = "session-respawned";
     const oldToken = router.register(sessionId, {});
     const newToken = router.register(sessionId, { onStop: () => {} });
-    router.unregister(sessionId, oldToken);
+    expect(router.unregister(sessionId, oldToken)).toBe(false);
     const send = (token: string) =>
       fetch(`${url}/hook/Stop`, {
         method: "POST",
@@ -184,7 +184,7 @@ describe("HookRouter + bridge round-trip", () => {
         body: "{}",
       });
     expect((await send(newToken)).status).toBe(200);
-    router.unregister(sessionId, newToken);
+    expect(router.unregister(sessionId, newToken)).toBe(true);
     expect((await send(newToken)).status).toBe(403);
   });
 

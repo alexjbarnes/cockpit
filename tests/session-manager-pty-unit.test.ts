@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ParsedEvent } from "@/server/event-parser";
 
 const ptyMocks = vi.hoisted(() => ({
@@ -158,6 +158,8 @@ vi.mock("@/server/defaults", () => ({
 }));
 
 import { TURN_CONTINUES } from "@/server/event-parser";
+import { StartCancelledError } from "@/server/harness/types";
+import { UntrustedWorkspaceError } from "@/server/pty-session";
 import { SessionManager } from "@/server/session-manager";
 
 // Drives processEvents to set status=idle without clearing ptyRuntime (unlike onExit).
@@ -1067,6 +1069,97 @@ describe("SessionManager PTY runtime (unit)", () => {
 
       manager.ensureProcess(session.id);
       expect(ptyMocks.start).not.toHaveBeenCalled();
+    });
+  });
+
+  // A session has one process. Each of these used to leave a second one
+  // running, or let the first one's end be taken for the second's.
+  describe("a start that fails or is stopped", () => {
+    /** Starts settle when the test says, and count as alive only then. */
+    function holdStarts() {
+      const settle: { resolve: () => void; reject: (err: Error) => void }[] = [];
+      ptyMocks.start.mockImplementation(() => {
+        ptyMocks.isAlive = false;
+        return new Promise<void>((resolve, reject) => {
+          settle.push({ resolve, reject });
+        });
+      });
+      return settle;
+    }
+
+    function watch(id: string) {
+      const seen: string[] = [];
+      manager.onSystem(id, (m) => seen.push(m));
+      manager.onError(id, (e) => seen.push(`error: ${e}`));
+      manager.onStatus(id, (s) => seen.push(`status: ${s}`));
+      return seen;
+    }
+
+    beforeEach(() => {
+      ptyMocks.isAlive = false;
+      ptyMocks.kill.mockClear();
+      ptyMocks.start.mockClear();
+    });
+    afterEach(() => {
+      ptyMocks.start.mockReset().mockResolvedValue(undefined);
+    });
+
+    it("stops the CLI waiting at the trust question, and asks about the directory", async () => {
+      const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+      const seen = watch(session.id);
+      ptyMocks.start.mockRejectedValueOnce(new UntrustedWorkspaceError("/tmp"));
+      manager.ensureProcess(session.id);
+      await vi.waitFor(() => expect(seen).toContain("__untrusted_dir::/tmp"));
+      expect(ptyMocks.kill).toHaveBeenCalledTimes(1);
+      expect(seen.filter((m) => m.startsWith("error:"))).toEqual([]);
+    });
+
+    it("stops the one on its way up when a message starts another", () => {
+      const starts = holdStarts();
+      const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+      manager.ensureProcess(session.id);
+      expect(ptyMocks.kill).not.toHaveBeenCalled();
+      manager.sendMessage(session.id, "hello");
+      expect(starts).toHaveLength(2);
+      expect(ptyMocks.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it("says nothing about one that was replaced, and leaves the new one's state alone", async () => {
+      const starts = holdStarts();
+      const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+      manager.ensureProcess(session.id);
+      manager.restartSession(session.id);
+      manager.sendMessage(session.id, "hello");
+      expect(starts).toHaveLength(3);
+
+      const seen = watch(session.id);
+      starts[0].reject(new StartCancelledError());
+      starts[1].reject(new StartCancelledError());
+      await new Promise((r) => setTimeout(r, 0));
+      expect(seen).toEqual([]);
+      expect(manager.listKnownSessions().find((s) => s.id === session.id)?.status).toBe("running");
+      // Still known to be starting, so a page connecting now adds no fourth.
+      manager.ensureProcess(session.id);
+      expect(starts).toHaveLength(3);
+    });
+
+    it("says so when it was carrying a message and nothing took its place", async () => {
+      const starts = holdStarts();
+      const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+      manager.sendMessage(session.id, "hello");
+      manager.setThinkingLevel(session.id, "low");
+      const seen = watch(session.id);
+      starts[0].reject(new StartCancelledError());
+      await vi.waitFor(() => expect(seen).toEqual(["The session was stopped before your message reached Claude. Send it again."]));
+    });
+
+    it("reports one that failed by itself, and stops what is left of it", async () => {
+      const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+      const seen = watch(session.id);
+      ptyMocks.start.mockRejectedValueOnce(new Error("Timed out waiting for claude REPL"));
+      manager.ensureProcess(session.id);
+      await vi.waitFor(() => expect(seen).toEqual(["error: Timed out waiting for claude REPL", "status: idle"]));
+      expect(ptyMocks.kill).toHaveBeenCalledTimes(1);
     });
   });
 

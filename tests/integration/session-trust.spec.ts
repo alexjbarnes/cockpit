@@ -13,6 +13,7 @@ import { execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { sessionClis } from "./cli-processes";
 import { expect, test } from "./fixtures";
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN ?? "claude";
@@ -55,6 +56,11 @@ test("a session in an untrusted directory asks about trust instead of failing to
     await page.getByRole("button", { name: /Trust this directory/ }).click();
     await expect(page.getByTestId("untrusted-dir-card")).toHaveCount(0, { timeout: 30_000 });
     await expect(page.getByTestId("message-input")).toBeVisible();
+
+    // The one that asked is gone, not left at its question behind the new one.
+    await expect.poll(() => sessionClis(sessionId).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(3000);
+    expect(sessionClis(sessionId)).toHaveLength(1);
 
     // The CLI now knows the directory, so a second session there does not ask.
     const again = await page.request.post(`${harness.cockpitUrl}/api/sessions`, {

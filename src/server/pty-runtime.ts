@@ -15,6 +15,7 @@ import { cleanupHookSettings, prepareHookSettings } from "./claude-settings";
 import { fetchCliInitData } from "./cli-init-fetch";
 import { logDiag } from "./debug-logger";
 import { ONE_M_CREDITS_REQUIRED, type ParsedEvent, REQUEST_SETTLED, TURN_CONTINUES } from "./event-parser";
+import { StartCancelledError } from "./harness/types";
 import { newPermissionRequestId, permissionSuggestionsFrom, translateHookEvent } from "./hook-event-translator";
 import type { HookResponse, HookRouter, PermissionAnswerer, PermissionDecision, SessionHookHandler } from "./hook-router";
 import { PtySession } from "./pty-session";
@@ -264,7 +265,9 @@ export class PtyRuntime {
    */
   private turnEnded = false;
   private exited = false;
-  private cleaned = false;
+  /** Aborted by kill(). start() waits on several things before there is a
+   *  process to kill, so it checks this after each and goes no further. */
+  private readonly startAbort = new AbortController();
   /** Resolver armed by a delivery attempt; fired when UserPromptSubmit confirms the prompt landed. */
   private promptAccepted: (() => void) | null = null;
   /** A user turn is under way: its prompt was accepted and its Stop has not
@@ -451,7 +454,23 @@ export class PtyRuntime {
     }
   }
 
+  /** Start the CLI. Rejects with StartCancelledError if kill() is called
+   *  before it is up, however far it had got. */
   async start(initialText?: string): Promise<void> {
+    const { signal } = this.startAbort;
+    try {
+      await this.launch(signal, initialText);
+    } catch (err) {
+      // After a kill() too: it gave back what was held then, and the wait it
+      // landed in may have taken more since.
+      await this.cleanup();
+      if (!signal.aborted) throw err;
+      logDiag(this.opts.sessionId, "pty:start-cancelled");
+      throw signal.reason;
+    }
+  }
+
+  private async launch(signal: AbortSignal, initialText?: string): Promise<void> {
     const { sessionId, cwd, hookRouter } = this.opts;
     const startAt = Date.now();
     // A respawn gets a fresh record set: reports from the old process must not
@@ -464,30 +483,27 @@ export class PtyRuntime {
 
     const token = hookRouter.register(sessionId, this.buildHandler());
     this.hookToken = token;
-    let prepared: Awaited<ReturnType<typeof prepareHookSettings>>;
-    try {
-      const telemetry = (await this.opts.telemetry?.beginSpawn(sessionId, this.opts.cliSessionId)) ?? null;
-      this.telemetryToken = telemetry?.token ?? null;
-      prepared = await prepareHookSettings({
-        sessionId,
-        hookUrl: hookRouter.getUrl(),
-        hookToken: token,
-        allowList: this.opts.allowList,
-        denyList: this.opts.denyList,
-        thinkingEnabled: this.opts.thinkingEnabled,
-        sandbox: this.opts.sandbox,
-        autoModeEnabled: this.opts.autoModeEnabled,
-        cwd,
-        telemetry: telemetry ? { token: telemetry.token, baseUrl: hookRouter.getUrl(), providerId: this.opts.providerId } : undefined,
-      });
-      if (telemetry && prepared.telemetry) this.opts.telemetry?.noteOutcome(telemetry.token, prepared.telemetry);
-      this.telemetryApplied = prepared.telemetry?.status === "applied";
-    } catch (err) {
-      await this.cleanup();
-      throw err;
-    }
+    const telemetry = (await this.opts.telemetry?.beginSpawn(sessionId, this.opts.cliSessionId)) ?? null;
+    this.telemetryToken = telemetry?.token ?? null;
+    signal.throwIfAborted();
+    const prepared = await prepareHookSettings({
+      sessionId,
+      hookUrl: hookRouter.getUrl(),
+      hookToken: token,
+      allowList: this.opts.allowList,
+      denyList: this.opts.denyList,
+      thinkingEnabled: this.opts.thinkingEnabled,
+      sandbox: this.opts.sandbox,
+      autoModeEnabled: this.opts.autoModeEnabled,
+      cwd,
+      telemetry: telemetry ? { token: telemetry.token, baseUrl: hookRouter.getUrl(), providerId: this.opts.providerId } : undefined,
+      signal,
+    });
     const { settingsPath, env } = prepared;
     this.settingsPath = settingsPath;
+    signal.throwIfAborted();
+    if (telemetry && prepared.telemetry) this.opts.telemetry?.noteOutcome(telemetry.token, prepared.telemetry);
+    this.telemetryApplied = prepared.telemetry?.status === "applied";
     logDiag(sessionId, "pty:hooks-ready", { elapsedMs: Date.now() - startAt });
 
     this.pty = new PtySession({
@@ -527,9 +543,9 @@ export class PtyRuntime {
         elapsedMs: Date.now() - startAt,
         error: err instanceof Error ? err.message : String(err),
       });
-      await this.cleanup();
       throw err;
     }
+    signal.throwIfAborted();
     logDiag(sessionId, "pty:process-started", { pid: this.pid, elapsedMs: Date.now() - startAt });
     // The REPL is up, so everything painted getting here is history — including
     // the trust dialog handleTrustDialog already answered. Left in the buffer it
@@ -1026,6 +1042,7 @@ export class PtyRuntime {
   }
 
   async kill(signal?: string): Promise<void> {
+    this.startAbort.abort(new StartCancelledError());
     this.cancelErrorDebounce();
     this.sendEpoch++;
     this.dialogEpoch++;
@@ -2353,10 +2370,10 @@ export class PtyRuntime {
     this.opts.onError(errMsg);
   }
 
+  /** Give back what start() took. Runs on a kill, on the exit after it and
+   *  when a start does not finish, so each thing is let go of once. */
   private async cleanup(): Promise<void> {
-    if (this.cleaned) return;
-    this.cleaned = true;
-    this.opts.hookRouter.unregister(this.opts.sessionId, this.hookToken);
+    const replaced = this.opts.hookRouter.unregister(this.opts.sessionId, this.hookToken) === false;
     if (this.telemetryToken) {
       // Its token outlives the process briefly: a CLI flushes its last batch
       // on the way out, after this runs.
@@ -2364,8 +2381,10 @@ export class PtyRuntime {
       this.telemetryToken = null;
     }
     if (this.settingsPath) {
-      await cleanupHookSettings(this.opts.sessionId).catch(() => {});
       this.settingsPath = null;
+      // The file goes by the session's id, so once a newer spawn holds the id
+      // it is that one's, and its CLI may not have read it yet.
+      if (!replaced) await cleanupHookSettings(this.opts.sessionId).catch(() => {});
     }
   }
 }

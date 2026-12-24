@@ -56,7 +56,7 @@ import { debugLog, isDebugEnabled, logDiag, logRawLine } from "./debug-logger";
 import { getDefaults } from "./defaults";
 import { ONE_M_CREDITS_REQUIRED, type ParsedEvent, REQUEST_SETTLED, TURN_CONTINUES } from "./event-parser";
 import { getHarnessAdapter } from "./harness/registry";
-import type { HarnessProcess, HarnessProcessCallbacks, HarnessSpawnConfig } from "./harness/types";
+import { type HarnessProcess, type HarnessProcessCallbacks, type HarnessSpawnConfig, StartCancelledError } from "./harness/types";
 import type { PermissionAnswerer } from "./hook-router";
 import { getJob, getJobSessionIds } from "./job-storage";
 import { COCKPIT_AGENT_SYSTEM_PROMPT } from "./mcp/cockpit-agent-prompt";
@@ -3769,6 +3769,13 @@ Additional Cockpit rules beyond the CLI's defaults:
 
     const adapter = getHarnessAdapter("claude", session.runtime);
 
+    // A message can arrive while the process the page opened with is still on
+    // its way up. This spawn carries the message, so that one is stopped, or
+    // the session would have two.
+    const starting = session.harnessProcess;
+    session.harnessProcess = null;
+    starting?.kill();
+
     let handle: HarnessProcess;
     session.spawning = true;
     // The TUI button is enabled only once the process can actually be
@@ -3797,18 +3804,28 @@ Additional Cockpit rules beyond the CLI's defaults:
 
     handle.ready
       .then(() => {
-        session.spawning = false;
         this.log(sessionId, "CLI ready");
         // A handle killed while it was starting is not the session's process
-        // any more, and must not report the replacement alive. Attachable only
-        // now the PTY exists.
+        // any more, and must not report the replacement alive, or started.
+        // Attachable only now the PTY exists.
         if (session.harnessProcess !== handle) return;
+        session.spawning = false;
         this.setProcessAlive(session, sessionId, true);
         // A Claude TUI tab attached to the old process moves to this one.
         session.emitter.emit("spawn", sessionId);
         if (continuing) this.emitSystem(session, sessionId, "Cockpit restarted; continuing the unfinished turn.");
       })
       .catch((err: unknown) => {
+        // Killed while it was starting. Whoever did that has set the session's
+        // state, which may by now be a newer process's. All there is left to
+        // say is that a message this one was started for went nowhere.
+        if (err instanceof StartCancelledError) {
+          this.log(sessionId, "start cancelled");
+          if (text && !session.harnessProcess) {
+            this.emitSystem(session, sessionId, "The session was stopped before your message reached Claude. Send it again.");
+          }
+          return;
+        }
         session.spawning = false;
         const msg = err instanceof Error ? err.message : String(err);
         this.log(sessionId, `runtime start failed: ${msg}`);
@@ -3821,6 +3838,9 @@ Additional Cockpit rules beyond the CLI's defaults:
         // offers the grant. Everything else is just an error.
         if (err instanceof UntrustedWorkspaceError) {
           logDiag(sessionId, "spawn:untrusted-workspace", { cwd: err.cwd });
+          // Still up, at a question nobody can answer. Trusting the directory
+          // starts another.
+          handle.kill();
           this.emitSystem(session, sessionId, `__untrusted_dir::${err.cwd}`);
           session.info.status = "idle";
           session.emitter.emit("status", sessionId, "idle");
