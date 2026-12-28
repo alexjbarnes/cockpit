@@ -40,6 +40,9 @@ test("a permission card shows the whole command, on request", async ({ page, har
 
   try {
     harness.mock.setScript([
+      // The CLI asks for a session title beside the first turn, and can get
+      // there first. Answered by what it asks, it does not take the turn's answer.
+      { match: '"json_schema"', events: textResponse('{"title":"Permission card"}') },
       { events: toolUseResponse("Bash", { command, description: "Print lines" }) },
       { events: textResponse("Done.") },
     ]);
