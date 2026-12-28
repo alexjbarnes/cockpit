@@ -681,7 +681,7 @@ describe("SessionManager", () => {
     it("does not report idle after an auto-compact, because the CLI resumes the same turn", () => {
       const session = manager.createSession("/tmp");
       const s = (manager as any).sessions.get(session.id)!;
-      s.compacting = true;
+      s.autoCompacting = true;
       s.info.status = "running";
 
       const statuses: string[] = [];
@@ -689,7 +689,7 @@ describe("SessionManager", () => {
 
       (manager as any).applyProcessedResult(s, session.id, postCompactResult("__compact::hook_done::auto"));
 
-      expect(s.compacting).toBe(false);
+      expect(manager.isCompacting(session.id)).toBe(false);
       expect(s.info.status).toBe("running");
       expect(statuses).not.toContain("idle");
     });
@@ -713,7 +713,7 @@ describe("SessionManager", () => {
     it("still resets context usage and clears the compacting flag on an auto-compact", () => {
       const session = manager.createSession("/tmp");
       const s = (manager as any).sessions.get(session.id)!;
-      s.compacting = true;
+      s.autoCompacting = true;
       s.info.status = "running";
       s.contextUsage = { used: 168_000, total: 200_000 };
 
@@ -722,15 +722,15 @@ describe("SessionManager", () => {
 
       (manager as any).applyProcessedResult(s, session.id, postCompactResult("__compact::hook_done::auto"));
 
-      expect(s.compacting).toBe(false);
+      expect(manager.isCompacting(session.id)).toBe(false);
       expect(s.contextUsage.used).toBeLessThan(168_000);
       expect(usages).toHaveLength(1);
     });
 
-    it("holds a message queued during an auto-compact until the turn actually ends", () => {
+    it("leaves a message the CLI could not take during an auto-compact until the turn actually ends", () => {
       const session = manager.createSession("/tmp");
       const s = (manager as any).sessions.get(session.id)!;
-      s.compacting = true;
+      s.autoCompacting = true;
       s.info.status = "running";
       s.harnessProcess = null;
       manager.sendMessage(session.id, "queued mid auto-compact");
@@ -4665,123 +4665,15 @@ describe("SessionManager", () => {
       expect(s.info.status).toBe("running");
     });
 
-    it("triggers pre-compact when message would exceed 85% context", () => {
-      const session = manager.createSession("/tmp");
-      const s = (manager as any).sessions.get(session.id)!;
-      s.contextUsage = { used: 180000, total: 200000 };
-      s.process = { pid: 123 };
-      s.stdin = { write: vi.fn() };
-
-      const result = manager.sendMessage(session.id, "big message");
-      expect(result).toBe(true);
-      expect(s.compacting).toBe(true);
-      expect(s.queuedMessages).toHaveLength(1);
-    });
-
-    it("does not pre-compact after widening the window to 1m", () => {
-      // The reported bug: a session sitting near the 200k ceiling is switched
-      // to a 1m model, and the very first message compacts a session with
-      // 800k of room left, because setModel told the client the new total but
-      // left session.contextUsage on the old one.
+    it("counts against the new window after a model switch", () => {
       const session = manager.createSession("/tmp");
       const s = (manager as any).sessions.get(session.id)!;
       s.contextUsage = { used: 180_000, total: 200_000 };
-      s.process = { pid: 123 };
-      s.stdin = { write: vi.fn() };
 
       manager.setModel(session.id, "claude-opus-5", "1m");
-      expect(s.contextUsage.total).toBe(1_000_000);
-      expect(s.contextUsage.used).toBe(180_000);
-
-      const result = manager.sendMessage(session.id, "a normal message");
-      expect(result).toBe(true);
-      expect(s.compacting).toBeFalsy();
-      expect(s.queuedMessages).toHaveLength(0);
-    });
-
-    it("still pre-compacts when the narrower window really is nearly full", () => {
-      const session = manager.createSession("/tmp");
-      const s = (manager as any).sessions.get(session.id)!;
-      s.contextUsage = { used: 900_000, total: 1_000_000 };
-      s.process = { pid: 123 };
-      s.stdin = { write: vi.fn() };
-
+      expect(s.contextUsage).toEqual({ used: 180_000, total: 1_000_000 });
       manager.setModel(session.id, "claude-opus-5", "200k");
-      expect(s.contextUsage.total).toBe(200_000);
-
-      const result = manager.sendMessage(session.id, "a normal message");
-      expect(result).toBe(true);
-      expect(s.compacting).toBe(true);
-    });
-
-    it("pre-compact spawns process when no stdin available", () => {
-      const session = manager.createSession("/tmp");
-      const s = (manager as any).sessions.get(session.id)!;
-      s.contextUsage = { used: 180000, total: 200000 };
-      s.process = null;
-      s.stdin = null;
-
-      const result = manager.sendMessage(session.id, "big message");
-      expect(result).toBe(true);
-      expect(s.compacting).toBe(true);
-    });
-
-    it("does not pre-compact when already compacting, but still queues the message rather than sending it live", () => {
-      const session = manager.createSession("/tmp");
-      const s = (manager as any).sessions.get(session.id)!;
-      s.contextUsage = { used: 180000, total: 200000 };
-      s.compacting = true;
-
-      manager.sendMessage(session.id, "msg");
-      // shouldPreCompact's own guard (session.compacting) stops this from
-      // triggering a second /compact — it still ends up queued, but via the
-      // general "don't respawn while compacting" path, not pre-compact's.
-      expect(s.queuedMessages).toHaveLength(1);
-      expect(s.queuedMessages[0].text).toBe("msg");
-    });
-
-    it("does not pre-compact for /compact command", () => {
-      const session = manager.createSession("/tmp");
-      const s = (manager as any).sessions.get(session.id)!;
-      s.contextUsage = { used: 180000, total: 200000 };
-
-      manager.sendMessage(session.id, "/compact");
-      expect(s.compacting).toBe(true);
-    });
-
-    it("does not pre-compact for any slash command", () => {
-      const session = manager.createSession("/tmp");
-      const s = (manager as any).sessions.get(session.id)!;
-      s.contextUsage = { used: 180000, total: 200000 };
-
-      manager.sendMessage(session.id, "/help");
-    });
-
-    it("does not pre-compact without contextUsage", () => {
-      const session = manager.createSession("/tmp");
-      const s = (manager as any).sessions.get(session.id)!;
-      s.contextUsage = null;
-
-      manager.sendMessage(session.id, "hello");
-      expect(s.queuedMessages).toHaveLength(0);
-    });
-  });
-
-  describe("estimateMessageTokens", () => {
-    it("estimates based on text length", () => {
-      manager.createSession("/tmp");
-      const result = (manager as any).estimateMessageTokens("hello world");
-      expect(result).toBe(Math.ceil(11 / 4));
-    });
-
-    it("adds tokens for images", () => {
-      const result = (manager as any).estimateMessageTokens("hi", [{ data: "base64" }]);
-      expect(result).toBeGreaterThan(Math.ceil(2 / 4));
-    });
-
-    it("adds tokens for documents", () => {
-      const result = (manager as any).estimateMessageTokens("hi", undefined, [{ data: "a".repeat(100) }]);
-      expect(result).toBe(Math.ceil(2 / 4) + Math.ceil(100 / 5));
+      expect(s.contextUsage).toEqual({ used: 180_000, total: 200_000 });
     });
   });
 

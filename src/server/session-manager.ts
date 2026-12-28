@@ -109,6 +109,10 @@ export type { SessionRuntime };
  */
 const DEFAULT_RUNTIME: SessionRuntime = "pty";
 
+/** How long a message queued behind a /compact waits for the compaction to show
+ *  in the transcript before it is sent regardless. */
+const COMPACT_FLUSH_TIMEOUT_MS = 5000;
+
 /** The task notifications whose `at` is remembered, matching the cap on the
  *  other task collections. */
 const TASK_NOTIFICATION_CAP = 256;
@@ -212,7 +216,14 @@ interface Session {
   planMode: boolean;
   pendingPlanReminder?: boolean;
   needsRespawnForPermissions: boolean;
+  /** A /compact is under way. The CLI does nothing else until it is over, so
+   *  messages wait behind it. */
   compacting: boolean;
+  /** The CLI is compacting by itself because the context is nearly full. It
+   *  takes messages all the while, and may write the summary in the background
+   *  as the turn carries on, so nothing waits for this one. It is only what the
+   *  page shows, until the turn is seen to move on or ends. */
+  autoCompacting: boolean;
   /**
    * A manual /compact finished with a message queued, and its flush was deferred
    * to the next transcript update. Flushing at the PostCompact hook types into a
@@ -228,9 +239,9 @@ interface Session {
    *  changes nothing they show is not sent again. */
   lastTranscriptJson?: string;
   /**
-   * When the pending compaction was requested (ms since epoch). A compaction
-   * marker or reply in the transcript is this compaction's outcome only if it
-   * is at least this recent.
+   * When the pending compaction was requested, or the CLI started one by
+   * itself (ms since epoch). A compaction marker or reply in the transcript is
+   * this compaction's outcome only if it is at least this recent.
    *
    * The watcher sends the transcript's last lines, so a marker an earlier
    * compaction left there is still in them. Taking it would release this
@@ -571,6 +582,7 @@ export class SessionManager {
       planMode: false,
       needsRespawnForPermissions: false,
       compacting: false,
+      autoCompacting: false,
       pendingCompactFlush: false,
       compactRequestedAt: 0,
       thinkingLevel,
@@ -756,6 +768,7 @@ export class SessionManager {
         pendingPlanReminder: prefs?.planMode ?? false,
         needsRespawnForPermissions: false,
         compacting: false,
+        autoCompacting: false,
         pendingCompactFlush: false,
         compactRequestedAt: 0,
         // modelSlots.main, not prefs.model: setModelSlot persists modelSlots on
@@ -1158,8 +1171,10 @@ export class SessionManager {
     return this.sessions.get(id)?.streamingSnapshot ?? null;
   }
 
+  /** Whether a page should say the session is compacting, whoever started it. */
   isCompacting(id: string): boolean {
-    return this.sessions.get(id)?.compacting ?? false;
+    const session = this.sessions.get(id);
+    return !!session && (session.compacting || session.autoCompacting);
   }
 
   getRuntime(id: string): "pty" | "stream" {
@@ -1482,7 +1497,7 @@ export class SessionManager {
     // Esc cancels a compaction in flight, and the CLI reports that only on its
     // screen: no PostCompact, no Stop, nothing the transcript parse keeps. Left
     // raised, the flag would queue every later message behind it.
-    if (session.compacting) this.cancelCompaction(session, id, "interrupt");
+    if (session.compacting || session.autoCompacting) this.cancelCompaction(session, id, "interrupt");
 
     // PTY's Esc cancels the claude TUI turn but may not produce a Stop hook if
     // it arrived before any response. Force-idle so the UI unsticks; the PTY
@@ -2014,10 +2029,8 @@ export class SessionManager {
       );
     }
     if (cur) {
-      // Assign, not just emit. shouldPreCompact reads contextUsage.total, so
-      // telling the client the new window while leaving the server on the old
-      // one made the first message after a 200k -> 1m switch trip the 85%
-      // check and compact a session with plenty of room left.
+      // Assign, not just emit, or /context and a page that connects later
+      // would go on being told the old window.
       const usage: ContextUsage = { used: cur.used, total: session.contextWindowSize };
       session.contextUsage = usage;
       session.emitter.emit("usage", sessionId, usage);
@@ -2273,6 +2286,15 @@ export class SessionManager {
     const handler = (_sessionId: string, count: number, sentText?: string, midTurn?: boolean) => listener(count, sentText, midTurn);
     session.emitter.on("queued", handler);
     return () => session.emitter.off("queued", handler);
+  }
+
+  /** Send what waited for a /compact, now that the CLI is ready for it. A
+   *  no-op if the user interrupted (queuePaused) or cleared the queue since. */
+  private flushAfterCompact(session: Session, sessionId: string, on: "transcript" | "timeout"): void {
+    if (!session.pendingCompactFlush) return;
+    session.pendingCompactFlush = false;
+    logDiag(sessionId, `compact:flush-on-${on}`, { queued: session.queuedMessages.length });
+    this.flushQueuedMessage(session, sessionId);
   }
 
   private flushQueuedMessage(session: Session, sessionId: string): void {
@@ -2668,16 +2690,33 @@ export class SessionManager {
     // deliberate kill-then-respawn (settings change, /clear, restart) must not
     // be blocked until the dying runtime's start() promise happens to settle.
     session.spawning = false;
-    if (session.compacting) this.cancelCompaction(session, session.info.id, "kill");
+    if (session.compacting || session.autoCompacting) this.cancelCompaction(session, session.info.id, "kill");
   }
 
   /** The compaction in flight will not finish, so nothing was compacted: drop
    *  the flag and tell the page. A PostCompact arriving later finds the flag
    *  down and does nothing. */
-  private cancelCompaction(session: Session, sessionId: string, reason: "interrupt" | "kill"): void {
+  private cancelCompaction(session: Session, sessionId: string, reason: "interrupt" | "kill" | "exit"): void {
     logDiag(sessionId, "compact:cancelled", { reason });
     session.compacting = false;
+    session.autoCompacting = false;
     this.emitSystem(session, sessionId, "__compact::cancelled");
+  }
+
+  /** A compaction the CLI started by itself is not holding the turn up: the
+   *  turn moved on, or ended, with the summary still being written. Stop
+   *  showing it. Its PostCompact says when it takes effect, if it does. */
+  private leaveAutoCompaction(session: Session, sessionId: string): void {
+    logDiag(sessionId, "compact:in-background");
+    session.autoCompacting = false;
+    this.emitSystem(session, sessionId, "__compact::background");
+  }
+
+  /** The gauge after a compaction, until the next turn gives a real reading. */
+  private estimatePostCompactUsage(session: Session, sessionId: string): void {
+    const estimate: ContextUsage = { used: Math.round(session.contextWindowSize * 0.1), total: session.contextWindowSize };
+    session.contextUsage = estimate;
+    session.emitter.emit("usage", sessionId, estimate);
   }
 
   private emitSystem(session: Session, sessionId: string, text: string): void {
@@ -2790,36 +2829,39 @@ export class SessionManager {
         this.dropPendingRequest(session, sessionId, sysMsg.slice(REQUEST_SETTLED.length));
         continue;
       }
-      if (sysMsg === "__compact::hook_start") {
-        if (!session.compacting) {
-          logDiag(sessionId, "compact:hook-start");
-          session.compacting = true;
+      if (sysMsg.startsWith("__compact::hook_start")) {
+        const auto = sysMsg === "__compact::hook_start::auto";
+        // One the CLI starts by itself shows only during a turn: it compacts a
+        // long-idle conversation too, which nobody is waiting on.
+        const shows = auto ? session.info.status === "running" && !session.autoCompacting : true;
+        if (shows && !session.compacting) {
+          logDiag(sessionId, "compact:hook-start", { auto });
+          session.compacting = !auto;
+          session.autoCompacting = auto;
           session.compactRequestedAt = Date.now();
           this.emitSystem(session, sessionId, "__compact::start");
         }
         continue;
       }
       if (sysMsg.startsWith("__compact::hook_done")) {
-        if (session.compacting) {
+        const auto = sysMsg === "__compact::hook_done::auto";
+        // A /compact that was cancelled meanwhile has nothing to report. One
+        // the CLI started takes effect here, still showing or not.
+        const counts = auto ? !session.compacting : session.compacting;
+        if (counts) {
           // A compaction is not a turn ending. The CLI auto-compacts mid-turn
-          // when the context fills (it fires ~40-50ms after a tool_result) and
-          // then resumes the same turn on its own roughly 4s after PostCompact.
+          // when the context fills and then resumes the same turn on its own.
           // Reporting idle for that made the job scheduler mark the run a
           // success and destroySession the PTY 1ms after PostCompact — 9ms
           // before the CLI had even flushed the compacted transcript — so both
           // the compaction and the rest of the turn were lost. Only a manual
           // /compact has no turn to resume; the real end of an auto-compacted
           // turn still arrives later as a Stop hook, i.e. message_done.
-          const auto = sysMsg === "__compact::hook_done::auto";
           logDiag(sessionId, "compact:hook-done", { auto });
           session.compacting = false;
+          session.autoCompacting = false;
           this.emitSystem(session, sessionId, "__compact::done");
-          const postCompactEstimate: ContextUsage = {
-            used: Math.round(session.contextWindowSize * 0.1),
-            total: session.contextWindowSize,
-          };
-          session.contextUsage = postCompactEstimate;
-          session.emitter.emit("usage", sessionId, postCompactEstimate);
+          this.estimatePostCompactUsage(session, sessionId);
           if (!auto) {
             session.info.status = "idle";
             session.emitter.emit("status", sessionId, "idle");
@@ -2833,6 +2875,13 @@ export class SessionManager {
             if (session.queuedMessages.length > 0) {
               logDiag(sessionId, "compact:defer-flush", { queued: session.queuedMessages.length });
               session.pendingCompactFlush = true;
+              // Nothing says a transcript update must follow, and the message
+              // would wait for ever if one did not.
+              const asked = session.compactRequestedAt;
+              setTimeout(() => {
+                if (this.sessions.get(sessionId) !== session || session.compactRequestedAt !== asked) return;
+                this.flushAfterCompact(session, sessionId, "timeout");
+              }, COMPACT_FLUSH_TIMEOUT_MS).unref?.();
             } else {
               this.flushQueuedMessage(session, sessionId);
             }
@@ -2988,12 +3037,7 @@ export class SessionManager {
     if (result.compactDone) {
       session.compacting = false;
       this.emitSystem(session, sessionId, "__compact::done");
-      const postCompactEstimate: ContextUsage = {
-        used: Math.round(session.contextWindowSize * 0.1),
-        total: session.contextWindowSize,
-      };
-      session.contextUsage = postCompactEstimate;
-      session.emitter.emit("usage", sessionId, postCompactEstimate);
+      this.estimatePostCompactUsage(session, sessionId);
     }
 
     if (result.emit.length > 0) {
@@ -3042,6 +3086,7 @@ export class SessionManager {
       logDiag(sessionId, "sm:turn-continues");
       console.log(`[sm] turn ended, CLI taking up a queued message for ${sessionId.slice(0, 8)}; staying running`);
     } else if (result.statusChange === "idle") {
+      if (session.autoCompacting) this.leaveAutoCompaction(session, sessionId);
       session.info.status = "idle";
       this.touchSession(session);
       // JOB-DEBUG: every idle emission with why + state, to catch a spurious idle
@@ -3319,23 +3364,6 @@ Additional Cockpit rules beyond the CLI's defaults:
     return true;
   }
 
-  private estimateMessageTokens(text: string, images?: ImageAttachment[], documents?: DocumentAttachment[]): number {
-    let tokens = Math.ceil(text.length / 4);
-    if (images) tokens += images.length * 2000;
-    if (documents) tokens += documents.reduce((sum, d) => sum + Math.ceil(d.data.length / 5), 0);
-    return tokens;
-  }
-
-  private shouldPreCompact(session: Session, text: string, images?: ImageAttachment[], documents?: DocumentAttachment[]): boolean {
-    if (!session.contextUsage) return false;
-    if (session.compacting) return false;
-    if (text.trim().toLowerCase().startsWith("/compact")) return false;
-    if (text.trim().startsWith("/")) return false;
-    const estimate = this.estimateMessageTokens(text, images, documents);
-    const { used, total } = session.contextUsage;
-    return used + estimate > total * 0.85;
-  }
-
   sendMessage(sessionId: string, text: string, images?: ImageAttachment[], documents?: DocumentAttachment[], opts?: SendOptions): boolean {
     const session = this.sessions.get(sessionId);
     if (!session) {
@@ -3357,54 +3385,13 @@ Additional Cockpit rules beyond the CLI's defaults:
     // for the next session that connects rather than served from before it.
     invalidateGlobalPromptHistory();
 
-    // Set below, and checked at the `session.compacting` queue guard: this
-    // message is the /compact that just raised the flag, so it must not be
-    // queued behind itself. Doing so deadlocked every manual compaction —
-    // the guard queued the trigger, and the queue only flushes when
-    // `compacting` clears, which needs a PostCompact hook that can never
-    // arrive because the CLI was never told to compact.
-    let isCompactTrigger = false;
-
-    if (text.startsWith("/")) {
-      const handled = this.handleCommand(sessionId, text);
-      if (handled) return true;
-
-      if (text.trim().toLowerCase().startsWith("/compact")) {
-        logDiag(sessionId, "compact:start");
-        session.compacting = true;
-        session.compactRequestedAt = Date.now();
-        isCompactTrigger = true;
-        this.emitSystem(session, sessionId, "__compact::start");
-      }
-    }
+    if (text.startsWith("/") && this.handleCommand(sessionId, text)) return true;
 
     // A message a person sent from a page opens a real turn: rows the last
     // turn finished are no longer the current picture. Only this path passes
     // userTurn, so an engine's continuation or a queue flush cannot erase a
     // run's failed row.
     if (opts?.userTurn) this.clearFinishedTasks(session, sessionId);
-
-    // If the message would likely overflow the context window, compact first
-    // and queue the message for delivery after compaction finishes.
-    if (session.info.status !== "running" && this.shouldPreCompact(session, text, images, documents)) {
-      this.log(sessionId, "pre-send compact: message would exceed 85% of context window");
-      logDiag(sessionId, "compact:pre-send");
-      session.queuedMessages.push({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text, images, documents });
-      session.emitter.emit("queued", sessionId, session.queuedMessages.length);
-      session.compacting = true;
-      session.compactRequestedAt = Date.now();
-      this.emitSystem(session, sessionId, "__compact::start");
-      session.info.status = "running";
-      session.emitter.emit("status", sessionId, "running");
-      if (session.harnessProcess?.isAlive) {
-        if (!session.harnessProcess.sendRawCommand?.("/compact")) {
-          session.harnessProcess.sendUserMessage("/compact");
-        }
-      } else {
-        this.spawnProcess(session, sessionId, "/compact");
-      }
-      return true;
-    }
 
     // Matches the original buildContent call's unconditional side effect: the
     // plan-mode reminder is consumed here regardless of whether this message
@@ -3437,17 +3424,27 @@ Additional Cockpit rules beyond the CLI's defaults:
     }
 
     // A /compact already in flight can leave status idle with no alive
-    // harness process for a while (queued behind the prior turn, then the
-    // process exits before PostCompact's hook_done actually arrives) — the
-    // gap above only catches status "running", not this. Respawning here to
-    // deliver this message races the fresh process against /compact's own
-    // delivery into it. Queue instead; flushQueuedMessage runs from every
-    // path that clears session.compacting (hook_done, harness exit while
-    // compacting, or the transcript's own "__compacted__" marker).
-    if (session.compacting && !isCompactTrigger) {
+    // harness process for a while (the process exits before PostCompact's
+    // hook_done actually arrives) — the check above only catches status
+    // "running", not this. Respawning here to deliver this message races the
+    // fresh process against /compact's own delivery into it. Queue instead;
+    // flushQueuedMessage runs from every path that clears session.compacting
+    // (hook_done, harness exit while compacting, or the transcript's own
+    // "__compacted__" marker).
+    if (session.compacting) {
       session.queuedMessages.push({ id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text, images, documents });
       session.emitter.emit("queued", sessionId, session.queuedMessages.length);
       return true;
+    }
+
+    // Only now that it is going to the CLI. One asked for mid-turn waited in
+    // the queue above: calling that a compaction had the turn's next words read
+    // as the CLI declining it, and the /compact typed into the running turn.
+    if (text.trim().toLowerCase().startsWith("/compact")) {
+      logDiag(sessionId, "compact:start");
+      session.compacting = true;
+      session.compactRequestedAt = Date.now();
+      this.emitSystem(session, sessionId, "__compact::start");
     }
 
     logDiag(sessionId, "running:send", {
@@ -3945,12 +3942,9 @@ Additional Cockpit rules beyond the CLI's defaults:
           logDiag(sessionId, "compact:done-on-exit");
           session.compacting = false;
           this.emitSystem(session, sessionId, "__compact::done");
-          const postCompactEstimate: ContextUsage = {
-            used: Math.round(session.contextWindowSize * 0.1),
-            total: session.contextWindowSize,
-          };
-          session.contextUsage = postCompactEstimate;
-          session.emitter.emit("usage", sessionId, postCompactEstimate);
+          this.estimatePostCompactUsage(session, sessionId);
+        } else if (session.autoCompacting) {
+          this.cancelCompaction(session, sessionId, "exit");
         }
 
         // The process is gone, so there will be no transcript update to carry a
@@ -4023,23 +4017,13 @@ Additional Cockpit rules beyond the CLI's defaults:
         // The compaction deferred at its PostCompact hook (see the manual
         // hook_done branch) has now landed in the transcript, so the REPL is
         // input-ready and the send baseline is past the compaction's own lines:
-        // deliver the queued message. flushQueuedMessage is a no-op if the user
-        // interrupted (queuePaused) or the queue was cleared meanwhile.
-        if (session.pendingCompactFlush) {
-          session.pendingCompactFlush = false;
-          logDiag(sessionId, "compact:flush-on-transcript", { queued: session.queuedMessages.length });
-          this.flushQueuedMessage(session, sessionId);
-        }
+        // deliver the queued message.
+        this.flushAfterCompact(session, sessionId, "transcript");
         if (session.compacting && compacted) {
           logDiag(sessionId, "compact:done-on-transcript");
           session.compacting = false;
           this.emitSystem(session, sessionId, "__compact::done");
-          const postCompactEstimate: ContextUsage = {
-            used: Math.round(session.contextWindowSize * 0.1),
-            total: session.contextWindowSize,
-          };
-          session.contextUsage = postCompactEstimate;
-          session.emitter.emit("usage", sessionId, postCompactEstimate);
+          this.estimatePostCompactUsage(session, sessionId);
           session.info.status = "idle";
           session.emitter.emit("status", sessionId, "idle");
           this.flushQueuedMessage(session, sessionId);
@@ -4061,6 +4045,11 @@ Additional Cockpit rules beyond the CLI's defaults:
             session.emitter.emit("status", sessionId, "idle");
             this.flushQueuedMessage(session, sessionId);
           }
+        } else if (session.autoCompacting) {
+          // Claude has said something since the CLI began: the turn is carrying
+          // on while the summary is written.
+          const last = messages[messages.length - 1];
+          if (last?.role === "assistant" && last.timestamp >= session.compactRequestedAt) this.leaveAutoCompaction(session, sessionId);
         }
       },
     };

@@ -277,6 +277,7 @@ export function startAgentRun<R extends AgentRunRecord>(
   let lastCompactAt = 0;
   const unsubSystem = sessionManager.onSystem(sessionId, (text) => {
     if (text === "__compact::start") compacting = true;
+    else if (text === "__compact::background") compacting = false;
     else if (text === "__compact::done") {
       compacting = false;
       lastCompactAt = Date.now();

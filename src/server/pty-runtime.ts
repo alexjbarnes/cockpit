@@ -270,6 +270,8 @@ export class PtyRuntime {
   private readonly startAbort = new AbortController();
   /** Resolver armed by a delivery attempt; fired when UserPromptSubmit confirms the prompt landed. */
   private promptAccepted: (() => void) | null = null;
+  /** The text of the delivery being confirmed. */
+  private delivering = "";
   /** A user turn is under way: its prompt was accepted and its Stop has not
    *  come. While one is, the CLI takes a typed message into its own queue and
    *  hands it to the model with the next tool result (see sendMidTurnText). */
@@ -585,6 +587,7 @@ export class PtyRuntime {
     const baselineMsgs = countTranscriptMessages(this.opts.cliSessionId, this.opts.cwd);
     const turnStarted = () => countTranscriptMessages(this.opts.cliSessionId, this.opts.cwd) > baselineMsgs;
     logDiag(sessionId, "pty:deliver-begin", { textLen: text.length, maxAttempts: MAX_ATTEMPTS, baselineMsgs });
+    this.delivering = text;
     this.deliveriesInFlight++;
     try {
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -702,6 +705,12 @@ export class PtyRuntime {
     // another, invalidates the retry: keystrokes must not keep arriving at a
     // REPL the user has since taken somewhere else.
     const epoch = ++this.sendEpoch;
+    // A command typed as the CLI is starting a turn of its own (an agent
+    // reported, say) goes into its queue without a word: no hook runs until the
+    // turn is over. Its record of queueing it is then the only sign.
+    const queue = text.startsWith("/") ? new TranscriptPromptFollower(cliSessionId, cwd) : null;
+    const queuedByCli = () => !!queue?.readNew().queued.includes(promptMatchKey(text));
+    this.delivering = text;
     logDiag(sessionId, "pty:user-send", { textLen: text.length, head: text.slice(0, 80), baselineMsgs, screenBefore: this.recentScreen() });
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -734,7 +743,7 @@ export class PtyRuntime {
       if (timer) clearTimeout(timer);
       this.promptAccepted = null;
 
-      if (ok || turnStarted()) {
+      if (ok || queuedByCli() || turnStarted()) {
         logDiag(sessionId, "pty:user-send-confirmed", { attempt, waitedMs: Date.now() - attemptAt, viaHook: ok });
         return;
       }
@@ -1826,8 +1835,9 @@ export class PtyRuntime {
         // A /compact typed into the REPL is accepted here: the CLI fires
         // PreCompact but no UserPromptSubmit, and a real compaction outlasts
         // the confirm window. Without this the send was retyped three times
-        // and reported as never reaching Claude.
-        this.promptAccepted?.();
+        // and reported as never reaching Claude. It says nothing of any other
+        // message being delivered.
+        if (this.delivering.startsWith("/compact")) this.promptAccepted?.();
         logDiag(this.opts.sessionId, "hook:PreCompact", { trigger: payload.trigger, payloadKeys: Object.keys(payload) });
         console.log(`[pty-runtime] PreCompact for session ${this.opts.sessionId.slice(0, 8)}`);
         this.emit(translateHookEvent("PreCompact", payload));

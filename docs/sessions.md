@@ -197,7 +197,7 @@ On the PTY runtime the message goes to Claude straight away. The CLI keeps it in
 
 ## Message queue
 
-Cockpit holds a message sent mid-response in its own queue, and delivers it on the next user turn, when it cannot go to Claude straight away: on the stream runtime, for a slash command, while a permission or question card is waiting on you, during a compaction, or when earlier messages are already queued.
+Cockpit holds a message sent mid-response in its own queue, and delivers it on the next user turn, when it cannot go to Claude straight away: on the stream runtime, for a slash command, while a permission or question card is waiting on you, during a `/compact`, or when earlier messages are already queued.
 
 The queue:
 
@@ -205,7 +205,9 @@ The queue:
 - Surfaces a queue indicator in the chat. Tap it to open the queue modal.
 - Lets you edit (moves the message back to the input area), delete, or reorder queued messages.
 - Auto-pauses when you interrupt Claude, so a half-finished thought does not get sent on resume. The modal has a Resume button to release the paused queue.
-- Waits behind a compaction, and is delivered once it finishes. Interrupting a compaction cancels it: the chat shows "Compaction cancelled, context not reduced", and the paused queue can be resumed as usual.
+- Waits behind a `/compact`, and is delivered once it finishes. A `/compact` sent while Claude is working waits its turn in the queue too, so a message sent after it is read after the compaction. Interrupting a compaction cancels it: the chat shows "Compaction cancelled, context not reduced", and the paused queue can be resumed as usual.
+
+Claude Code also compacts by itself when the context is nearly full, and may write the summary in the background while Claude carries on. The chat says "Compacting" only while that holds the turn up, and a message sent meanwhile goes to Claude as it would at any other time.
 
 ## Side questions (/btw)
 

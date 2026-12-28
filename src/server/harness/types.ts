@@ -181,7 +181,7 @@ export interface HarnessProcess {
   /** Forget a pending onResponse registered via writeControlRequest, e.g. on
    *  caller-side timeout. */
   cancelControlRequest?(requestId: string): void;
-  /** Claude-CLI convenience commands ("/compact", "/context"). Returns false
+  /** Claude-CLI convenience commands ("/context"). Returns false
    *  (or is absent) when the transport has no equivalent, so the caller falls
    *  back to sendUserMessage or another strategy. */
   sendRawCommand?(cmd: string): boolean;

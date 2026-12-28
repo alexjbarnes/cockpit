@@ -16,6 +16,9 @@ const DEFAULT_MODEL = "claude-sonnet-4-6";
 export interface ResponseOptions {
   /** Model echoed back in message_start. Defaults to claude-sonnet-4-6. Tests can override per turn. */
   model?: string;
+  /** Tokens the request is reported to have taken, which is how full the CLI
+   *  believes the conversation to be. Defaults to a hundred or so. */
+  inputTokens?: number;
 }
 
 export function textResponse(text: string, stopReason: "end_turn" | "tool_use" = "end_turn", opts: ResponseOptions = {}): SSEScriptEvent[] {
@@ -61,7 +64,7 @@ export function textResponse(text: string, stopReason: "end_turn" | "tool_use" =
     data: {
       type: "message_delta",
       delta: { stop_reason: stopReason, stop_sequence: null },
-      usage: { input_tokens: 100, output_tokens: tokens },
+      usage: { input_tokens: opts.inputTokens ?? 100, output_tokens: tokens },
     },
   });
 
@@ -129,7 +132,7 @@ export function toolUseResponse(toolName: string, input: Record<string, unknown>
     data: {
       type: "message_delta",
       delta: { stop_reason: "tool_use", stop_sequence: null },
-      usage: { input_tokens: 150, output_tokens: 40 },
+      usage: { input_tokens: opts.inputTokens ?? 150, output_tokens: 40 },
     },
   });
 

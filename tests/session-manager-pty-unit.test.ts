@@ -345,6 +345,52 @@ describe("SessionManager PTY runtime (unit)", () => {
         expect(manager.getQueuedCount(session.id)).toBe(0);
       });
 
+      it("delivers it all the same when no transcript update follows, and only once", () => {
+        vi.useFakeTimers();
+        try {
+          const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+          queueBehindCompact(session.id);
+          ptyMocks.sendUserText.mockClear();
+          ptyMocks.capturedOpts!.onEvents([{ type: "system_message", text: "__compact::hook_done::manual" } as ParsedEvent]);
+
+          vi.advanceTimersByTime(4000);
+          expect(ptyMocks.sendUserText).not.toHaveBeenCalled();
+          vi.advanceTimersByTime(2000);
+          expect(ptyMocks.sendUserText.mock.calls).toEqual([["after the compact"]]);
+
+          watcherMock.emit?.([{ id: "m3", role: "assistant", timestamp: Date.now() }], null);
+          expect(ptyMocks.sendUserText).toHaveBeenCalledTimes(1);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("does not let one compaction's wait run out on the next one's message", () => {
+        vi.useFakeTimers();
+        try {
+          const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+          queueBehindCompact(session.id);
+          const done = () =>
+            ptyMocks.capturedOpts!.onEvents([{ type: "system_message", text: "__compact::hook_done::manual" } as ParsedEvent]);
+          done();
+          vi.advanceTimersByTime(1000);
+          watcherMock.emit?.([{ id: "m3", role: "assistant", timestamp: Date.now() }], null);
+          emitMessageDone();
+          manager.sendMessage(session.id, "/compact");
+          manager.sendMessage(session.id, "after the second");
+          vi.advanceTimersByTime(3500);
+          done();
+          ptyMocks.sendUserText.mockClear();
+          // 5 s after the first compaction, half a second after the second.
+          vi.advanceTimersByTime(600);
+          expect(ptyMocks.sendUserText).not.toHaveBeenCalled();
+          vi.advanceTimersByTime(5000);
+          expect(ptyMocks.sendUserText.mock.calls).toEqual([["after the second"]]);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
       it("does not deliver a deferred flush after the user interrupts", () => {
         const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
         queueBehindCompact(session.id);
@@ -484,6 +530,181 @@ describe("SessionManager PTY runtime (unit)", () => {
         expect(ptyMocks.sendUserText).not.toHaveBeenCalledWith("after");
         expect(manager.getQueuedCount(session.id)).toBe(1);
       });
+    });
+
+    // Claude Code compacts by itself as the context fills. It can write the
+    // summary in the background: PreCompact, minutes of the turn carrying on,
+    // then PostCompact when the summary is swapped in. Nothing waits for it.
+    describe("a compaction the CLI starts by itself", () => {
+      const hook = (text: string) => ptyMocks.capturedOpts!.onEvents([{ type: "system_message", text } as ParsedEvent]);
+      /** What Claude says next, reaching cockpit through the transcript. */
+      const claudeSays = (id: string, used = 920_000) =>
+        watcherMock.emit?.(
+          [
+            { id: "m1", role: "user", timestamp: Date.now() - 60_000 },
+            { id, role: "assistant", timestamp: Date.now() },
+          ],
+          { used },
+        );
+
+      function midTurn() {
+        const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+        const systems: string[] = [];
+        const statuses: string[] = [];
+        manager.sendMessage(session.id, "a long piece of work");
+        manager.onSystem(session.id, (t) => systems.push(t));
+        manager.onStatus(session.id, (s) => statuses.push(s));
+        ptyMocks.canTakeMidTurn = true;
+        return { id: session.id, systems, statuses };
+      }
+
+      it("is shown until Claude carries on, which is not the CLI declining it", () => {
+        const { id, systems, statuses } = midTurn();
+        hook("__compact::hook_start::auto");
+        expect(manager.isCompacting(id)).toBe(true);
+        expect(systems).toEqual(["__compact::start"]);
+
+        // An update that brings nothing newer than the start says nothing.
+        watcherMock.emit?.([{ id: "m2", role: "assistant", timestamp: Date.now() - 5000 }], { used: 910_000 });
+        expect(manager.isCompacting(id)).toBe(true);
+
+        claudeSays("m3");
+        expect(manager.isCompacting(id)).toBe(false);
+        expect(systems).toEqual(["__compact::start", "__compact::background"]);
+        expect(statuses).not.toContain("idle");
+      });
+
+      it("holds no message back, and has nothing typed into the turn but the message", async () => {
+        const { id, systems } = midTurn();
+        hook("__compact::hook_start::auto");
+        manager.sendMessage(id, "What is that key?");
+        expect(ptyMocks.sendMidTurnText).toHaveBeenCalledWith("What is that key?");
+        expect(manager.getQueuedCount(id)).toBe(0);
+
+        // However full the context, and however long the turn goes on.
+        for (const m of ["m3", "m4", "m5", "m6"]) claudeSays(m, 960_000);
+        await Promise.resolve();
+        expect(ptyMocks.sendMidTurnText).toHaveBeenCalledTimes(1);
+        expect(ptyMocks.sendUserText).not.toHaveBeenCalled();
+        expect(ptyMocks.sendText).not.toHaveBeenCalled();
+        expect(systems).not.toContain("__compact::done");
+      });
+
+      it("takes effect at its PostCompact, however long after, with the turn still going", () => {
+        const { id, systems, statuses } = midTurn();
+        hook("__compact::hook_start::auto");
+        claudeSays("m3");
+        expect(manager.getContextUsage(id)?.used).toBe(920_000);
+
+        hook("__compact::hook_done::auto");
+        expect(systems.at(-1)).toBe("__compact::done");
+        expect(manager.getContextUsage(id)!.used).toBeLessThan(920_000);
+        expect(statuses).not.toContain("idle");
+      });
+
+      it("stops being shown when the turn ends first, with nothing compacted yet", () => {
+        const { id, systems } = midTurn();
+        watcherMock.emit?.([{ id: "m2", role: "assistant", timestamp: Date.now() - 5000 }], { used: 930_000 });
+        hook("__compact::hook_start::auto");
+        emitMessageDone();
+        expect(manager.isCompacting(id)).toBe(false);
+        expect(systems).toEqual(["__compact::start", "__compact::background"]);
+        expect(manager.getContextUsage(id)?.used).toBe(930_000);
+
+        // And the next message goes at once.
+        ptyMocks.canTakeMidTurn = false;
+        manager.sendMessage(id, "next");
+        expect(ptyMocks.sendUserText).toHaveBeenCalledWith("next");
+      });
+
+      it("is not shown for a session that is idle, and holds nothing up there", () => {
+        const { id, systems } = midTurn();
+        emitMessageDone();
+        ptyMocks.canTakeMidTurn = false;
+        hook("__compact::hook_start::auto");
+        expect(manager.isCompacting(id)).toBe(false);
+        expect(systems).toEqual([]);
+        manager.sendMessage(id, "back again");
+        expect(ptyMocks.sendUserText).toHaveBeenCalledWith("back again");
+      });
+
+      it("goes with the turn when it is stopped, or the CLI dies", () => {
+        const stopped = midTurn();
+        hook("__compact::hook_start::auto");
+        manager.interrupt(stopped.id);
+        expect(manager.isCompacting(stopped.id)).toBe(false);
+        expect(stopped.systems).toContain("__compact::cancelled");
+
+        const died = midTurn();
+        hook("__compact::hook_start::auto");
+        ptyMocks.capturedOpts!.onExit({ exitCode: 1 });
+        expect(manager.isCompacting(died.id)).toBe(false);
+        expect(died.systems).toContain("__compact::cancelled");
+        expect(died.systems).not.toContain("__compact::done");
+      });
+
+      it("gives way to a /compact, whose end is the one that counts", () => {
+        const { id } = midTurn();
+        hook("__compact::hook_start::auto");
+        // Typed in the Claude TUI tab, say.
+        hook("__compact::hook_start::manual");
+        manager.sendMessage(id, "after it");
+        expect(ptyMocks.sendMidTurnText).not.toHaveBeenCalled();
+        hook("__compact::hook_done::auto");
+        expect(manager.isCompacting(id)).toBe(true);
+        hook("__compact::hook_done::manual");
+        expect(manager.isCompacting(id)).toBe(false);
+      });
+    });
+
+    describe("a /compact asked for while Claude is working", () => {
+      it("waits for the turn to end, with what was sent after it behind it", () => {
+        const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+        const systems: string[] = [];
+        const statuses: string[] = [];
+        manager.sendMessage(session.id, "a long piece of work");
+        manager.onSystem(session.id, (t) => systems.push(t));
+        manager.onStatus(session.id, (s) => statuses.push(s));
+        ptyMocks.canTakeMidTurn = true;
+
+        manager.sendMessage(session.id, "/compact");
+        manager.sendMessage(session.id, "then do this");
+        expect(manager.getQueuedCount(session.id)).toBe(2);
+        // Nothing is being compacted yet, and the turn's next words are not
+        // the CLI declining to.
+        expect(manager.isCompacting(session.id)).toBe(false);
+        watcherMock.emit?.([{ id: "m2", role: "assistant", timestamp: Date.now() }], { used: 100_000 });
+        expect(manager.getQueuedCount(session.id)).toBe(2);
+        expect(statuses).not.toContain("idle");
+        expect(systems).toEqual([]);
+        expect(ptyMocks.sendUserText).not.toHaveBeenCalled();
+        expect(ptyMocks.sendMidTurnText).not.toHaveBeenCalled();
+
+        ptyMocks.canTakeMidTurn = false;
+        emitMessageDone();
+        expect(ptyMocks.sendUserText.mock.calls).toEqual([["/compact"]]);
+        expect(manager.isCompacting(session.id)).toBe(true);
+        expect(systems).toEqual(["__compact::start"]);
+
+        ptyMocks.capturedOpts!.onEvents([{ type: "system_message", text: "__compact::hook_done::manual" } as ParsedEvent]);
+        watcherMock.emit?.([{ id: "c1", role: "system", content: "__compacted__", timestamp: Date.now() }], null);
+        expect(ptyMocks.sendUserText.mock.calls).toEqual([["/compact"], ["then do this"]]);
+        expect(manager.getQueuedCount(session.id)).toBe(0);
+      });
+    });
+
+    // Compacting before the limit is Claude Code's to do. Cockpit used to type
+    // a /compact of its own ahead of any message sent past 85%.
+    it("sends a message as it is, however full the context", () => {
+      const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
+      manager.sendMessage(session.id, "first");
+      emitMessageDone();
+      watcherMock.emit?.([{ id: "m2", role: "assistant", timestamp: Date.now() - 1000 }], { used: 199_000 });
+      manager.sendMessage(session.id, "one more thing");
+      expect(ptyMocks.sendUserText.mock.calls).toEqual([["one more thing"]]);
+      expect(ptyMocks.sendText).not.toHaveBeenCalled();
+      expect(manager.getQueuedCount(session.id)).toBe(0);
+      expect(manager.isCompacting(session.id)).toBe(false);
     });
 
     describe("a compaction cancelled with Esc", () => {
@@ -1276,11 +1497,12 @@ describe("SessionManager PTY runtime (unit)", () => {
     it("does not block /compact in PTY mode (forwarded for compaction)", () => {
       const session = manager.createSession("/tmp", undefined, { runtime: "pty" });
       manager.sendMessage(session.id, "hello");
+      emitMessageDone();
       const msgs: string[] = [];
       manager.onSystem(session.id, (m) => msgs.push(m));
       manager.sendMessage(session.id, "/compact");
-      expect(msgs.every((m) => !m.includes("isn't available in remote mode"))).toBe(true);
-      expect(msgs.some((m) => m.includes("__compact::start"))).toBe(true);
+      expect(msgs).toEqual(["__compact::start"]);
+      expect(ptyMocks.sendUserText).toHaveBeenCalledWith("/compact");
     });
 
     it("passes through prompt and custom commands in PTY mode", () => {

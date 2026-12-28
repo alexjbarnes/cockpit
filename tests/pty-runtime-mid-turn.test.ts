@@ -124,6 +124,51 @@ describe("PtyRuntime mid-turn messages", () => {
   const continues = (events: ParsedEvent[]) => events.some((e) => e.type === "system_message" && e.text === TURN_CONTINUES);
   const idles = (events: ParsedEvent[]) => events.filter((e) => e.type === "message_done");
 
+  // A command runs no hook until its turn comes, so one typed as the CLI was
+  // starting a turn of its own looked swallowed. Typed again, it ran twice.
+  it("does not type a command again once the CLI has it in its queue", async () => {
+    const { runtime } = await makeRuntime();
+    vi.useFakeTimers();
+    const sent = runtime.sendUserText("/compact");
+    await vi.advanceTimersByTimeAsync(100);
+    append({ type: "queue-operation", operation: "enqueue", content: "/compact" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    await sent;
+    expect(ptySessionMock.sendText.mock.calls).toEqual([["/compact"]]);
+  });
+
+  it("types a command again when nothing shows it went in", async () => {
+    const { runtime } = await makeRuntime();
+    vi.useFakeTimers();
+    const sent = runtime.sendUserText("/compact");
+    await vi.advanceTimersByTimeAsync(20_000);
+    await sent;
+    expect(ptySessionMock.sendText.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("takes a compaction starting as word of a /compact, and of nothing else", async () => {
+    const { runtime, hooks } = await makeRuntime();
+    vi.useFakeTimers();
+    const compact = runtime.sendUserText("/compact");
+    await vi.advanceTimersByTimeAsync(100);
+    hooks().onPreCompact({ trigger: "manual" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    await compact;
+    expect(ptySessionMock.sendText.mock.calls).toEqual([["/compact"]]);
+
+    // The message was swallowed as the CLI began to compact: it has to be sent
+    // again, not counted as delivered.
+    ptySessionMock.sendText.mockClear();
+    const message = runtime.sendUserText("What is that key?");
+    await vi.advanceTimersByTimeAsync(100);
+    hooks().onPreCompact({ trigger: "auto" });
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(ptySessionMock.sendText.mock.calls).toEqual([["What is that key?"], ["What is that key?"]]);
+    hooks().onUserPromptSubmit({ prompt: "What is that key?", prompt_id: "p2" });
+    await vi.advanceTimersByTimeAsync(100);
+    await message;
+  });
+
   it("takes a message only while a turn is under way and nothing waits on the user", async () => {
     const { runtime, hooks } = await makeRuntime();
     expect(runtime.canTakeMidTurnMessage()).toBe(false);

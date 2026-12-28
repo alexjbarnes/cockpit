@@ -325,23 +325,28 @@ function translateSubagentStop(payload: Record<string, unknown>): ParsedEvent[] 
   ];
 }
 
-function translatePreCompact(_payload: Record<string, unknown>): ParsedEvent[] {
-  return [{ type: "system_message", text: "__compact::hook_start" }];
-}
-
 /**
  * The CLI sends `trigger: "auto" | "manual"` on both compact hooks, and the
- * distinction decides whether the turn is over. An auto-compact fires mid-turn
- * once the context fills and the CLI resumes the same turn by itself a few
- * seconds later; only a manual /compact leaves nothing to resume. Carry the
+ * distinction decides what it means for the turn. A manual /compact runs with
+ * nothing else going on and leaves nothing to resume. An auto-compact belongs
+ * to a turn: the CLI either holds the turn up while it writes the summary, or
+ * writes it in the background, carries on, and swaps it in minutes later.
+ * PreCompact is when it starts and PostCompact when it takes effect. Carry the
  * trigger through so the session manager can tell them apart.
  *
  * An older CLI that omits the field falls back to the manual path, which is
  * what cockpit did unconditionally before.
  */
+function compactTrigger(payload: Record<string, unknown>): "auto" | "manual" {
+  return stringOr(payload.trigger, "") === "auto" ? "auto" : "manual";
+}
+
+function translatePreCompact(payload: Record<string, unknown>): ParsedEvent[] {
+  return [{ type: "system_message", text: `__compact::hook_start::${compactTrigger(payload)}` }];
+}
+
 function translatePostCompact(payload: Record<string, unknown>): ParsedEvent[] {
-  const auto = stringOr(payload.trigger, "") === "auto";
-  return [{ type: "system_message", text: `__compact::hook_done::${auto ? "auto" : "manual"}` }];
+  return [{ type: "system_message", text: `__compact::hook_done::${compactTrigger(payload)}` }];
 }
 
 function translateNotification(payload: Record<string, unknown>): ParsedEvent[] {

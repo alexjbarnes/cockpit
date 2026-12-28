@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { isCompactionSummary } from "@/lib/compaction";
 import type { ChatMessage } from "@/types";
 
 /**
- * Replicate the transcript loading logic for compact_boundary entries
- * and the collapsedByDefault calculation from chat-view.
+ * Replicate the transcript loading logic for compact_boundary entries.
  */
 
 interface TranscriptEntry {
@@ -87,7 +87,7 @@ function dedup(messages: ChatMessage[]): ChatMessage[] {
 }
 
 function getCollapsedByDefault(messages: ChatMessage[], index: number): boolean {
-  return index > 0 && messages[index - 1].content === "__compacted__";
+  return isCompactionSummary(messages[index], messages[index - 1]);
 }
 
 describe("compaction", () => {
@@ -268,6 +268,39 @@ describe("compaction", () => {
         const secondIdx = messages.indexOf(secondSummary);
         expect(getCollapsedByDefault(messages, secondIdx)).toBe(true);
       }
+    });
+  });
+
+  describe("isCompactionSummary", () => {
+    const message = (over: Partial<ChatMessage>): ChatMessage => ({
+      id: "m",
+      role: "user",
+      content: "",
+      toolUses: [],
+      blocks: [],
+      timestamp: 0,
+      ...over,
+    });
+    const marker = message({ id: "compact-1234", role: "system", content: "__compacted__" });
+
+    it("is what the CLI marks as one, wherever it is", () => {
+      const summary = message({ content: "What happened so far.", isCompactSummary: true });
+      expect(isCompactionSummary(summary, marker)).toBe(true);
+      expect(isCompactionSummary(summary, undefined)).toBe(true);
+    });
+
+    it("is the user entry straight after the marker in a transcript that marks none", () => {
+      expect(isCompactionSummary(message({ content: "What happened so far." }), marker)).toBe(true);
+      expect(isCompactionSummary(message({ content: "Hello" }), message({ role: "assistant" }))).toBe(false);
+    });
+
+    it("is never what Claude goes on to say or do", () => {
+      expect(isCompactionSummary(message({ role: "assistant", content: "Carrying on." }), marker)).toBe(false);
+    });
+
+    it("is not the user's next message, sent before the transcript has caught up", () => {
+      const standIn = message({ id: "compact-done-1", role: "system", content: "__compacted__" });
+      expect(isCompactionSummary(message({ content: "And now this" }), standIn)).toBe(false);
     });
   });
 });

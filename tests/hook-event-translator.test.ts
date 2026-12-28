@@ -262,9 +262,13 @@ describe("translateHookEvent", () => {
   });
 
   describe("PreCompact", () => {
-    it("maps to __compact::hook_start regardless of trigger", () => {
-      expect(translateHookEvent("PreCompact", { trigger: "auto" })).toEqual([{ type: "system_message", text: "__compact::hook_start" }]);
-      expect(translateHookEvent("PreCompact", { trigger: "manual" })).toEqual([{ type: "system_message", text: "__compact::hook_start" }]);
+    // Which it is decides whether anything waits for it: nothing else happens
+    // during a /compact, while a turn can carry on through one the CLI starts.
+    it("says who started it, taking a missing trigger for a /compact", () => {
+      const start = (payload: Record<string, unknown>) => translateHookEvent("PreCompact", payload);
+      expect(start({ trigger: "auto" })).toEqual([{ type: "system_message", text: "__compact::hook_start::auto" }]);
+      expect(start({ trigger: "manual" })).toEqual([{ type: "system_message", text: "__compact::hook_start::manual" }]);
+      expect(start({})).toEqual([{ type: "system_message", text: "__compact::hook_start::manual" }]);
     });
   });
 

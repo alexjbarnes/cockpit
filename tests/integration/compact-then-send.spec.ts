@@ -20,7 +20,8 @@ import { execSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { textResponse } from "../mock-api/builder";
+import { textResponse, toolUseResponse } from "../mock-api/builder";
+import type { TurnScript } from "../mock-api/types";
 import { expect, test } from "./fixtures";
 import type { Harness } from "./harness";
 
@@ -36,9 +37,14 @@ const CLAUDE_AVAILABLE = (() => {
 
 test.skip(!CLAUDE_AVAILABLE, `claude binary not found at ${CLAUDE_BIN} (set CLAUDE_BIN env)`);
 
-async function openSession(page: import("@playwright/test").Page, harness: Harness, workDir: string): Promise<void> {
+async function openSession(
+  page: import("@playwright/test").Page,
+  harness: Harness,
+  workDir: string,
+  options: Record<string, unknown> = {},
+): Promise<void> {
   const createRes = await page.request.post(`${harness.cockpitUrl}/api/sessions`, {
-    data: { cwd: workDir, runtime: "pty" },
+    data: { cwd: workDir, runtime: "pty", ...options },
   });
   expect(createRes.ok()).toBe(true);
   const { sessionId } = await createRes.json();
@@ -117,6 +123,149 @@ test("a message sent after a real /compact still reaches the CLI", async ({ page
     // than as a bare timeout.
     await expect(page.getByText(/never reached Claude/)).not.toBeVisible({ timeout: 20_000 });
     await expect(page.getByText("post-compact reply")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+/** The CLI asks for a session title beside the first turn. */
+const TITLE: TurnScript = { match: '"json_schema"', events: textResponse('{"title":"Compaction"}') };
+/** What the CLI asks for when it compacts, and nothing else says. */
+const SUMMARY_REQUEST = "detailed summary of the conversation";
+
+const turns = (harness: Harness) =>
+  harness.mock.getRequests().filter((r) => r.url.split("?")[0] === "/v1/messages" && !r.body.includes('"json_schema"'));
+const summaries = (harness: Harness) => turns(harness).filter((r) => r.body.includes(SUMMARY_REQUEST));
+/** The turn's request that first carried `text` to Claude. */
+const carrying = (harness: Harness, text: string) => turns(harness).find((r) => !r.body.includes(SUMMARY_REQUEST) && r.body.includes(text));
+
+/** How often the page was told the session is idle, from now on. */
+function countIdles(page: import("@playwright/test").Page): () => number {
+  let idles = 0;
+  page.on("websocket", (ws) =>
+    ws.on("framereceived", (f) => {
+      const frame = String(f.payload);
+      if (frame.includes('"type":"session:status"') && frame.includes('"status":"idle"')) idles++;
+    }),
+  );
+  return () => idles;
+}
+
+const step = (n: number, inputTokens: number) => ({
+  events: toolUseResponse("Bash", { command: `sleep 3; echo step ${n}` }, { inputTokens }),
+});
+
+// Claude Code can say it is compacting and carry straight on: it writes the
+// summary in the background, or finds too little to compact and says nothing
+// more. The turn's next words were read as it refusing a /compact. The session
+// went idle mid-turn, and a message waiting for the "compaction" was sent on
+// behind a /compact of cockpit's own, which the next words undid again.
+test("a turn that carries on after the CLI starts compacting is left alone, and a message reaches it", async ({ page, harness }) => {
+  test.setTimeout(120_000);
+  const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-autocompact-"));
+  mkdirSync(path.join(workDir, ".git"), { recursive: true });
+  harness.trustWorkDir(workDir);
+  const idles = countIdles(page);
+  try {
+    harness.mock.setScript([
+      TITLE,
+      // Past the point where the CLI compacts, in too short a conversation.
+      { events: textResponse("Hello yourself.", "end_turn", { inputTokens: 975_000 }) },
+      step(1, 900_000),
+      step(2, 900_000),
+      step(3, 900_000),
+      step(4, 900_000),
+      { events: textResponse("Work done.", "end_turn", { inputTokens: 900_000 }) },
+    ]);
+    await openSession(page, harness, workDir, { model: "mock:claude-opus-4-8", contextSize: "1m", bypassPermissions: true });
+    await send(page, "Hello");
+    await expect(page.getByText("Hello yourself.")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(idles).toBeGreaterThan(0);
+    const before = idles();
+
+    await send(page, "Start work");
+    await expect(page.getByText("Compacting...")).toBeVisible({ timeout: 15_000 });
+    await send(page, "What is that key?");
+    await expect(page.getByText("Compacting...")).toHaveCount(0, { timeout: 15_000 });
+
+    await expect(page.getByText("Work done.")).toBeVisible({ timeout: 45_000 });
+    // Claude had the message while it worked, once, and nothing else was typed.
+    const work = turns(harness).filter((r) => r.body.includes("Start work"));
+    expect(work.indexOf(carrying(harness, "What is that key?") as (typeof work)[number])).toBeGreaterThan(0);
+    expect(work.at(-1)?.body.match(/What is that key\?/g)).toHaveLength(1);
+    expect(summaries(harness)).toHaveLength(0);
+    expect(work.some((r) => r.body.includes("/compact"))).toBe(false);
+
+    await expect(page.getByText("What is that key?")).toHaveCount(1);
+    await expect(page.getByText("Compacted", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Compaction summary")).toHaveCount(0);
+    await expect.poll(idles).toBe(before + 1);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("a message sent while the CLI holds the turn up to compact is read as soon as it is done", async ({ page, harness }) => {
+  test.setTimeout(120_000);
+  const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-autocompact-"));
+  mkdirSync(path.join(workDir, ".git"), { recursive: true });
+  harness.trustWorkDir(workDir);
+  try {
+    harness.mock.setScript([
+      TITLE,
+      { match: SUMMARY_REQUEST, events: textResponse("<summary>What happened so far.</summary>"), delayMs: 6000 },
+      step(1, 100_000),
+      step(2, 169_000),
+      step(3, 20_000),
+      step(4, 21_000),
+      { events: textResponse("Work done.", "end_turn", { inputTokens: 22_000 }) },
+    ]);
+    await openSession(page, harness, workDir, { bypassPermissions: true });
+    await send(page, "Start work");
+    await expect(page.getByText("Compacting...")).toBeVisible({ timeout: 30_000 });
+    await send(page, "Mind the widget");
+    // With Claude Code, not waiting here for the turn to end.
+    await expect(page.getByText("1 message queued")).toHaveCount(0);
+
+    await expect(page.getByText("Compacted", { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText("Compaction summary")).toHaveCount(1);
+    await expect.poll(() => !!carrying(harness, "Mind the widget"), { timeout: 5000 }).toBe(true);
+    await expect(page.getByText("Work done.")).toBeVisible({ timeout: 30_000 });
+    expect(summaries(harness)).toHaveLength(1);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("a /compact sent while Claude works runs once the turn ends, and the message after it follows it", async ({ page, harness }) => {
+  test.setTimeout(150_000);
+  const workDir = mkdtempSync(path.join(tmpdir(), "cockpit-it-compactlater-"));
+  mkdirSync(path.join(workDir, ".git"), { recursive: true });
+  harness.trustWorkDir(workDir);
+  try {
+    harness.mock.setScript([
+      TITLE,
+      { match: SUMMARY_REQUEST, events: textResponse("<summary>What happened so far.</summary>"), delayMs: 5000 },
+      step(1, 50_000),
+      step(2, 50_000),
+      step(3, 50_000),
+      { events: textResponse("Work done.", "end_turn", { inputTokens: 50_000 }) },
+      { events: textResponse("On to the next thing.", "end_turn", { inputTokens: 9000 }) },
+    ]);
+    await openSession(page, harness, workDir, { bypassPermissions: true });
+    await send(page, "Start work");
+    await expect.poll(() => turns(harness).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await send(page, "/compact");
+    await expect(page.getByText("1 message queued")).toBeVisible();
+    await send(page, "Then do the next thing");
+    await expect(page.getByText("2 messages queued")).toBeVisible();
+
+    await expect(page.getByText("Work done.")).toBeVisible({ timeout: 30_000 });
+    expect(carrying(harness, "Then do the next thing"), "read before the compaction").toBeUndefined();
+    await expect(page.getByText("On to the next thing.")).toBeVisible({ timeout: 40_000 });
+    // Typed into the running turn, it was typed twice and compacted twice over.
+    expect(summaries(harness)).toHaveLength(1);
+    expect(summaries(harness)[0].timestamp).toBeLessThan(carrying(harness, "Then do the next thing")?.timestamp ?? 0);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

@@ -7,7 +7,7 @@
 // CLI can show what that leaves in the transcript.
 
 import { execFileSync, execSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Page } from "@playwright/test";
@@ -203,6 +203,34 @@ test("a workflow that carries on in the same session does so as itself, though s
       issue: { activity: { field?: string; actor: { kind: string } }[] };
     };
     expect(issue.activity.filter((a) => a.field === "status").map((a) => a.actor.kind)).toEqual(["workflow", "user", "workflow"]);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+// The CLI says it is compacting and goes on with the turn. Read as the turn
+// ending, that had the run's session closed under it with the work half done.
+test("a run is not ended by its CLI starting to compact", async ({ page, harness }) => {
+  test.setTimeout(150_000);
+  const repo = mkdtempSync(path.join(tmpdir(), "cockpit-it-runcompact-"));
+  try {
+    const key = await addIssue(page, harness, await factory(page, harness, repo, { model: "mock:claude-opus-4-8", contextSize: "1m" }));
+    const work = (n: number, inputTokens: number): TurnScript => ({
+      events: toolUseResponse("Bash", { command: `sleep 3; echo ${n} >> done.txt` }, { inputTokens }),
+    });
+    harness.mock.setScript([
+      TITLE,
+      // Past the point where the CLI compacts, in too short a conversation.
+      work(1, 975_000),
+      work(2, 900_000),
+      work(3, 900_000),
+      { events: toolUseResponse(UPDATE, { key, status: "Plan Review" }, { inputTokens: 900_000 }) },
+      { events: textResponse("Planned.", "end_turn", { inputTokens: 900_000 }) },
+    ]);
+    await start(page, harness);
+    await expect.poll(async () => (await lastRun(page, harness, key))?.status, { timeout: 90_000 }).toMatch(/success|failure/);
+    expect(await runs(page, harness, key)).toMatchObject([{ status: "success", to: "Plan Review" }]);
+    expect(readFileSync(path.join(repo, "done.txt"), "utf-8").trim().split("\n")).toEqual(["1", "2", "3"]);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

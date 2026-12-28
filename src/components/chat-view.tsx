@@ -11,6 +11,7 @@ import { useMessageSelection } from "@/hooks/use-message-selection";
 import { useSession } from "@/hooks/use-session";
 import { useSettings } from "@/hooks/use-settings";
 import { useWebSocket } from "@/hooks/use-websocket";
+import { isCompactionSummary } from "@/lib/compaction";
 import { formatDuration } from "@/lib/format-time";
 import { pathBasename } from "@/lib/path";
 import { anchorCorrection, anchorFromItems, type ReadingAnchor } from "@/lib/reading-anchor";
@@ -561,7 +562,7 @@ export function ChatView({
               </div>
             )}
             {visibleMessages.map((msg, i) => {
-              const collapsedByDefault = i > 0 && visibleMessages[i - 1].content === "__compacted__";
+              const collapsedByDefault = isCompactionSummary(msg, visibleMessages[i - 1]);
 
               // Split any assistant message at AskUserQuestion so the question
               // renders as a standalone element between content before and after it.
