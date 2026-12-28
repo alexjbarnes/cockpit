@@ -4007,7 +4007,7 @@ Additional Cockpit rules beyond the CLI's defaults:
           // No reading since that compaction, so the post-compact estimate
           // stands. PostCompact fires just before the CLI writes the boundary,
           // and an update in between carries the old reading, which would
-          // otherwise stay until the next turn and trip the pre-send compaction.
+          // otherwise stay on the context gauge until the next turn.
           const estimate = Math.round(session.contextWindowSize * 0.1);
           if ((session.contextUsage?.used ?? 0) > estimate) {
             session.contextUsage = { used: estimate, total: session.contextWindowSize };
