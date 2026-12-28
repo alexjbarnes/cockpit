@@ -4,12 +4,11 @@ import { isCwdIgnored } from "@/lib/ignored-folders";
 import { isUserSetName, scannedSessionName } from "@/lib/session-name";
 import { validateSession } from "@/server/auth";
 import { getDefaults } from "@/server/defaults";
-import { getJobSessionIds } from "@/server/job-storage";
 import { getCockpitDir } from "@/server/paths";
+import { getRunSessionIds } from "@/server/run-sessions";
 import { getSessionPrefs } from "@/server/session-prefs";
 import { getSessionManager } from "@/server/singleton";
 import { scanSessionsForCwd } from "@/server/transcript";
-import { getWorkflowSessionIds } from "@/server/workflow-storage";
 import type { SessionInfo } from "@/types";
 
 function authenticate(req: NextRequest): boolean {
@@ -74,11 +73,11 @@ export async function GET(req: NextRequest) {
 
   const JOB_TITLE_PREFIX = "You are running as an autonomous scheduled job";
   // A workflow's run is hidden the same way: it is reached from its issue.
-  const jobSessionIds = new Set([...getJobSessionIds(), ...getWorkflowSessionIds()]);
+  const runSessionIds = getRunSessionIds();
   const filtered: SessionInfo[] = sessions.filter(
     (s) =>
       !isCwdIgnored(s.cwd, ignoredFolders) &&
-      !jobSessionIds.has(s.id) &&
+      !runSessionIds.has(s.id) &&
       !s.name?.startsWith("[job] ") &&
       !s.name?.startsWith(JOB_TITLE_PREFIX),
   );

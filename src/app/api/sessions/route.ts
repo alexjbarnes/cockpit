@@ -7,13 +7,12 @@ import { isUserSetName, scannedSessionName } from "@/lib/session-name";
 import { validateSession } from "@/server/auth";
 import { debugLog } from "@/server/debug-logger";
 import { getDefaults, isPermissionMode, parseSandbox } from "@/server/defaults";
-import { getJobSessionIds } from "@/server/job-storage";
 import { parseSessionNotifications } from "@/server/notification-settings";
 import { getCockpitDir } from "@/server/paths";
+import { getRunSessionIds } from "@/server/run-sessions";
 import { getSessionPrefs } from "@/server/session-prefs";
 import { getSessionManager } from "@/server/singleton";
 import { scanAllSessions } from "@/server/transcript";
-import { getWorkflowSessionIds } from "@/server/workflow-storage";
 import type { SandboxConfig, SessionNotifications, SessionPermissionMode, ThinkingLevel } from "@/types";
 import { THINKING_LEVELS } from "@/types";
 
@@ -107,10 +106,10 @@ export async function GET(req: NextRequest) {
   // the name checks remain as a fallback for sessions whose run record was pruned.
   const JOB_TITLE_PREFIX = "You are running as an autonomous scheduled job";
   // A workflow's run is hidden the same way: it is reached from its issue.
-  const jobSessionIds = new Set([...getJobSessionIds(), ...getWorkflowSessionIds()]);
+  const runSessionIds = getRunSessionIds();
   for (const group of groups) {
     group.sessions = group.sessions.filter(
-      (s) => !jobSessionIds.has(s.id) && !s.name?.startsWith("[job] ") && !s.name?.startsWith(JOB_TITLE_PREFIX),
+      (s) => !runSessionIds.has(s.id) && !s.name?.startsWith("[job] ") && !s.name?.startsWith(JOB_TITLE_PREFIX),
     );
   }
 

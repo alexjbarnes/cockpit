@@ -99,25 +99,41 @@ describe("a scheduled job's own session", () => {
   });
 });
 
-describe("a workflow stage's own run", () => {
-  it("does not announce that its turn finished", () => {
+describe("a workflow's own run", () => {
+  const run = { ...ctx, issueKey: "CK-7" };
+
+  it("does not announce that its turn finished, nor a question that ends it", () => {
     h.defaults = { sessionAlerts: true };
 
-    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "finished");
-    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "finished");
+    notifySessionEvent(run, "finished");
+    notifySessionEvent(run, "question", { requestId: "req-1", toolName: "AskUserQuestion", input: "{}" });
 
     expect(attention).toEqual([]);
     expect(h.dispatch).not.toHaveBeenCalled();
   });
 
-  it("still tells the user about a permission it is waiting on", () => {
+  it("still tells the user about a permission it is waiting on, and leads to its issue", () => {
     h.defaults = { sessionAlerts: true };
 
-    notifySessionEvent({ ...ctx, isWorkflowRun: true }, "permission", { requestId: "req-1", toolName: "Bash", input: "{}" });
+    notifySessionEvent(run, "permission", { requestId: "req-1", toolName: "Bash", input: "{}" });
 
     expect(attention).toHaveLength(1);
-    expect(attention[0]).toMatchObject({ kind: "permission", requestId: "req-1" });
+    expect(attention[0]).toMatchObject({ kind: "permission", requestId: "req-1", sessionId: "sess-1", issueKey: "CK-7" });
     expect(h.dispatch).toHaveBeenCalledTimes(1);
+    expect(h.dispatch.mock.calls[0][0]).toMatchObject({
+      url: "/issues/CK-7#workflow",
+      // Still answered through the session that asked.
+      approval: { sessionId: "sess-1", requestId: "req-1" },
+    });
+  });
+
+  it("is told from any other session, which leads to itself", () => {
+    h.defaults = { sessionAlerts: true };
+
+    notifySessionEvent(ctx, "permission", { requestId: "req-1", toolName: "Bash", input: "{}" });
+
+    expect(attention[0].issueKey).toBeUndefined();
+    expect(h.dispatch.mock.calls[0][0].url).toBe("/sessions/sess-1?cwd=%2Fhome%2Fdev%2Frepos%2Fcockpit");
   });
 });
 

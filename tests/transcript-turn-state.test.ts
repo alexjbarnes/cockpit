@@ -50,6 +50,14 @@ const assistant = (text: string) => ({
   timestamp: AT,
 });
 
+/** An assistant entry as the CLI writes it, with why the model stopped. */
+const stopped = (text: string, stopReason: string, extra: Record<string, unknown> = {}) => ({
+  type: "assistant",
+  message: { role: "assistant", content: [{ type: "text", text }], stop_reason: stopReason },
+  timestamp: AT,
+  ...extra,
+});
+
 const turn = (pending?: number) => ({
   type: "system",
   subtype: "turn_duration",
@@ -157,6 +165,43 @@ describe("turnState", () => {
 
   it("still sees a real prompt after a local command", () => {
     writeTranscript([user("Go"), assistant("Done."), turn(), user("<command-name>/context</command-name>"), user("Now do this")]);
+    expect(turnState(SESSION, cwd)).toBe("interrupted");
+  });
+
+  it("is not interrupted when the answer was finished and only the record of the turn's end is missing", () => {
+    // How every job's and workflow run's session is left: its process goes as
+    // soon as the turn ends.
+    writeTranscript([user("Go"), stopped("On it.", "tool_use"), toolResult("tu-1"), stopped("Done.", "end_turn")]);
+    expect(turnState(SESSION, cwd)).toBe("waiting");
+    writeTranscript([
+      user("Go"),
+      stopped("Done.", "end_turn"),
+      { type: "attachment", attachment: { type: "prompt_snapshot" } },
+      { type: "system", subtype: "stop_hook_summary" },
+    ]);
+    expect(turnState(SESSION, cwd)).toBe("waiting");
+  });
+
+  it("is interrupted when the model had more to do after what it said", () => {
+    writeTranscript([user("Go"), stopped("Let me look.", "tool_use")]);
+    expect(turnState(SESSION, cwd)).toBe("interrupted");
+  });
+
+  it("is interrupted when a prompt followed the finished answer", () => {
+    writeTranscript([user("Go"), stopped("Done.", "end_turn"), user("And now this")]);
+    expect(turnState(SESSION, cwd)).toBe("interrupted");
+  });
+
+  it("is interrupted when a Stop hook sent the model back to work after its answer", () => {
+    const feedback = user("Stop hook feedback:\nWrite the notes too.", { isMeta: true });
+    writeTranscript([user("Go"), stopped("Done.", "end_turn"), feedback]);
+    expect(turnState(SESSION, cwd)).toBe("interrupted");
+    writeTranscript([user("Go"), stopped("Done.", "end_turn"), feedback, stopped("Now it is.", "end_turn")]);
+    expect(turnState(SESSION, cwd)).toBe("waiting");
+  });
+
+  it("does not take a subagent's finished answer for the turn's", () => {
+    writeTranscript([user("Go"), stopped("Found it.", "end_turn", { isSidechain: true })]);
     expect(turnState(SESSION, cwd)).toBe("interrupted");
   });
 

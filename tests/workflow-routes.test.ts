@@ -44,6 +44,7 @@ function fakeEngine() {
     retry: vi.fn((key: string) => ({ key, status: "Refining" })),
     stopRun: vi.fn((key: string) => ({ id: "run-1", issueKey: key, status: "stopped" })),
     tellable: vi.fn((_key: string) => false),
+    approvals: vi.fn((_key: string): Record<string, unknown>[] => []),
     tell: vi.fn((_key: string, _text: string) => Promise.resolve()),
     activity: vi.fn(() => ({ enabled: true, paused: false, slots: { used: 0, max: 2 }, running: [], queued: [], attention: [] })),
   };
@@ -323,6 +324,33 @@ describe("/api/issues/[key]/workflow, for an engine that is paused", () => {
     engine.tellable.mockReturnValue(true);
     expect(await read()).toMatchObject({ paused: true, tellable: true });
     setDefaults({ workflowsPaused: false });
+  });
+});
+
+describe("/api/issues/[key]/workflow, for an agent that asked to be allowed something", () => {
+  it("carries the request as the approval card takes it", async () => {
+    const { GET } = await import("@/app/api/issues/[key]/workflow/route");
+    const project = makeProject();
+    setProjectWorkflow(project, { statuses: RULES });
+    const issue = makeIssue(project, "Refining");
+    const read = async () => (await GET(req(`/api/issues/${issue.key}/workflow`), key(issue.key))).json();
+
+    expect((await read()).approvals).toEqual([]);
+
+    engine.approvals.mockReturnValue([
+      {
+        type: "permission",
+        requestId: "r1",
+        toolName: "Bash",
+        toolInput: '{"command":"git push"}',
+        rawToolInput: { command: "git push" },
+        permissionSuggestions: [{ type: "addRules" }],
+      },
+    ]);
+    expect((await read()).approvals).toEqual([
+      { requestId: "r1", toolName: "Bash", input: '{"command":"git push"}', suggestions: [{ type: "addRules" }] },
+    ]);
+    expect(engine.approvals).toHaveBeenLastCalledWith(issue.key);
   });
 });
 

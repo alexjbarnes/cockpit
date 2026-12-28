@@ -35,7 +35,7 @@ const PERMISSIONS: { value: WorkflowPermission; label: string; hint: string }[] 
   {
     value: "ask",
     label: "Ask me",
-    hint: "Each permission prompt comes to you, on the session and by notification, and the run waits for your answer.",
+    hint: "Each permission prompt comes to you, on the issue and by notification, and the run waits for your answer.",
   },
 ];
 

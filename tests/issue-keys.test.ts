@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isIssueKey, issueKeyMatcher, issuePath, splitIssueKeys } from "@/lib/issue-keys";
+import { isIssueKey, issueKeyMatcher, issuePath, issueWorkflowPath, splitIssueKeys } from "@/lib/issue-keys";
 
 const matcher = issueKeyMatcher(["CK", "ROA"]) as RegExp;
 
@@ -59,5 +59,9 @@ describe("isIssueKey", () => {
 describe("issuePath", () => {
   it("is the issue's own page", () => {
     expect(issuePath("CK-141")).toBe("/issues/CK-141");
+  });
+
+  it("can lead to the issue's Workflow card", () => {
+    expect(issueWorkflowPath("CK-141")).toBe("/issues/CK-141#workflow");
   });
 });

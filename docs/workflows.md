@@ -133,7 +133,7 @@ Issues waiting are taken most urgent first, then in board order, then oldest.
 
 An agent set to work in **the issue's own worktree** gets a git worktree and branch for that issue, which every agent on the issue shares. That is what lets several issues be worked in one repository at once. Cockpit makes it on the first run, starting from the project's base branch, and removes it when the issue is Done or Cancelled. The branch is left. Each run also gets a port of its own in `$COCKPIT_RUN_PORT`, for a skill that starts a server.
 
-An agent can also be set to **carry on in the same session** when an issue comes back to its status, so a plan sent back is revised by the session that wrote it.
+An agent can also be set to **carry on in the same session** when an issue comes back to its status, so a plan sent back is revised by the session that wrote it. If you are in the middle of a turn in that session yourself, it takes a fresh one.
 
 ## When a run does not end well
 
@@ -141,13 +141,13 @@ An agent can also be set to **carry on in the same session** when an issue comes
 - A run that fails is tried again, as many times as its status allows.
 - After that, or when a run uses up its time, the issue is **held**: it stays in its status, shows the reason, is in your inbox, and nothing more starts on it until you press **Run it again** or move it yourself.
 - Two statuses that keep sending an issue back to each other are stopped after five runs, and the issue is held. Sending it back yourself starts the count over.
-- You can **Stop** a run from the issue, which holds it too, or **Peek** at it: its latest messages open over the issue, and a run's session is an ordinary session you can open.
+- You can **Stop** a run from the issue, which holds it too, or **Peek** at it: its latest messages open over the issue. A run's session is an ordinary session you can open too. Opening it does not start the agent again.
 
 **Pause everything**, in Settings → Workflows, holds every workflow. Runs already going finish.
 
 ## Following an issue
 
-The issue's page has a track with one bar for each status where something happens to it, in the order its workflow goes through them. Bars it has passed are ticked, and the one it is at is coloured: blue while an agent has it, amber when it is yours, red when it is held. Press a bar to see what that status is. Under the track is what is happening now, with the buttons that go with it.
+The issue's page has a track with one bar for each status where something happens to it, in the order its workflow goes through them. Bars it has passed are ticked, and the one it is at is coloured: blue while an agent has it, amber when it is yours, red when it is held. Press a bar to see what that status is. Under the track is what is happening now, with the buttons that go with it. A workflow's notifications open the issue here.
 
 On the issues list and the board, each status's heading says what happens there (the skill an agent runs, or yours), and each issue carries a mark: waiting, running, asking you, yours or held. An issue that is not on its project's main workflow carries the name of the one it is on. With a project selected that has several, a second choice narrows the list or the board to one of them, and the board then leaves out the columns only the others use.
 
@@ -161,7 +161,7 @@ An agent works with nobody watching, so choose what its session may do:
 
 - **Everything.** Nothing is asked.
 - **Only what I list.** The tools and MCP servers you list, and nothing else. The session carries on without what it was refused.
-- **Ask me.** Each permission prompt comes to you, on the session and by notification, and the run waits.
+- **Ask me.** Each permission prompt comes to you, on the issue and by notification, and the run waits.
 
 The session can always run its skill and reach the issue it is working on: read it, comment, attach, write its plan, and move it to one of the statuses its workflow lists. It cannot move any other issue, and it cannot change workflows, jobs or settings.
 

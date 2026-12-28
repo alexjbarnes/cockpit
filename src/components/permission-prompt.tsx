@@ -57,6 +57,9 @@ function suggestionLabel(s: PermissionSuggestion): string {
 interface PermissionPromptProps {
   permission: PendingPermission;
   onRespond: (requestId: string, allowed: boolean, permissionMode?: PermissionMode, suggestionIndex?: number) => void;
+  /** Whether the card takes the keyboard as it appears, so Enter allows. Not
+   *  where a person may be typing something else on the same page. */
+  takeFocus?: boolean;
 }
 
 /**
@@ -110,12 +113,12 @@ function SubagentLine({ agent }: { agent?: PendingPermission["agent"] }) {
   );
 }
 
-export function PermissionPrompt({ permission, onRespond }: PermissionPromptProps) {
+export function PermissionPrompt({ permission, onRespond, takeFocus = true }: PermissionPromptProps) {
   const allowRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    allowRef.current?.focus();
-  }, []);
+    if (takeFocus) allowRef.current?.focus();
+  }, [takeFocus]);
 
   const parsed = useMemo(() => {
     if (!permission.input) return {};
@@ -127,7 +130,7 @@ export function PermissionPrompt({ permission, onRespond }: PermissionPromptProp
   }, [permission.input]);
 
   if (permission.toolName === NETWORK_ACCESS_TOOL) {
-    return <NetworkAccessPrompt permission={permission} input={parsed} onRespond={onRespond} />;
+    return <NetworkAccessPrompt permission={permission} input={parsed} onRespond={onRespond} takeFocus={takeFocus} />;
   }
 
   const summary = formatToolSummary(permission.toolName, parsed);
@@ -168,15 +171,16 @@ export function PermissionPrompt({ permission, onRespond }: PermissionPromptProp
                 <PermissionInput toolName={permission.toolName} input={permission.input} parsed={parsed} />
               </div>
             )}
-            <div className="mt-4 flex items-center gap-2">
+            {/* Wraps where there is no room for a long alternative: on a phone,
+                and on an issue's page, where the card sits inside another. */}
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
               <button
                 onClick={() => onRespond(permission.requestId, false, "deny")}
                 data-testid="btn-deny"
-                className="rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="mr-auto rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
               >
                 Deny
               </button>
-              <span className="flex-1" />
               {/* Only the variants the footer has no room for: the first is the
                   Always button beside this, so a menu of one (or none) would
                   repeat what is already there. Widening permissions past this
@@ -208,7 +212,7 @@ export function PermissionPrompt({ permission, onRespond }: PermissionPromptProp
                 <button
                   onClick={() => onRespond(permission.requestId, true, "allow_always", 0)}
                   data-testid="btn-always"
-                  className="rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-accent"
+                  className="rounded-md border px-3 py-1.5 text-xs font-medium [overflow-wrap:anywhere] hover:bg-accent"
                 >
                   {suggestionLabel(suggestions[0])}
                 </button>
@@ -239,15 +243,17 @@ function NetworkAccessPrompt({
   permission,
   input,
   onRespond,
+  takeFocus,
 }: {
   permission: PendingPermission;
   input: Record<string, unknown>;
   onRespond: PermissionPromptProps["onRespond"];
+  takeFocus: boolean;
 }) {
   const allowRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    allowRef.current?.focus();
-  }, []);
+    if (takeFocus) allowRef.current?.focus();
+  }, [takeFocus]);
   const host = typeof input.host === "string" ? input.host : "";
   const command = typeof input.command === "string" ? input.command : "";
 
@@ -270,19 +276,18 @@ function NetworkAccessPrompt({
                 {command}
               </pre>
             )}
-            <div className="mt-4 flex items-center gap-2">
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
               <button
                 onClick={() => onRespond(permission.requestId, false, "deny")}
                 data-testid="btn-network-deny"
-                className="rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="mr-auto rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
               >
                 Deny
               </button>
-              <span className="flex-1" />
               <button
                 onClick={() => onRespond(permission.requestId, true, "allow_always", 0)}
                 data-testid="btn-network-always"
-                className="rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-accent"
+                className="rounded-md border px-3 py-1.5 text-xs font-medium [overflow-wrap:anywhere] hover:bg-accent"
               >
                 {host ? `Always allow ${host}` : "Always allow this host"}
               </button>

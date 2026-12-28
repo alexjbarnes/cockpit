@@ -13,6 +13,7 @@
 
 import { existsSync } from "node:fs";
 import { v4 as uuidv4 } from "uuid";
+import { issueWorkflowPath } from "@/lib/issue-keys";
 import { CONTEXT_SIZES, type ContextSize } from "@/lib/models";
 import type { Issue, IssueActor, IssueAttention, IssueWorkspace, Project, Workflow, WorkflowAgentRule, WorkflowRun } from "@/types";
 import { type IdleVerdict, startAgentRun } from "./agent-run";
@@ -24,7 +25,7 @@ import { addIssueComment, getIssue, loadIssues, loadProjects, saveIssue } from "
 import { ensureWorkspace, removeWorkspace } from "./issue-workspace";
 import { checkJobModel } from "./provider-catalog";
 import { releaseRunPorts, reserveRunPort } from "./run-ports";
-import type { SessionManager } from "./session-manager";
+import type { PendingRequest, SessionManager } from "./session-manager";
 import { getSessionPrefs } from "./session-prefs";
 import { hasWorkflowSkill, repoSkillPath, userSkillPath, workflowSkillPath } from "./skills";
 import { CONTINUATION_PROMPT, readLastAssistantText, turnState } from "./transcript";
@@ -423,9 +424,9 @@ export class WorkflowEngine {
     logDiag(key, "workflow:attention", { workStatus: work.workStatus, reason });
     addInboxMessage({
       title: `${issue.key} needs you: ${work.workStatus}`,
-      body: `**${issue.title}**\n\n${reason}\n\n[Open ${issue.key}](/issues/${issue.key})`,
+      body: `**${issue.title}**\n\n${reason}\n\n[Open ${issue.key}](${issueWorkflowPath(issue.key)})`,
       priority: "warning",
-      url: `/issues/${issue.key}`,
+      url: issueWorkflowPath(issue.key),
       ...(by && by.actor.kind === "workflow" && by.actor.sessionId
         ? { sessionId: by.actor.sessionId, sessionName: `${issue.key} ${work.rule.skill}` }
         : {}),
@@ -728,6 +729,13 @@ export class WorkflowEngine {
       this.flag(issue.key, work, message);
       this.kick();
     }
+  }
+
+  /** What the agent working on an issue is waiting for a person to allow. */
+  approvals(issueKey: string): PendingRequest[] {
+    const sessionId = this.live.get(issueKey.toUpperCase())?.record?.sessionId;
+    if (!sessionId) return [];
+    return this.sessionManager.getPendingRequests(sessionId).filter((request) => request.type === "permission");
   }
 
   /** Whether the run on this issue can be sent a message now. */

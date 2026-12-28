@@ -7,6 +7,7 @@ import { useShell } from "@/components/app-shell";
 import { IssueList } from "@/components/issues/issue-list";
 import { NewIssueDialog } from "@/components/issues/new-issue-dialog";
 import { Button } from "@/components/ui/button";
+import { useOpenIssue } from "@/hooks/use-open-issue";
 import { useProjectWorkflows } from "@/hooks/use-project-workflows";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 import { useSettings } from "@/hooks/use-settings";
@@ -27,7 +28,8 @@ const EMPTY_STATUS_SET: ReadonlySet<string> = new Set();
  * outside every repo, and neither should leave the button dead.
  */
 export function SessionIssuesButton() {
-  const { cwd, openPageModal } = useShell();
+  const { cwd } = useShell();
+  const openIssue = useOpenIssue();
   const pathname = usePathname();
   const { settings, loaded, reload } = useSettings();
   // Open state lives in the URL (?issues=1) so that coming back from an issue —
@@ -374,17 +376,10 @@ export function SessionIssuesButton() {
                     statusGroups={groups}
                     project={selected}
                     projectNames={projectNames}
-                    onIssueClick={(issue) => {
-                      // Carry where we are — the URL still says ?issues=1, so
-                      // closing or deleting the issue comes back to this session
-                      // with the list reopened, not to the bare session.
-                      const from = encodeURIComponent(window.location.pathname + window.location.search);
-                      const path = `/issues/${encodeURIComponent(issue.key)}?from=${from}`;
-                      // Over the session, in the same page-modal as the
-                      // sidebar's pages, so closing the issue lands back on
-                      // this list rather than replacing the session.
-                      if (!openPageModal(path)) router.push(path);
-                    }}
+                    // The URL still says ?issues=1, so closing or deleting the
+                    // issue comes back to this session with the list reopened,
+                    // not to the bare session.
+                    onIssueClick={(issue) => openIssue(issue.key)}
                     onDrop={handleDrop}
                     copyable
                     onInsert={insertIssue}

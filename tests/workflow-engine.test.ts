@@ -258,7 +258,9 @@ describe("picking up an issue", () => {
         // Notify is off for the status, so the inbox entry is written without
         // naming any provider; undefined would push to every enabled one.
         notifyProviders: [],
-        body: expect.stringContaining(`/issues/${noRepo.key}`),
+        body: expect.stringContaining(`(/issues/${noRepo.key}#workflow)`),
+        // A push about it opens the issue at its Workflow card.
+        url: `/issues/${noRepo.key}#workflow`,
       }),
     );
     // Held: it is not tried again on the next look.
@@ -358,6 +360,23 @@ describe("how an agent's session is allowed to work", () => {
     expect(sm.respondToPermission).not.toHaveBeenCalled();
     session.init?.({ mcpServers: [{ name: "cockpit-config" }, { name: "gmail" }] });
     expect(sm.mcpToggle.mock.calls.map((c) => c[1])).toEqual(["gmail"]);
+  });
+
+  it("says what the agent on an issue is waiting to be allowed", () => {
+    setup(plan({ permission: "ask" }));
+    const issue = makeIssue("Refining");
+    expect(engine.approvals(issue.key)).toEqual([]);
+    engine.fill();
+    sm.getPendingRequests.mockReturnValue([
+      { type: "permission", requestId: "r1" },
+      { type: "question", requestId: "r2" },
+    ]);
+    expect(engine.approvals(issue.key.toLowerCase())).toEqual([{ type: "permission", requestId: "r1" }]);
+    expect(sm.getPendingRequests).toHaveBeenCalledWith("s1");
+
+    // Its run over, the issue has nothing to be asked about.
+    engine.stopRun(issue.key);
+    expect(engine.approvals(issue.key)).toEqual([]);
   });
 
   it("allows everything on bypass", () => {

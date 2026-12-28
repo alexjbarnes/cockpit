@@ -30,6 +30,9 @@ export interface SessionAttentionEvent {
   summary?: string;
   /** Set when a subagent raised the request, so the banner names it. */
   agent?: RequestAgent;
+  /** Set for a workflow's run: the issue it is working on, which is where the
+   *  banner leads instead of the session. */
+  issueKey?: string;
 }
 
 const emitter = new EventEmitter();

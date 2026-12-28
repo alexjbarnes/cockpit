@@ -51,3 +51,12 @@ export function isIssueKey(text: string, matcher: RegExp): boolean {
 export function issuePath(key: string): string {
   return `/issues/${encodeURIComponent(key)}`;
 }
+
+/** The Workflow card on an issue's page, by its id. */
+export const WORKFLOW_ANCHOR = "workflow";
+
+/** Where a workflow's notifications lead: the issue, at its Workflow card,
+ *  which says what is happening and is where a person steps in. */
+export function issueWorkflowPath(key: string): string {
+  return `${issuePath(key)}#${WORKFLOW_ANCHOR}`;
+}

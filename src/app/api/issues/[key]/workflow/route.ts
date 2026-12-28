@@ -46,6 +46,14 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ key:
     liveRunId,
     paused: getDefaults().workflowsPaused,
     tellable: engine?.tellable(issue.key) ?? false,
+    // What its agent is waiting to be allowed, answered from here.
+    approvals: (engine?.approvals(issue.key) ?? []).map((request) => ({
+      requestId: request.requestId,
+      toolName: request.toolName,
+      input: request.toolInput,
+      suggestions: request.permissionSuggestions,
+      agent: request.agent,
+    })),
     attention: issue.attention ?? null,
     // Agents that cannot start because their skill is not in the repo.
     missingSkills: hasRepo

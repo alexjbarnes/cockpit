@@ -4,7 +4,9 @@ import { Bell, Check, ChevronDown, ChevronUp, MessageCircleQuestion, ShieldAlert
 import { usePathname, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { parseQuestionsFromInput, QuestionPrompt } from "@/components/question-card";
+import { useOpenIssue } from "@/hooks/use-open-issue";
 import { useWebSocket } from "@/hooks/use-websocket";
+import { WORKFLOW_ANCHOR } from "@/lib/issue-keys";
 import { formatToolSummary } from "@/lib/tool-summary";
 import type { RequestAgent } from "@/types";
 
@@ -23,6 +25,8 @@ interface Alert {
   summary?: string;
   /** The subagent that raised the request, when a child did. */
   agent?: RequestAgent;
+  /** The issue a workflow's run is working on, when the session is one. */
+  issueKey?: string;
 }
 
 /** How long a "turn finished" banner lives: nothing is waiting on the user, so
@@ -45,6 +49,7 @@ export function SessionAlerts() {
   const { subscribe, send } = useWebSocket();
   const pathname = usePathname();
   const router = useRouter();
+  const openIssue = useOpenIssue();
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [collapsed, setCollapsed] = useState(false);
   // Which banners are showing their whole command rather than the first line of
@@ -122,6 +127,7 @@ export function SessionAlerts() {
           input: msg.input,
           summary: msg.summary,
           agent: msg.agent,
+          issueKey: msg.issueKey,
         };
         return [...prev, next];
       });
@@ -168,12 +174,15 @@ export function SessionAlerts() {
     [send, removeAlert],
   );
 
+  // A workflow's run belongs to its issue: that is where it is answered,
+  // followed and stopped, and its session is only how it works.
   const open = useCallback(
     (alert: Alert) => {
-      router.push(`/sessions/${alert.sessionId}?cwd=${encodeURIComponent(alert.cwd)}`);
+      if (alert.issueKey) openIssue(alert.issueKey, WORKFLOW_ANCHOR);
+      else router.push(`/sessions/${alert.sessionId}?cwd=${encodeURIComponent(alert.cwd)}`);
       removeAlert(alert.key);
     },
-    [router, removeAlert],
+    [router, openIssue, removeAlert],
   );
 
   // Answering a question from the banner: the same ws message the in-session

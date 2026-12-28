@@ -74,6 +74,7 @@ import {
 import { getNotificationSettings } from "./notification-settings";
 import { planFromRequest, rememberSessionPlan } from "./plans";
 import { UntrustedWorkspaceError } from "./pty-session";
+import { getRunSessionIds } from "./run-sessions";
 import { emitSessionQuestionAnswered, emitSessionRequestResolved } from "./session-attention";
 import { notifySessionEvent, type SessionNotifyContext } from "./session-notify";
 import { findChainForCliSession, getSessionPrefs, type SessionRuntime, setSessionPrefs } from "./session-prefs";
@@ -674,8 +675,8 @@ export class SessionManager {
    * Bring back a session an earlier unattended run used, for another run to
    * carry on in: the next message resumes its conversation. The run's own
    * identity and environment are attached afresh, since neither is stored.
-   * Undefined when nothing is known of the session, so there is nothing to
-   * carry on from.
+   * Undefined when there is nothing to carry on from, because nothing is known
+   * of the session, or a person is in the middle of something in it.
    */
   resumeForRun(
     id: string,
@@ -684,6 +685,11 @@ export class SessionManager {
   ): SessionInfo | undefined {
     if (!this.sessions.has(id) && !getSessionPrefs(id)) return undefined;
     const session = this.ensureSession(id, cwd);
+    if (session.info.status === "running") return undefined;
+    // Someone who opened the session to look at it left a CLI up that answers
+    // as theirs, with none of the run's environment. The run's first message
+    // starts its own.
+    if (session.harnessProcess) this.killProcess(session);
     session.workflowContext = opts.workflowContext;
     session.runEnv = opts.runEnv;
     return session.info;
@@ -1843,7 +1849,7 @@ export class SessionManager {
       cwd: session.info.cwd,
       notifications: session.notifications,
       isJobRun: getJobSessionIds().has(sessionId),
-      isWorkflowRun: !!session.workflowContext,
+      issueKey: session.workflowContext?.issueKey,
     };
   }
 
@@ -3583,6 +3589,10 @@ Additional Cockpit rules beyond the CLI's defaults:
     // repair the orphaned tool call itself. A session that merely ended with
     // background work pending is spawned idle: the pending result is collected
     // by the user's next message (or a workflow's continuation prompt).
+    //
+    // Never one a job or a workflow ran. Its turn was cut off because the run
+    // was stopped, timed out or failed, or it is the engine's to carry on, and
+    // someone opening it to see what it did is not asking for more.
     let initialText = text;
     let continuing = false;
     if (
@@ -3590,7 +3600,8 @@ Additional Cockpit rules beyond the CLI's defaults:
       !opts?.waking &&
       !session.manualStop &&
       willResume &&
-      turnState(session.cliSessionId, session.info.cwd) === "interrupted"
+      turnState(session.cliSessionId, session.info.cwd) === "interrupted" &&
+      !getRunSessionIds().has(sessionId)
     ) {
       initialText = CONTINUATION_PROMPT;
       continuing = true;

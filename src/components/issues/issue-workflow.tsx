@@ -16,14 +16,18 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PermissionPrompt } from "@/components/permission-prompt";
 import { SessionPeekModal } from "@/components/session-peek-modal";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { StatusName } from "@/components/workflows/status-select";
+import type { PendingPermission } from "@/hooks/use-session";
+import { useWebSocket } from "@/hooks/use-websocket";
+import { WORKFLOW_ANCHOR } from "@/lib/issue-keys";
 import { cn } from "@/lib/utils";
 import { formatDuration, RUN_STATUS_LABEL, stopStates, stopSummary, trackPosition, trackStops } from "@/lib/workflow-display";
-import type { IssueAttention, WorkflowRun, WorkflowStatusRule } from "@/types";
+import type { IssueAttention, PermissionMode, WorkflowRun, WorkflowStatusRule } from "@/types";
 
 /** How often an issue with a run going, or waiting for one, is looked at again. */
 const POLL_MS = 4000;
@@ -42,6 +46,8 @@ interface IssueWorkflowData {
   paused?: boolean;
   /** The running agent can be sent a message now. */
   tellable?: boolean;
+  /** What the running agent is waiting to be allowed. */
+  approvals?: PendingPermission[];
   /** The workflows this issue can go through, when its project has more than the main one. */
   choices?: { id: string | null; name: string }[];
   /** The one it has: null for the main one, or an id `choices` lacks when that one has been removed. */
@@ -102,6 +108,9 @@ export function IssueWorkflowSection({
   const [postedNote, setPostedNote] = useState<string | null>(null);
   // The session behind "Peek": its latest messages, over the issue.
   const [peek, setPeek] = useState<{ sessionId: string; cwd: string; label: string } | null>(null);
+  // Requests answered here, which a read already on its way may still list.
+  const [answered, setAnswered] = useState<ReadonlySet<string>>(new Set());
+  const { send, subscribe } = useWebSocket();
   const seen = useRef("");
   const changed = useRef(onChanged);
   changed.current = onChanged;
@@ -140,6 +149,23 @@ export function IssueWorkflowSection({
   const live = data?.runs?.find((r) => r.id === data.liveRunId);
   // In a status an agent works in: it takes the issue when one is free.
   const waitingForAgent = rule?.kind === "agent";
+  const approvals = (live && data?.approvals?.filter((a) => !answered.has(a.requestId))) || [];
+  const liveSession = live?.sessionId;
+  // The agent asked to be allowed something, or was answered from a banner or
+  // a push. The poll below would show it too, a few seconds later.
+  useEffect(
+    () =>
+      subscribe((msg) => {
+        if (msg.type === "session:attention" && msg.issueKey === issueKey) void load();
+        else if (msg.type === "request:resolved" && msg.sessionId === liveSession) void load();
+      }),
+    [subscribe, issueKey, liveSession, load],
+  );
+  // A notification leads to this card, which is not on the page until now.
+  const loaded = data !== null;
+  useEffect(() => {
+    if (loaded && window.location.hash === `#${WORKFLOW_ANCHOR}`) document.getElementById(WORKFLOW_ANCHOR)?.scrollIntoView();
+  }, [loaded]);
   // Something is about to change without anyone touching the page: a run is
   // going, or the issue is waiting for one to start.
   const moving = !!data?.active && (!!live || (waitingForAgent && !data.attention));
@@ -164,6 +190,12 @@ export function IssueWorkflowSection({
       setError("Could not reach Cockpit");
     }
     return false;
+  }
+
+  function answer(requestId: string, allowed: boolean, permissionMode?: PermissionMode, suggestionIndex?: number) {
+    if (!liveSession) return;
+    send({ type: "permission:response", sessionId: liveSession, requestId, allowed, permissionMode, suggestionIndex });
+    setAnswered((prev) => new Set(prev).add(requestId));
   }
 
   async function tell() {
@@ -291,7 +323,7 @@ export function IssueWorkflowSection({
   if (!workflow) {
     if (!choices) return null;
     return (
-      <Card data-testid="issue-workflow">
+      <Card id={WORKFLOW_ANCHOR} className="scroll-mt-4" data-testid="issue-workflow">
         {heading}
         <CardContent className="space-y-3">
           <p className="text-sm text-muted-foreground" data-testid="issue-workflow-none">
@@ -320,11 +352,11 @@ export function IssueWorkflowSection({
   const entry = first?.status;
   const shown = picked !== null && stops[picked] ? picked : null;
   const waitingAnswers = data.attention?.kind === "answers";
-  const tone = waitingAnswers ? "yours" : data.attention ? "held" : stops[at]?.kind === "human" ? "yours" : "agent";
+  const tone = waitingAnswers || approvals.length > 0 ? "yours" : data.attention ? "held" : stops[at]?.kind === "human" ? "yours" : "agent";
 
   return (
     <>
-      <Card data-testid="issue-workflow">
+      <Card id={WORKFLOW_ANCHOR} className="scroll-mt-4" data-testid="issue-workflow">
         {heading}
         <CardContent className="space-y-3">
           {/* One bar per status where something happens to the issue. Pressing one says what it is. */}
@@ -513,6 +545,10 @@ export function IssueWorkflowSection({
               )}
             </div>
           )}
+
+          {approvals.map((approval) => (
+            <PermissionPrompt key={approval.requestId} permission={approval} onRespond={answer} takeFocus={false} />
+          ))}
 
           {!live && !data.attention && waitingForAgent && data.active && blocked && (
             <p className="flex items-start gap-2 text-sm text-amber-700 dark:text-amber-300" data-testid="workflow-blocked">

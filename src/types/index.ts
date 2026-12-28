@@ -1006,6 +1006,9 @@ export type ServerMessage =
       summary?: string;
       /** Set when a subagent raised the request, so the banner names it. */
       agent?: RequestAgent;
+      /** Set for a workflow's run: the issue it is working on, which is where
+       *  the banner leads instead of the session. */
+      issueKey?: string;
     }
   | { type: "session:clear"; sessionId: string }
   | { type: "session:system"; sessionId: string; text: string }

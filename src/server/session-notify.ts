@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { issueWorkflowPath } from "@/lib/issue-keys";
 import { formatToolSummary } from "@/lib/tool-summary";
 import { getDefaults } from "@/server/defaults";
 import { getNotificationSettings } from "@/server/notification-settings";
@@ -28,12 +29,13 @@ export interface SessionNotifyContext {
    *  Without this, every job finishing raised "… finished a turn" over
    *  whatever the user was actually doing. */
   isJobRun?: boolean;
-  /** A workflow stage's own run. Its turn ending is engine business: the stage
-   *  moves the issue on, nudges itself or raises the issue's attention, and
-   *  the workflow's own Notify setting is how that reaches the user. A
-   *  permission or question it waits on still surfaces, because the run is
-   *  stuck until it is answered. */
-  isWorkflowRun?: boolean;
+  /** The issue a workflow's run is working on, for a session that is one. Its
+   *  turn ending is engine business: the run moves the issue on, is nudged or
+   *  has the issue held, and the workflow's own Notify setting is how that
+   *  reaches the user. So is a question asked live, which fails the run on the
+   *  spot. A permission it waits on still surfaces, because the run is stuck
+   *  until it is answered, and leads to the issue, where it can be. */
+  issueKey?: string;
 }
 
 /** The same "finished" push is not worth repeating within a few seconds — a
@@ -137,7 +139,7 @@ export function notifySessionEvent(
   detail?: { requestId?: string; toolName?: string; input?: string; summary?: string; agent?: RequestAgent },
 ): void {
   if (ctx.isJobRun) return;
-  if (ctx.isWorkflowRun && kind === "finished") return;
+  if (ctx.issueKey && kind !== "permission") return;
   // Someone is already looking at this session: they can see it end, and the
   // noise is worth less than nothing. A tab in the background does not count
   // as looking (see session-viewers).
@@ -155,6 +157,7 @@ export function notifySessionEvent(
         input: detail?.input,
         summary: detail?.summary,
         agent: detail?.agent,
+        ...(ctx.issueKey ? { issueKey: ctx.issueKey } : {}),
       });
     }
 
@@ -198,7 +201,7 @@ export function notifySessionEvent(
       ...(kind === "finished" ? {} : { requireInteraction: true }),
       priority: kind === "finished" ? "info" : "warning",
       source: "session",
-      url: `/sessions/${ctx.sessionId}?cwd=${encodeURIComponent(ctx.cwd)}`,
+      url: ctx.issueKey ? issueWorkflowPath(ctx.issueKey) : `/sessions/${ctx.sessionId}?cwd=${encodeURIComponent(ctx.cwd)}`,
       providerIds: [providerId],
       ...(kind === "permission" && detail?.requestId ? { approval: { sessionId: ctx.sessionId, requestId: detail.requestId } } : {}),
     });

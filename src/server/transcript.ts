@@ -61,6 +61,9 @@ interface TranscriptEntry {
     role?: string;
     content?: string | TranscriptBlock[];
     model?: string;
+    /** On an assistant entry: why the model stopped there. Every entry of one
+     *  message carries the same, since they are written once it is complete. */
+    stop_reason?: string | null;
     usage?: { output_tokens?: number };
   };
   /** An "attachment" entry's payload, such as a queued_command (see humanQueuedPrompt). */
@@ -282,6 +285,11 @@ function isLocalCommandEntry(entry: TranscriptEntry): boolean {
   );
 }
 
+/** The CLI's own message to the model when a Stop hook refuses to let it stop. */
+function isStopHookFeedback(entry: TranscriptEntry): boolean {
+  return entry.type === "user" && entry.isMeta === true && !!userEntryText(entry.message?.content)?.startsWith("Stop hook feedback");
+}
+
 /**
  * Whether a restart left the session mid-turn, and how it should be brought
  * back. Read from the raw transcript, in file order, newest first:
@@ -289,8 +297,13 @@ function isLocalCommandEntry(entry: TranscriptEntry): boolean {
  * - A conversation line newer than the newest `turn_duration` means a user
  *   turn was under way when the process went: `interrupted`. A task
  *   notification is background evidence, not a user turn, a local slash
- *   command is not a prompt, and assistant, progress and sidechain entries
- *   belong to background agents, so none of them count as that line.
+ *   command is not a prompt, and progress and sidechain entries belong to
+ *   background agents, so none of them count as that line.
+ * - An answer the model finished, newer than both, means the turn was over and
+ *   only the CLI's record of that is missing: its process was stopped in the
+ *   moment between the two, as a job's or a workflow run's always is. Nothing
+ *   says what it still had running, so it is `waiting`. Unless a Stop hook
+ *   sent the model back to work after that answer: the turn had gone on.
  * - Otherwise the newest turn ended. If it ended with a background agent
  *   still running, or a task notification arrived after it, the result is
  *   waiting to be collected: `waiting`.
@@ -305,6 +318,7 @@ export function turnState(cliSessionId: string, cwd: string): TurnState {
   if (!existsSync(filePath)) return "none";
   let sawConversation = false;
   let sawNotification = false;
+  let sentBack = false;
   let state: TurnState | null = null;
   try {
     scanRawLinesBackwards(filePath, (line) => {
@@ -323,6 +337,11 @@ export function turnState(cliSessionId: string, cwd: string): TurnState {
         sawNotification = true;
         return false;
       }
+      if (entry.type === "assistant" && !entry.isSidechain && entry.message?.stop_reason === "end_turn") {
+        state = sentBack ? "interrupted" : "waiting";
+        return true;
+      }
+      if (isStopHookFeedback(entry)) sentBack = true;
       // Tool results are user entries too. The compact summary is CLI-written,
       // a sidechain or meta entry is not a prompt anyone sent, and a local slash
       // command is a command, not a turn.

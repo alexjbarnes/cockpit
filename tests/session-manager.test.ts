@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { onSessionQuestionAnswered, onSessionRequestResolved } from "@/server/session-attention";
+import { onSessionAttention, onSessionQuestionAnswered, onSessionRequestResolved } from "@/server/session-attention";
 
 vi.mock("node:child_process", () => ({
   spawn: vi.fn(() => {
@@ -64,7 +64,11 @@ vi.mock("@/server/transcript", () => ({
 
 // session-manager pulls only getJob from job-storage, to label config proposals.
 // Mocked so the test never touches the real ~/.cockpit/scheduled-jobs.json.
-const { mockJobs } = vi.hoisted(() => ({ mockJobs: {} as Record<string, { name: string }> }));
+const { mockJobs, mockRunSessions } = vi.hoisted(() => ({
+  mockJobs: {} as Record<string, { name: string }>,
+  mockRunSessions: new Set<string>(),
+}));
+vi.mock("@/server/run-sessions", () => ({ getRunSessionIds: () => mockRunSessions }));
 vi.mock("@/server/job-storage", () => ({
   getJob: (id: string) => mockJobs[id],
   // No run records in these tests: every session here is an interactive one.
@@ -7427,6 +7431,83 @@ describe("SessionManager hibernation", () => {
   });
 });
 
+describe("SessionManager, a session another run carries on in", () => {
+  const context = { projectId: "p1", workStatus: "Refining", skill: "plan-issue", runId: "r2", issueKey: "CK-7" };
+  let manager: SessionManager;
+
+  beforeEach(() => {
+    manager = new SessionManager({ defaultRuntime: "stream" });
+    vi.mocked(getSessionPrefs).mockReturnValue(undefined);
+  });
+
+  it("gets a CLI of the run's own, not the one left by whoever opened it", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    const opened = { isAlive: true, kill: vi.fn(), sendUserMessage: vi.fn() };
+    session.harnessProcess = opened;
+
+    expect(manager.resumeForRun(info.id, "/tmp", { workflowContext: context, runEnv: { COCKPIT_RUN_PORT: "42001" } })?.id).toBe(info.id);
+    expect(opened.kill).toHaveBeenCalled();
+
+    // The run's first message starts the one that is the run.
+    const mockSpawn = vi.mocked(spawn);
+    const before = mockSpawn.mock.calls.length;
+    manager.sendMessage(info.id, "Go on with CK-7");
+    expect(mockSpawn.mock.calls.length).toBe(before + 1);
+    const options = mockSpawn.mock.calls[before][2] as { env: Record<string, string> };
+    expect(options.env.COCKPIT_RUN_PORT).toBe("42001");
+    expect(session.workflowContext).toEqual(context);
+  });
+
+  it("tells the user about its requests by its issue, as no other session does", () => {
+    const heard: (string | undefined)[] = [];
+    const unsubscribe = onSessionAttention((event) => heard.push(event.issueKey));
+    mockDefaults.sessionAlerts = true;
+    const asks = (id: string) =>
+      (manager as any).applyProcessedResult((manager as any).sessions.get(id), id, {
+        intermediateMessages: [],
+        emit: [],
+        systemMessages: [],
+        errors: [],
+        permissionActions: [{ type: "store", requestId: "req-1", toolName: "Bash", toolInput: "{}", rawToolInput: { command: "ls" } }],
+        statusChange: null,
+        compactDone: false,
+        snapshot: null,
+      });
+    try {
+      asks(manager.createSession("/tmp", "[CK-7] plan-issue", { workflowContext: context }).id);
+      asks(manager.createSession("/tmp").id);
+    } finally {
+      unsubscribe();
+      delete mockDefaults.sessionAlerts;
+    }
+    expect(heard).toEqual(["CK-7", undefined]);
+  });
+
+  it("is left to a person who is in the middle of something in it", () => {
+    const info = manager.createSession("/tmp");
+    const session = (manager as any).sessions.get(info.id);
+    const theirs = { isAlive: true, kill: vi.fn() };
+    session.harnessProcess = theirs;
+    session.info.status = "running";
+
+    expect(manager.resumeForRun(info.id, "/tmp", { workflowContext: context })).toBeUndefined();
+    expect(theirs.kill).not.toHaveBeenCalled();
+    expect(session.workflowContext).toBeUndefined();
+  });
+
+  it("is brought back from what is stored of it, and not when nothing is", () => {
+    expect(manager.resumeForRun("never-seen", "/tmp", { workflowContext: context })).toBeUndefined();
+
+    vi.mocked(getSessionPrefs).mockReturnValue({ runtime: "stream", name: "[CK-7] plan-issue" } as any);
+    expect(manager.resumeForRun("from-before", "/tmp", { workflowContext: context })).toMatchObject({
+      id: "from-before",
+      name: "[CK-7] plan-issue",
+    });
+    vi.mocked(getSessionPrefs).mockReturnValue(undefined);
+  });
+});
+
 describe("SessionManager manual stop", () => {
   let manager: SessionManager;
 
@@ -7461,6 +7542,31 @@ describe("SessionManager manual stop", () => {
       expect(writes.some((w) => w.includes("Continue from where you left off."))).toBe(false);
       expect(writes.some((w) => w.includes('"type":"user"'))).toBe(false);
     } finally {
+      vi.mocked(transcript.transcriptExists).mockReturnValue(false);
+      vi.mocked(transcript.turnState).mockReturnValue("none");
+    }
+  });
+
+  it("never carries on a job's or a workflow's session because someone opened it", async () => {
+    const transcript = await import("@/server/transcript");
+    vi.mocked(transcript.transcriptExists).mockReturnValue(true);
+    vi.mocked(transcript.turnState).mockReturnValue("interrupted");
+    const openedWith = (id: string): string[] => {
+      const mockSpawn = vi.mocked(spawn);
+      manager.ensureProcess(id);
+      const proc: any = mockSpawn.mock.results[mockSpawn.mock.results.length - 1].value;
+      return (proc.stdin.write as any).mock.calls.map((call: any[]) => String(call[0]));
+    };
+    const told = (writes: string[]) => writes.some((w) => w.includes("Continue from where you left off."));
+    try {
+      const run = manager.createSession("/tmp");
+      mockRunSessions.add(run.id);
+      expect(told(openedWith(run.id))).toBe(false);
+
+      // The same transcript in a session a person opened is one a restart cut short.
+      expect(told(openedWith(manager.createSession("/tmp").id))).toBe(true);
+    } finally {
+      mockRunSessions.clear();
       vi.mocked(transcript.transcriptExists).mockReturnValue(false);
       vi.mocked(transcript.turnState).mockReturnValue("none");
     }

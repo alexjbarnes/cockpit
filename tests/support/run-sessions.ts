@@ -58,6 +58,8 @@ export function makeSessions() {
     setModel: vi.fn(),
     setThinkingLevel: vi.fn(),
     respondToPermission: vi.fn(),
+    /** What a session is waiting on a person for. */
+    getPendingRequests: vi.fn((_id: string): Array<{ type: string; requestId: string }> => []),
     sendDuringTurn: vi.fn((_id: string, _text: string) => Promise.resolve(true)),
     mcpToggle: vi.fn((_id: string, _name: string, _on: boolean) => Promise.resolve()),
     hasRunningProcess: vi.fn(() => true),
