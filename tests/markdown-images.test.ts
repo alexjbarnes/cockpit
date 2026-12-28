@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attachmentHref, attachmentIdFromHref, isImagePath, mapImageTargets } from "@/lib/markdown-images";
+import { attachmentHref, attachmentIdFromHref, isImagePath, isSvgAddress, mapImageTargets } from "@/lib/markdown-images";
 
 describe("isImagePath", () => {
   it("knows the image files a comment can show, whatever their case", () => {
@@ -88,5 +88,15 @@ describe("mapImageTargets", () => {
 
   it("treats a backtick with no partner as an ordinary character", () => {
     expect(upper("a ` b ![A](/a.png)")).toBe("a ` b ![A](/A.PNG)");
+  });
+});
+
+describe("isSvgAddress", () => {
+  it("tells an SVG by its address", () => {
+    expect(isSvgAddress("/api/filesystem/read?path=%2Ftmp%2Fchart.svg&raw=true&t=1")).toBe(true);
+    expect(isSvgAddress("https://example.com/badge.SVG?style=flat")).toBe(true);
+    expect(isSvgAddress("logo.svg")).toBe(true);
+    expect(isSvgAddress("/api/filesystem/read?path=%2Ftmp%2Fchart.svg.png&raw=true&t=1")).toBe(false);
+    expect(isSvgAddress("/api/attachments/ab.png")).toBe(false);
   });
 });

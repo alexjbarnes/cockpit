@@ -9,7 +9,9 @@ import { MarkdownCodeBlock } from "@/components/markdown-code-block";
 import { MarkdownImage } from "@/components/markdown-image";
 import { isAppPath } from "@/lib/app-links";
 import { remarkIssueKeys } from "@/lib/remark-issue-keys";
+import { remarkPictures } from "@/lib/remark-pictures";
 import { cn } from "@/lib/utils";
+import type { ChatPicture } from "@/types";
 
 type AnchorProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & { node?: unknown; "data-issue-key"?: string };
 
@@ -71,14 +73,18 @@ interface MarkdownRenderProps {
   /** Links the issue keys this finds (issueKeyMatcher), each opening its
    *  issue over the session. */
   issueKeys?: RegExp | null;
+  /** Shows these picture files where the text names them, by the path as the
+   *  text writes it. */
+  pictures?: Record<string, ChatPicture>;
 }
 
 type RemarkPlugins = NonNullable<ComponentProps<typeof ReactMarkdown>["remarkPlugins"]>;
 
-const GFM_ONLY: RemarkPlugins = [remarkGfm];
-
-export function MarkdownRender({ content, variant = "full", className, onTaskToggle, issueKeys }: MarkdownRenderProps) {
-  const remarkPlugins: RemarkPlugins = issueKeys ? [remarkGfm, [remarkIssueKeys, { matcher: issueKeys }]] : GFM_ONLY;
+export function MarkdownRender({ content, variant = "full", className, onTaskToggle, issueKeys, pictures }: MarkdownRenderProps) {
+  const remarkPlugins: RemarkPlugins = [remarkGfm];
+  // Before the issue keys, which cut up the text of a path holding one.
+  if (pictures) remarkPlugins.push([remarkPictures, { pictures }]);
+  if (issueKeys) remarkPlugins.push([remarkIssueKeys, { matcher: issueKeys }]);
   if (variant === "lite") {
     const components = onTaskToggle ? { ...liteComponents, input: taskInput(onTaskToggle) } : liteComponents;
     return (

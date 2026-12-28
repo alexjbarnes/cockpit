@@ -6,6 +6,7 @@ import { splitFrame } from "@/lib/ws-frames";
 import type { ClientMessage, ServerMessage } from "@/types";
 import { linkAttachments } from "./attachment-links";
 import { extractTokenFromQuery, validateSession } from "./auth";
+import { withPictures } from "./chat-pictures";
 // loadLastUsage no longer needed - usage is returned by loadTranscript
 import { debugLog, logClientMessage, logDiag, logParsedEvent, logServerMessage, logStatus } from "./debug-logger";
 import { watchDirectories } from "./dir-watcher";
@@ -1043,7 +1044,7 @@ function handleParsedEvent(ws: WebSocket, sessionId: string, event: ParsedEvent,
         send(ws, {
           type: "assistant:message_done",
           sessionId,
-          message: event.message,
+          message: withPictures(event.message, sessionManager.getSessionCwd(sessionId) ?? undefined),
         });
       }
       break;

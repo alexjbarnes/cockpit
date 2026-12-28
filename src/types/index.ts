@@ -63,6 +63,14 @@ export interface ImageAttachment {
   url?: string;
 }
 
+/** A picture file that a message names by its path, as the chat shows it. */
+export interface ChatPicture {
+  url: string;
+  /** Its size in pixels, so the page can leave room for it before it loads. */
+  width: number;
+  height: number;
+}
+
 export interface DocumentAttachment {
   mediaType: "application/pdf";
   data: string; // base64
@@ -92,6 +100,9 @@ export interface ChatMessage {
   images?: ImageAttachment[];
   documents?: DocumentAttachment[];
   textFiles?: TextFileAttachment[];
+  /** The picture files Claude's text names that are there to show, by the path
+   *  as the text writes it (src/server/chat-pictures.ts). */
+  pictures?: Record<string, ChatPicture>;
   model?: string;
   /** The thinking level this turn ran at, as the CLI recorded it
    *  (perTurnEffort on the entry). Absent on transcripts written by a CLI that

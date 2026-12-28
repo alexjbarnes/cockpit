@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Pictures Claude names show in the chat.** When a reply gives the path of an image file, such as a screenshot Claude took or a chart it drew, the picture appears under the text that names it, and pressing it opens it full size. PNG, JPEG, GIF, WebP and SVG files show, by a full path, one relative to the folder Claude was working in, or a file name beside the folder it is in. Older messages and an agent's own transcript show theirs too. The file is read where it is rather than copied, so once it is deleted the message shows only its path.
 - **Issue text can come from a file.** `create_issue` and `update_issue` take a `descriptionFile`, `add_issue_comment` a `bodyFile` and `set_issue_plan` a `contentFile`, each a file's path in place of the text. An agent with a long report on disk no longer has to write it all out again in the call, and the reply leaves the text out too, giving its length instead. The file must be in the agent's working directory or a temporary directory, a job's own storage counts as well, and nothing in Cockpit's own folder is read. Up to 200,000 characters.
 
 ### Fixed

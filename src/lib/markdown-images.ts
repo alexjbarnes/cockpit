@@ -14,6 +14,12 @@ export function isImagePath(target: string): boolean {
   return INLINE_IMAGE_EXTENSIONS.some((ext) => path.endsWith(ext));
 }
 
+/** Whether an address serves an SVG. One is mostly drawn for a white page and
+ *  has no background of its own, so on the dark theme it is given one. */
+export function isSvgAddress(address: string): boolean {
+  return /\.svg(?:[?&#]|$)/i.test(address);
+}
+
 /** Where the page loads one of an issue's stored attachments from. */
 export function attachmentHref(issueKey: string, id: string): string {
   return `/api/issues/${issueKey}/attachments/${id}`;

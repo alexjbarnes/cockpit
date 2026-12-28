@@ -13,8 +13,10 @@ import { useSettings } from "@/hooks/use-settings";
 import { attachmentSrc } from "@/lib/attachment-src";
 import { formatMessageTime, formatWorkedFor } from "@/lib/format-time";
 import { cn } from "@/lib/utils";
-import type { ChatMessage } from "@/types";
+import type { ChatMessage, ChatPicture } from "@/types";
 import { ToolCard } from "./tool-card";
+
+const NO_PICTURES: Record<string, ChatPicture> = {};
 
 const CLI_XML_RE =
   /<(?:task-notification|local-command-caveat|local-command-stdout|command-name|command-message|command-args|system-reminder)[^>]*>[\s\S]*?<\/(?:task-notification|local-command-caveat|local-command-stdout|command-name|command-message|command-args|system-reminder)>[\s\S]*/g;
@@ -264,7 +266,12 @@ export const MessageBubble = memo(function MessageBubble({
                   redacted={block.redacted}
                 />
               ) : (
-                <MarkdownRender key={`text-${i}`} content={stripCliXml(block.text)} issueKeys={issueKeys} />
+                <MarkdownRender
+                  key={`text-${i}`}
+                  content={stripCliXml(block.text)}
+                  issueKeys={issueKeys}
+                  pictures={message.pictures ?? NO_PICTURES}
+                />
               ),
             )}
           </div>
@@ -279,7 +286,7 @@ export const MessageBubble = memo(function MessageBubble({
                   ))}
               </div>
             )}
-            <MarkdownRender content={stripCliXml(message.content)} issueKeys={issueKeys} />
+            <MarkdownRender content={stripCliXml(message.content)} issueKeys={issueKeys} pictures={message.pictures ?? NO_PICTURES} />
           </>
         )}
       </div>

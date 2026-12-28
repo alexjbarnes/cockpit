@@ -2,10 +2,10 @@ import { open, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/server/auth";
+import { IMAGE_FILE_MAX_BYTES } from "@/server/image-file";
 
 const MAX_BYTES = 100 * 1024; // 100KB
 const BINARY_CHECK_BYTES = 8192;
-const IMAGE_MAX_BYTES = 25 * 1024 * 1024; // 25MB
 
 // Browser-renderable image types, keyed by lowercase extension.
 const IMAGE_MEDIA_TYPES: Record<string, string> = {
@@ -68,14 +68,18 @@ export async function GET(req: NextRequest) {
     if (!mediaType) {
       return NextResponse.json({ error: "Not an image" }, { status: 400 });
     }
-    if (size > IMAGE_MAX_BYTES) {
+    if (size > IMAGE_FILE_MAX_BYTES) {
       return NextResponse.json({ error: "Image too large" }, { status: 413 });
     }
     const bytes = await readFile(resolved);
+    // An address made for this version of the file (imageFileUrl) is the
+    // browser's to keep: written again, the file gets another address. Any
+    // other is served as the file is now and asked for again next time.
+    const versioned = url.searchParams.get("t") === String(mtimeMs);
     return new NextResponse(bytes, {
       headers: {
         "Content-Type": mediaType,
-        "Cache-Control": "no-cache",
+        "Cache-Control": versioned ? "private, max-age=31536000, immutable" : "no-cache",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         "X-Content-Type-Options": "nosniff",
       },

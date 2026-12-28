@@ -97,6 +97,12 @@ Three ways to send files with a message:
 
 Attached files appear as chips above the input. Remove them with the X.
 
+## Pictures from Claude
+
+When a reply names an image file, such as a screenshot Claude took or a chart it drew, the chat shows the picture under the paragraph, list or table that names it. Press it to open it full size. PNG, JPEG, GIF, WebP and SVG files up to 25 MB show, named by a full path, by one relative to the folder Claude was working in, or by file name in a message that also names the folder. One written as a markdown image shows where it was written, with its caption.
+
+The file is not copied. Once it is deleted the message shows only its path, and once it is saved over the message shows the new picture.
+
 ## Plan mode
 
 When Claude proposes a plan, a card in the chat offers the ways to answer it, and the plan opens in a **Plan tab**: beside the chat on a wide screen, one tap away on a phone (Settings → Appearance turns the automatic opening off).

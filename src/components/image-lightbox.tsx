@@ -4,6 +4,8 @@ import { Maximize2, Minimize2, Minus, Plus, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Dialog } from "@/components/ui/dialog";
 import { actualZoom, clampPan, clampZoom, fitSize, type Point, type Size, zoomAround } from "@/lib/image-zoom";
+import { isSvgAddress } from "@/lib/markdown-images";
+import { cn } from "@/lib/utils";
 
 /**
  * A picture opened over the page it is on. It starts fitted to the screen and
@@ -242,7 +244,7 @@ export function ImageLightbox({ src, alt, onClose, onDelete }: { src: string; al
                 setNatural({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight });
                 setView({ scale: 1, x: 0, y: 0 });
               }}
-              className="max-h-full max-w-full select-none object-contain"
+              className={cn("max-h-full max-w-full select-none object-contain", isSvgAddress(src) && "bg-white")}
               style={{
                 transform: `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.scale})`,
                 transformOrigin: "center center",

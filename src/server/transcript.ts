@@ -20,6 +20,7 @@ import type {
   ToolUse,
 } from "@/types";
 import { THINKING_LEVELS } from "@/types";
+import { findPictures } from "./chat-pictures";
 import { debugLog } from "./debug-logger";
 import { getDefaults } from "./defaults";
 import { getSessionPrefs } from "./session-prefs";
@@ -1182,9 +1183,12 @@ function parseLines(lines: string[]): {
         continue;
       }
 
+      const pictures = textContent ? findPictures(textContent, entry.cwd) : undefined;
+
       const existing = entry.message.id ? messageById.get(msgId) : undefined;
       if (existing) {
         if (textContent) existing.content += textContent;
+        if (pictures) existing.pictures = { ...existing.pictures, ...pictures };
         for (const tu of toolUses) {
           if (!existing.toolUses.some((t) => t.id === tu.id)) {
             existing.toolUses.push(tu);
@@ -1206,6 +1210,7 @@ function parseLines(lines: string[]): {
           timestamp: entry.timestamp ? new Date(entry.timestamp).getTime() : Date.now(),
           model: typeof entry.message.model === "string" ? entry.message.model : undefined,
           effort: effortOf(entry),
+          ...(pictures ? { pictures } : {}),
         };
         messages.push(msg);
         messageById.set(msgId, msg);
