@@ -9,8 +9,13 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Page } from "@playwright/test";
 import { textResponse, toolUseResponse } from "../mock-api/builder";
+import type { TurnScript } from "../mock-api/types";
 import { expect, test } from "./fixtures";
 import type { Harness } from "./harness";
+
+/** The CLI asks for a session title beside the first turn, and can get there
+ *  first. Answered by what it asks, it does not use up the turn's own answer. */
+const TITLE: TurnScript = { match: '"json_schema"', events: textResponse('{"title":"Alerts"}') };
 
 const CLAUDE_BIN = process.env.CLAUDE_BIN ?? "claude";
 const CLAUDE_AVAILABLE = (() => {
@@ -139,6 +144,7 @@ test("a permission in another session raises a banner, and Approve answers it th
     // Long, so the banner has to truncate it and offer the rest.
     const command = `rm -rf ${Array.from({ length: 30 }, (_, i) => `build/artifact-${i}`).join(" ")}`;
     harness.mock.setScript([
+      TITLE,
       { events: toolUseResponse("Bash", { command, description: "Remove the build directory" }) },
       { events: textResponse("Removed it.") },
     ]);
@@ -260,7 +266,7 @@ test("a session you are looking at stays quiet; the same one notifies once you l
   page.on("websocket", (ws) => ws.on("framereceived", (f) => frames.push(String(f.payload))));
 
   try {
-    harness.mock.setScript([{ events: textResponse("First reply.") }, { events: textResponse("Second reply.") }]);
+    harness.mock.setScript([TITLE, { events: textResponse("First reply.") }, { events: textResponse("Second reply.") }]);
     const sessionId = await openSession(page, harness, workDir, "Watched session");
     const announced = () => frames.filter((f) => f.includes("session:attention") && f.includes(sessionId));
 
