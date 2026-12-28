@@ -19,6 +19,8 @@ interface IssuePlanData {
   draft: PlanDraft | null;
   reviewable: number | null;
   targets: { approve: string; sendBack: string };
+  /** False when the issue's workflow has no plan in it. */
+  expected: boolean;
 }
 
 const STATE: Record<string, { text: string; tone: string }> = {
@@ -87,6 +89,7 @@ export function IssuePlanSection({
   if (!plan) return null;
 
   const newest = plan.versions[plan.versions.length - 1];
+  if (!newest && !plan.expected) return null;
   const state = newest ? STATE[plan.reviewable !== null ? "waiting" : (newest.review?.outcome ?? "waiting")] : null;
   // The status says a person is the one holding the issue up.
   const awaited = plan.reviewable !== null && status === "Plan Review";

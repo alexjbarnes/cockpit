@@ -15,6 +15,8 @@ import { EventEmitter } from "node:events";
 export interface IssueStatusChangeEvent {
   key: string;
   projectId: string;
+  /** The workflow the issue goes through, when it is not the project's main one. */
+  workflowId?: string;
   /** Absent for a newly created issue — there is no "previous" status. A
    *  built-in status or a project custom status (string, not IssueStatus). */
   from?: string;

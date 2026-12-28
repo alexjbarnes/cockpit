@@ -4,13 +4,17 @@ import { describe, expect, it } from "vitest";
 import {
   agentStatuses,
   agentSummary,
+  copyChoices,
   formatDuration,
   infoForStatus,
   issueFlows,
+  type ListedProject,
+  type ListedWorkflow,
   newRule,
   orderByWorkflow,
   ruleProblem,
   type StatusInfo,
+  statusesFor,
   statusRows,
   statusTag,
   statusTagTitle,
@@ -19,6 +23,7 @@ import {
   trackPosition,
   trackStops,
   type WorkflowActivityView,
+  workflowChoices,
   workflowStepOrder,
 } from "@/lib/workflow-display";
 import type { WorkflowStatusRule } from "@/types";
@@ -118,6 +123,26 @@ describe("what a status heading says", () => {
     expect(infoForStatus(undefined, "Refining")).toBeUndefined();
   });
 
+  it("says whose skill is whose when a project's workflows differ on a status, and nothing when it is a person's in one", () => {
+    const main: StatusInfo = { status: "Validation", workflow: "Main", kind: "agent", skill: "validate-issue" };
+    const supplier: StatusInfo = { ...main, workflow: "Supplier onboarding", skill: "check-supplier" };
+    const both = infoForStatus({ p1: [main, supplier] }, "Validation", "p1") as StatusInfo;
+    expect(statusTag(both)).toBe("Agent");
+    expect(statusTagTitle(both)).toBe(
+      'An agent runs a skill on issues here, by their workflow: "validate-issue" for Main, "check-supplier" for Supplier onboarding',
+    );
+    expect(statusTagTitle(infoForStatus({ p1: [main, { ...supplier, missing: true }] }, "Validation", "p1") as StatusInfo)).toContain(
+      "One of them is not in the repo, so it does not start",
+    );
+    // The same skill in each is simply that skill, and in all projects a difference is still nothing.
+    expect(infoForStatus({ p1: [main, { ...main, workflow: "Other" }] }, "Validation", "p1")).toEqual(main);
+    expect(infoForStatus({ p1: [main, supplier] }, "Validation")).toBeUndefined();
+    expect(infoForStatus({ p1: [main, { status: "Validation", kind: "human" }] }, "Validation", "p1")).toBeUndefined();
+    // A list narrowed to one of them says just that one's.
+    expect(infoForStatus({ p1: [main, supplier] }, "Validation", "p1", "Supplier onboarding")).toEqual(supplier);
+    expect(infoForStatus({ p1: [main, supplier] }, "Validation", "p1", "Investigation")).toBeUndefined();
+  });
+
   it("is a word or two, with the whole of it for a tooltip", () => {
     expect(statusTag(agent)).toBe("plan-issue");
     expect(statusTag({ status: "X", kind: "agent" })).toBe("Agent");
@@ -185,6 +210,42 @@ describe("the workflow's own order", () => {
     expect(workflowStepOrder(RULES)).toEqual(["Refining", "Plan Review", "Implementation", "Code Review"]);
   });
 
+  const agent = (skill: string, ...next: string[]): WorkflowStatusRule => ({ kind: "agent", skill, next });
+  const person = (...next: string[]): WorkflowStatusRule => ({ kind: "human", next: next.map((status) => ({ status, label: status })) });
+
+  it("puts a step after the one that leads to it, wherever the board has them", () => {
+    const onboarding = { Validation: agent("check", "Done", "Onboarding"), Onboarding: agent("onboard", "Validation") };
+    expect(workflowStepOrder(onboarding, ["Backlog", "Validation", "Done", "Onboarding"])).toEqual(["Onboarding", "Validation"]);
+    // A status added to the board goes last on it, and the steps after it stay after it.
+    const checked = {
+      ...RULES,
+      Implementation: agent("implement-issue", "Validation"),
+      Validation: agent("validate-issue", "Code Review", "Implementation"),
+      Accepted: agent("accept-issue", "Done"),
+      "Code Review": person("Accepted", "Implementation"),
+    };
+    const through = ["Refining", "Plan Review", "Implementation", "Validation", "Code Review", "Accepted"];
+    expect(workflowStepOrder(checked, [...ORDER, "Validation"])).toEqual(through);
+    // With its send-back listed first, the board says which way is forward.
+    const backFirst = { ...checked, Validation: agent("validate-issue", "Implementation", "Code Review") };
+    expect(workflowStepOrder(backFirst, through)).toEqual(through);
+  });
+
+  it("keeps the board's order for a step off to the side, and where steps lead round to each other", () => {
+    const aside = { ...RULES, Refining: agent("plan-issue", "Needs Detail", "Plan Review"), "Needs Detail": person("Refining") };
+    expect(workflowStepOrder(aside, ["Needs Detail", ...ORDER])).toEqual([
+      "Needs Detail",
+      "Refining",
+      "Plan Review",
+      "Implementation",
+      "Code Review",
+    ]);
+    const round = { A: agent("a", "B"), B: agent("b", "C"), C: agent("c", "A") };
+    expect(workflowStepOrder(round, ["B", "C", "A"])).toEqual(["B", "C", "A"]);
+    expect(workflowStepOrder({ A: agent("a", "A") }, ["A"])).toEqual(["A"]);
+    expect(workflowStepOrder({}, ORDER)).toEqual([]);
+  });
+
   it("keeps columns the workflow does not use in their order around its steps", () => {
     const columns = ["Backlog", "Needs Detail", "Refining", "Plan Review", "Implementation", "Validation", "Code Review", "Done"].map(
       (name) => ({ name }),
@@ -210,7 +271,7 @@ describe("the workflow's own order", () => {
 describe("an issue's progress", () => {
   const stops = trackStops(RULES, ORDER);
 
-  it("is drawn through where an agent works or a person decides, in board order", () => {
+  it("is drawn through where an agent works or a person decides, in the order it comes to them", () => {
     expect(stops).toEqual([
       { status: "Refining", kind: "agent", skill: "plan-issue" },
       { status: "Plan Review", kind: "human", review: "plan" },
@@ -237,5 +298,64 @@ describe("an issue's progress", () => {
     expect(stopStates(4, 1)).toEqual(["done", "current", "ahead", "ahead"]);
     expect(stopStates(3, -1)).toEqual(["ahead", "ahead", "ahead"]);
     expect(stopStates(0, 0)).toEqual([]);
+  });
+});
+
+describe("a project's several workflows", () => {
+  const listed = (id: string | null, name: string, statuses: Record<string, WorkflowStatusRule> | null): ListedWorkflow => ({
+    id,
+    name,
+    source: { kind: "own" },
+    workflow: statuses && { projectId: "p1", enabled: true, maxParallel: 2, statuses, createdAt: 1, updatedAt: 1 },
+  });
+  const project = (id: string, name: string, ...workflows: ListedWorkflow[]): ListedProject => ({
+    id,
+    name,
+    prefix: id.toUpperCase(),
+    repoPath: null,
+    workflows,
+  });
+  const ONBOARDING: Record<string, WorkflowStatusRule> = {
+    Onboarding: { kind: "agent", skill: "onboard", next: ["Code Review"] },
+    "Code Review": { kind: "agent", skill: "check", next: ["Done"] },
+  };
+  const main = listed(null, "Main", RULES);
+  const onboarding = listed("w2", "Supplier onboarding", ONBOARDING);
+
+  it("are what an issue can be given, the main one first, or none in its place", () => {
+    expect(workflowChoices([main, onboarding])).toEqual([
+      { id: null, name: "Main" },
+      { id: "w2", name: "Supplier onboarding" },
+    ]);
+    expect(workflowChoices([onboarding])[0]).toEqual({ id: null, name: "No workflow" });
+    expect(workflowChoices([])).toHaveLength(1);
+  });
+
+  it("offer an issue the statuses that mean something in the one it is given", () => {
+    const board = [...ORDER, "Onboarding"];
+    const all = [main, onboarding];
+    expect(statusesFor(board, all, null)).toEqual(ORDER);
+    // Code Review is in both, and where nothing happens in either is anyone's.
+    expect(statusesFor(board, all, "w2")).toEqual(["Backlog", "Code Review", "Accepted", "Done", "Onboarding"]);
+    expect(statusesFor(board, [], null)).toEqual(board);
+    expect(statusesFor(board, [main, listed("gone", "Removed workflow", null)], "gone")).toEqual([
+      "Backlog",
+      "Accepted",
+      "Done",
+      "Onboarding",
+    ]);
+  });
+
+  it("can be copied into a blank one, this project's first, each by a name that tells it apart", () => {
+    const projects = [
+      project("p2", "Greeter", listed(null, "Main", RULES)),
+      project("p1", "Storefront", main, onboarding, listed("w3", "Blank", {}), listed("w4", "Removed workflow", null)),
+    ];
+    const labels = (here?: Parameters<typeof copyChoices>[1]) => copyChoices(projects, here).map((c) => c.label);
+    expect(labels({ projectId: "p1", workflowId: "w3" })).toEqual(["Main (this project)", "Supplier onboarding (this project)", "Greeter"]);
+    expect(labels({ projectId: "p1", workflowId: null })).toEqual(["Supplier onboarding (this project)", "Greeter"]);
+    // A reusable workflow is in no project.
+    expect(labels()).toEqual(["Greeter", "Storefront: Main", "Storefront: Supplier onboarding"]);
+    expect(copyChoices(projects)[2]).toMatchObject({ key: "p1/w2", statuses: ONBOARDING });
   });
 });

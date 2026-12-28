@@ -2,7 +2,7 @@
 
 import { ArrowLeft, ChevronRight, Loader2, Plus } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { usePageHeader } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -11,18 +11,8 @@ import { CountField } from "@/components/workflows/count-field";
 import { TrackSummary } from "@/components/workflows/status-path";
 import { useSettings } from "@/hooks/use-settings";
 import { ISSUE_STATUSES, resolveProjectStatuses } from "@/lib/issue-display";
-import type { Project, Workflow, WorkflowStatusRule } from "@/types";
-
-type WorkflowSource = { kind: "own" } | { kind: "reusable"; id: string; name: string } | { kind: "missing"; id: string } | { kind: "none" };
-
-interface ListedProject {
-  id: string;
-  name: string;
-  prefix: string;
-  repoPath: string | null;
-  workflow: Workflow | null;
-  source: WorkflowSource;
-}
+import type { ListedProject, ListedWorkflow } from "@/lib/workflow-display";
+import type { Project, WorkflowStatusRule } from "@/types";
 
 interface ListedReusable {
   id: string;
@@ -61,6 +51,90 @@ function Toggle({
   );
 }
 
+function Tag({ children, title, alert }: { children: ReactNode; title?: string; alert?: boolean }) {
+  return (
+    <span
+      title={title}
+      className={`rounded px-1.5 py-0.5 text-[11px] ${alert ? "bg-destructive/10 text-destructive" : "bg-muted text-muted-foreground"}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+/** One project: its workflows, each opening its own page, and a way to add another. */
+function ProjectCard({
+  project,
+  order,
+  onOpen,
+  onAdd,
+}: {
+  project: ListedProject;
+  /** The project's statuses, in the order its board shows them. */
+  order: readonly string[];
+  onOpen: (workflowId: string | null) => void;
+  onAdd: () => void;
+}) {
+  const { workflows, prefix } = project;
+  const several = workflows.length > 1;
+  const hasMain = workflows.some((w) => w.id === null);
+
+  const row = (w: ListedWorkflow) => (
+    <button
+      key={w.id ?? ""}
+      type="button"
+      onClick={() => onOpen(w.id)}
+      data-testid={w.id === null ? `workflow-${prefix}` : `workflow-${prefix}-${w.name}`}
+      className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-accent/40"
+    >
+      <div className="min-w-0 flex-1 space-y-2">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span className="text-sm font-medium [overflow-wrap:anywhere]">{w.name}</span>
+          {several && w.id === null && <Tag title="An issue goes through this one unless you choose another for it">Default</Tag>}
+          {w.workflow && !w.workflow.enabled && <Tag>Off</Tag>}
+          {w.source.kind === "reusable" && <Tag title="A reusable workflow, edited in its card above">Shared</Tag>}
+          {w.source.kind === "missing" && <Tag alert>Shared workflow missing</Tag>}
+        </div>
+        {w.workflow && <TrackSummary rules={w.workflow.statuses} order={order} />}
+      </div>
+      <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+    </button>
+  );
+
+  return (
+    <div className="overflow-hidden rounded-lg border bg-card" data-testid={`project-workflows-${prefix}`}>
+      <div className="flex min-h-12 items-center justify-between gap-3 border-b px-4 py-2">
+        <h3 className="min-w-0 truncate text-sm font-semibold">{project.name}</h3>
+        {workflows.length > 0 && (
+          <Button size="sm" variant="ghost" className="-mr-2 shrink-0" onClick={onAdd} data-testid={`workflow-add-${prefix}`}>
+            <Plus className="mr-1 h-3.5 w-3.5" />
+            Add
+          </Button>
+        )}
+      </div>
+      <div className="divide-y">
+        {!hasMain && (
+          <div className="flex items-center gap-3 px-4 py-3" data-testid={`workflow-${prefix}`}>
+            <p className="min-w-0 flex-1 text-xs text-muted-foreground">
+              {!project.repoPath
+                ? "No repo path, so there is nowhere to read skills from."
+                : workflows.length > 0
+                  ? "No main workflow, so an issue goes through one only when you choose it."
+                  : "No workflow yet. Its issues only move when you move them."}
+            </p>
+            {project.repoPath && (
+              <Button size="sm" variant="outline" onClick={() => onOpen(null)} data-testid={`workflow-setup-${prefix}`}>
+                Set up
+              </Button>
+            )}
+          </div>
+        )}
+        {workflows.map(row)}
+      </div>
+    </div>
+  );
+}
+
 export default function WorkflowsSettingsPage() {
   usePageHeader("Workflows", { hideActions: true });
   const router = useRouter();
@@ -72,6 +146,11 @@ export default function WorkflowsSettingsPage() {
   const [newName, setNewName] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // The project a workflow is being added to: a new one under a name, or a reusable one.
+  const [addingTo, setAddingTo] = useState<ListedProject | null>(null);
+  const [addName, setAddName] = useState("");
+  const [addReusable, setAddReusable] = useState("");
+  const [addError, setAddError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -122,8 +201,39 @@ export default function WorkflowsSettingsPage() {
     }
   }
 
+  async function addToProject() {
+    if (!addingTo || (!addReusable && !addName.trim())) return;
+    setSaving(true);
+    setAddError(null);
+    try {
+      const res = await fetch(`/api/projects/${addingTo.id}/workflow`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(addReusable ? { reusable: addReusable } : { name: addName.trim() }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        setAddError(body.error || "Could not add the workflow");
+        return;
+      }
+      setAddingTo(null);
+      // A new one has nothing in it yet, so go on to say what it does.
+      if (addReusable) await load();
+      else open(addingTo.id, body.id as string | null);
+    } catch {
+      setAddError("Could not reach Cockpit");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function open(projectId: string, workflowId: string | null) {
+    router.push(`/settings/workflows/${projectId}${workflowId ? `?workflow=${encodeURIComponent(workflowId)}` : ""}`);
+  }
+
   if (!loaded || !settings.issuesEnabled) return null;
 
+  const unused = reusable.filter((r) => !addingTo?.workflows.some((w) => w.source.kind === "reusable" && w.source.id === r.id));
   const orderOf = (id: string) => resolveProjectStatuses(projects.find((p) => p.id === id)).map((s) => s.name);
 
   return (
@@ -213,8 +323,8 @@ export default function WorkflowsSettingsPage() {
           <div>
             <h2 className="text-sm font-semibold">Projects</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              Each project uses its own workflow or a reusable one it selects. Its own rules are edited here; a reusable one is edited in
-              its card above.
+              A project's issues go through its main workflow. Add another for a different kind of work, such as an investigation, and
+              choose it when you create an issue.
             </p>
           </div>
           {listed === null && <p className="text-sm text-muted-foreground">Loading…</p>}
@@ -223,55 +333,20 @@ export default function WorkflowsSettingsPage() {
               No projects yet. Make one in Settings, Projects.
             </p>
           )}
-          {(listed ?? []).map((p) =>
-            p.workflow ? (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => router.push(`/settings/workflows/${p.id}`)}
-                data-testid={`workflow-${p.prefix}`}
-                className="flex w-full items-center gap-3 rounded-lg border bg-card p-4 text-left transition-colors hover:bg-accent/40"
-              >
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div className="flex flex-wrap items-baseline gap-x-2">
-                    <span className="text-sm font-semibold">{p.name}</span>
-                    {!p.workflow.enabled && <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">Off</span>}
-                    {p.source.kind === "reusable" && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">Shared: {p.source.name}</span>
-                    )}
-                    {p.source.kind === "missing" && (
-                      <span className="rounded bg-destructive/10 px-1.5 py-0.5 text-[11px] text-destructive">Shared workflow missing</span>
-                    )}
-                  </div>
-                  <TrackSummary rules={p.workflow.statuses} order={orderOf(p.id)} />
-                </div>
-                <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-              </button>
-            ) : (
-              <div key={p.id} className="flex items-center gap-3 rounded-lg border bg-card p-4" data-testid={`workflow-${p.prefix}`}>
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-semibold">{p.name}</div>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {p.source.kind === "missing"
-                      ? "Its shared workflow no longer exists. Choose its own workflow or another one."
-                      : p.repoPath
-                        ? "No workflow yet. Its issues only move when you move them."
-                        : "No repo path, so there is nowhere to read skills from."}
-                  </p>
-                </div>
-                {p.repoPath && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => router.push(`/settings/workflows/${p.id}`)}
-                    data-testid={`workflow-setup-${p.prefix}`}
-                  >
-                    Set up
-                  </Button>
-                )}
-              </div>
-            ),
-          )}
+          {(listed ?? []).map((p) => (
+            <ProjectCard
+              key={p.id}
+              project={p}
+              order={orderOf(p.id)}
+              onOpen={(workflowId) => open(p.id, workflowId)}
+              onAdd={() => {
+                setAddName("");
+                setAddReusable("");
+                setAddError(null);
+                setAddingTo(p);
+              }}
+            />
+          ))}
         </section>
 
         <section className="divide-y rounded-lg border bg-card">
@@ -334,6 +409,62 @@ export default function WorkflowsSettingsPage() {
               Create
             </Button>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={addingTo !== null} onOpenChange={(next) => !saving && !next && setAddingTo(null)}>
+        <DialogContent className="max-w-sm" data-testid="add-workflow-dialog">
+          <DialogHeader>
+            <DialogTitle>Add a workflow to {addingTo?.name}</DialogTitle>
+          </DialogHeader>
+          <form
+            className="mt-2 space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void addToProject();
+            }}
+          >
+            <p className="text-sm text-muted-foreground">
+              An issue goes through it when you choose it for that issue, as you create it or on its page.
+            </p>
+            {unused.length > 0 && (
+              <select
+                aria-label="Which workflow"
+                value={addReusable}
+                onChange={(e) => setAddReusable(e.target.value)}
+                data-testid="add-workflow-source"
+                className="w-full rounded-md border bg-background px-2.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                <option value="">A new workflow</option>
+                {unused.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} (reusable)
+                  </option>
+                ))}
+              </select>
+            )}
+            {!addReusable && (
+              <Input
+                autoFocus
+                aria-label="Name"
+                value={addName}
+                onChange={(e) => setAddName(e.target.value)}
+                placeholder="Name, e.g. Investigation"
+                maxLength={60}
+                data-testid="add-workflow-name"
+              />
+            )}
+            {addError && <p className="text-sm text-destructive">{addError}</p>}
+            <div className="flex justify-end gap-2 pt-1">
+              <Button type="button" variant="outline" onClick={() => setAddingTo(null)} disabled={saving}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={saving || (!addReusable && !addName.trim())} data-testid="add-workflow-create">
+                {saving ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : null}
+                Add
+              </Button>
+            </div>
+          </form>
         </DialogContent>
       </Dialog>
     </div>

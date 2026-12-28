@@ -4,7 +4,7 @@ import { checkClaudeUserConfig } from "@/server/claude-config-guard";
 import { configuredMcpServerNames } from "@/server/mcp-discovery";
 import { isConfiguredMcpServer } from "@/server/mcp-server-names";
 import { getJobScratchpadDir } from "@/server/paths";
-import { projectRunsWorkflow } from "@/server/workflow-storage";
+import { issueRunsWorkflow } from "@/server/workflow-storage";
 import { trustDirectory } from "@/server/workspace-trust";
 import type { AfterJobsSchedule, IssueStatusSchedule, JobRun, ScheduledJob } from "@/types";
 import { startAgentRun } from "./agent-run";
@@ -490,9 +490,9 @@ export class JobScheduler {
    * running) but matches against the event instead of the clock.
    */
   private handleIssueStatusChange(event: IssueStatusChangeEvent): void {
-    // A project with a workflow has its issues worked by the workflow engine. A
-    // job left over from before would work the same issue a second time.
-    if (projectRunsWorkflow(event.projectId)) return;
+    // An issue with a workflow is worked by the workflow engine. A job left
+    // over from before would work it a second time.
+    if (issueRunsWorkflow(event)) return;
     const jobs = loadJobs();
     for (const job of jobs) {
       if (!job.enabled) continue;

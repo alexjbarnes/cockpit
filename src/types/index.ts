@@ -567,10 +567,14 @@ export interface Project {
   statusOrder?: string[];
   /** The branch an issue's work starts from. Absent: the repo's default. */
   baseBranch?: string;
-  /** The reusable workflow this project uses, when it is not using its own.
-   *  Set only by the workflow module, which also syncs the workflow's statuses
-   *  onto this project. The project's own workflow is kept while this is set. */
+  /** The reusable workflow this project uses as its main one, when it is not
+   *  using its own. Set only by the workflow module, which also syncs the
+   *  workflow's statuses onto this project. The project's own workflow is kept
+   *  while this is set. */
   reusableWorkflowId?: string;
+  /** Reusable workflows an issue of this project can be given instead of the
+   *  main one. Set only by the workflow module, as above. */
+  extraReusableWorkflowIds?: string[];
 }
 
 /**
@@ -668,7 +672,7 @@ export interface IssueAttachment {
 }
 
 /** The Issue field names an activity entry can carry a before/after diff for. */
-export type IssueActivityField = "title" | "description" | "status" | "priority" | "labels";
+export type IssueActivityField = "title" | "description" | "status" | "priority" | "labels" | "workflow";
 
 /**
  * One append-only audit entry. `kind` covers the non-field events (creation,
@@ -709,6 +713,10 @@ export interface Issue {
   // as string because custom statuses are runtime values validated per project;
   // IssueStatus stays the union the automation (skills, onIssueStatus) keys off.
   status: string;
+  /** Which of its project's workflows the issue goes through. Absent: the main
+   *  one. An id that is not there any more means none, so that removing a
+   *  workflow never starts another's agents on its issues. */
+  workflowId?: string;
   priority?: 0 | 1 | 2 | 3 | 4; // Linear's scale, so imports map cleanly
   /** Where the issue sits in its status after a manual drag, ascending. Only
    *  meaningful within one status — values across statuses are not comparable
@@ -811,12 +819,18 @@ export interface WorkflowHumanRule {
 
 export type WorkflowStatusRule = WorkflowAgentRule | WorkflowHumanRule;
 
-/** A project's workflow: its statuses, and what happens at each. One per project. */
+/** One of a project's own workflows: what happens to an issue at each of the
+ *  project's statuses. A project has a main one, which its issues go through,
+ *  and any number beside it that an issue can be given instead. */
 export interface Workflow {
   projectId: string;
+  /** What an issue names it by. The main one has none. */
+  id?: string;
+  /** What it is called where one is chosen. Always set beside the main one. */
+  name?: string;
   /** Off: no new runs start for it. Runs already going finish. */
   enabled: boolean;
-  /** Issues worked at once in this project. */
+  /** Issues worked at once in this workflow. */
   maxParallel: number;
   /** By status name. A status that is not here is one where nothing happens. */
   statuses: Record<string, WorkflowStatusRule>;

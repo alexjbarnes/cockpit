@@ -42,6 +42,10 @@ interface IssueWorkflowData {
   paused?: boolean;
   /** The running agent can be sent a message now. */
   tellable?: boolean;
+  /** The workflows this issue can go through, when its project has more than the main one. */
+  choices?: { id: string | null; name: string }[];
+  /** The one it has: null for the main one, or an id `choices` lacks when that one has been removed. */
+  chosen?: string | null;
 }
 
 function when(ms: number): string {
@@ -192,6 +196,24 @@ export function IssueWorkflowSection({
     changed.current();
   }
 
+  async function chooseWorkflow(id: string) {
+    setBusy("workflow");
+    setError(null);
+    try {
+      const res = await fetch(base, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workflow: id || null }),
+      });
+      if (!res.ok) setError((await res.json().catch(() => ({}))).error || "Could not change the workflow");
+    } catch {
+      setError("Could not reach Cockpit");
+    }
+    setBusy(null);
+    await load();
+    changed.current();
+  }
+
   /** Whether the move went through. */
   async function move(to: string): Promise<boolean> {
     setBusy(to);
@@ -237,8 +259,51 @@ export function IssueWorkflowSection({
     }
   }
 
-  if (!data?.workflow) return null;
+  if (!data) return null;
+  const { choices, chosen } = data;
+  const heading = (
+    <CardHeader className="flex flex-row items-center justify-between gap-3 space-y-0 pb-2">
+      <CardTitle className="flex shrink-0 items-center gap-2 text-base">
+        <WorkflowIcon className="h-4 w-4 text-muted-foreground" />
+        Workflow
+      </CardTitle>
+      {choices && (
+        <select
+          aria-label="Workflow"
+          value={chosen ?? ""}
+          disabled={busy !== null || !!live}
+          title={live ? "An agent is working on this issue. Stop it before changing the workflow." : undefined}
+          onChange={(e) => void chooseWorkflow(e.target.value)}
+          data-testid="issue-workflow-choice"
+          className="min-w-0 max-w-[60%] truncate rounded-md border bg-background px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60"
+        >
+          {chosen && !choices.some((choice) => choice.id === chosen) && <option value={chosen}>Removed workflow</option>}
+          {choices.map((choice) => (
+            <option key={choice.id ?? ""} value={choice.id ?? ""}>
+              {choice.name}
+            </option>
+          ))}
+        </select>
+      )}
+    </CardHeader>
+  );
   const { workflow } = data;
+  if (!workflow) {
+    if (!choices) return null;
+    return (
+      <Card data-testid="issue-workflow">
+        {heading}
+        <CardContent className="space-y-3">
+          <p className="text-sm text-muted-foreground" data-testid="issue-workflow-none">
+            {chosen
+              ? "The workflow this issue was given has been removed, so nothing happens to it until you choose another."
+              : "This issue goes through no workflow, so it only moves when you move it."}
+          </p>
+          {error && <p className="text-xs text-destructive">{error}</p>}
+        </CardContent>
+      </Card>
+    );
+  }
   const stops = trackStops(rules, data.order ?? []);
   const at = trackPosition(stops, status);
   const states = stopStates(stops.length, at);
@@ -260,12 +325,7 @@ export function IssueWorkflowSection({
   return (
     <>
       <Card data-testid="issue-workflow">
-        <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <WorkflowIcon className="h-4 w-4 text-muted-foreground" />
-            Workflow
-          </CardTitle>
-        </CardHeader>
+        {heading}
         <CardContent className="space-y-3">
           {/* One bar per status where something happens to the issue. Pressing one says what it is. */}
           {stops.length > 0 && (
@@ -342,7 +402,7 @@ export function IssueWorkflowSection({
             <p className="text-xs text-muted-foreground" data-testid="workflow-inactive">
               {workflow.enabled
                 ? "Workflows are switched off, so nothing starts by itself."
-                : "This project's workflow is switched off, so nothing starts by itself."}
+                : "This workflow is switched off, so nothing starts by itself."}
             </p>
           )}
 

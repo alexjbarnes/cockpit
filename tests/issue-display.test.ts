@@ -40,6 +40,7 @@ function makeIssue(overrides: Partial<Issue> = {}): Issue {
     priority: overrides.priority,
     order: overrides.order,
     labels: overrides.labels,
+    ...(overrides.workflowId ? { workflowId: overrides.workflowId } : {}),
     createdAt: overrides.createdAt ?? 1,
     updatedAt: overrides.updatedAt ?? 1,
     comments: overrides.comments ?? [],
@@ -120,6 +121,13 @@ describe("filterIssues", () => {
   it("excludes issues with a different status", () => {
     const result = filterIssues(issues, { status: "Cancelled" });
     expect(result).toEqual([]);
+  });
+
+  it("narrows by workflow, null being the main one", () => {
+    const given = [...issues, makeIssue({ id: "d", projectId: "p1", workflowId: "w2" })];
+    expect(filterIssues(given, { projectId: "p1", workflowId: "w2" }).map((i) => i.id)).toEqual(["d"]);
+    expect(filterIssues(given, { projectId: "p1", workflowId: null }).map((i) => i.id)).toEqual(["a", "b"]);
+    expect(filterIssues(given, { projectId: "p1", workflowId: undefined })).toHaveLength(3);
   });
 
   it("combines projectId and status filters", () => {
@@ -499,10 +507,12 @@ describe("describeActivityAction", () => {
       { id: "4", createdAt: 1, actor, kind: "field_changed" as const, field: "status" as const, from: "Backlog", to: "Refining" },
       { id: "5", createdAt: 1, actor, kind: "field_changed" as const, field: "priority" as const, from: 0, to: 2 },
       { id: "6", createdAt: 1, actor, kind: "field_changed" as const, field: "labels" as const },
+      { id: "7", createdAt: 1, actor, kind: "field_changed" as const, field: "workflow" as const, from: "Main", to: "Investigation" },
     ];
     for (const e of entries) {
       expect(describeActivity(e)).toBe(`You ${describeActivityAction(e)}`);
     }
+    expect(describeActivityAction(entries[6])).toBe("changed workflow from Main to Investigation");
   });
 });
 

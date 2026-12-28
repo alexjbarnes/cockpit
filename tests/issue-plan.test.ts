@@ -13,8 +13,8 @@ import { onIssueStatusChange } from "@/server/issue-events";
 import { IssuePlanError, readIssuePlan, reviewIssuePlan, saveIssuePlanDraft, writeIssuePlan } from "@/server/issue-plan";
 import { buildIssue, buildProject, deleteIssue, getIssue, getProject, saveIssue, saveProject } from "@/server/issue-storage";
 import { readPlanRecord } from "@/server/plan-review-storage";
-import { assignReusableWorkflow, setProjectWorkflow, setReusableWorkflow } from "@/server/workflow-storage";
-import type { Issue, IssueActor } from "@/types";
+import { addProjectWorkflow, assignReusableWorkflow, setProjectWorkflow, setReusableWorkflow } from "@/server/workflow-storage";
+import type { Issue, IssueActor, Project } from "@/types";
 
 vi.mock("@/server/auth", () => ({
   validateSession: (token: string) => token === "valid",
@@ -393,5 +393,41 @@ describe("the issue plan routes", () => {
     expect((await PUT(req(`${base}/draft`, { method: "PUT", body: { draft: null }, auth: false }), at(issue.key))).status).toBe(401);
     expect((await review.POST(req(`${base}/review`, { method: "POST", body: {}, auth: false }), at(issue.key))).status).toBe(401);
     expect(readIssuePlan(issue.key).versions).toHaveLength(0);
+  });
+});
+
+describe("whether a plan is on its way", () => {
+  it("is no only for an issue given a workflow with no plan in it", () => {
+    const issue = makeIssue("Backlog");
+    const project = () => getProject(issue.projectId) as Project;
+    const onWorkflow = (workflowId?: string) => {
+      saveIssue({ ...(getIssue(issue.key) as Issue), workflowId });
+      return readIssuePlan(issue.key).expected;
+    };
+    // An issue in no workflow, or in the main one, is as it always was.
+    expect(onWorkflow()).toBe(true);
+    setProjectWorkflow(project(), { statuses: { Refining: { kind: "agent", skill: "plan-issue", next: ["Done"] } } });
+    expect(onWorkflow()).toBe(true);
+
+    const investigation = addProjectWorkflow(project(), {
+      name: "Investigation",
+      statuses: { Investigating: { kind: "agent", skill: "investigate", next: ["Done"] } },
+    }).workflow;
+    expect(onWorkflow(investigation.id)).toBe(false);
+    const planned = addProjectWorkflow(project(), {
+      name: "Careful",
+      statuses: {
+        "Plan Review": {
+          kind: "human",
+          review: "plan",
+          next: [
+            { status: "Done", label: "Approve", role: "approve" },
+            { status: "Backlog", label: "Send back", role: "sendBack" },
+          ],
+        },
+      },
+    }).workflow;
+    expect(onWorkflow(planned.id)).toBe(true);
+    expect(onWorkflow("gone")).toBe(true);
   });
 });

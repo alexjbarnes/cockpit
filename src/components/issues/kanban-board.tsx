@@ -17,7 +17,7 @@ import { boardColumns, dropIndex, sortIssuesByOrder } from "@/lib/issue-display"
 import { cn } from "@/lib/utils";
 import { orderByWorkflow } from "@/lib/workflow-display";
 import type { Issue, Project, Workflow } from "@/types";
-import { IssueFlowBadge, StatusStageTag } from "./issue-flow";
+import { IssueFlowBadge, IssueWorkflowTag, StatusStageTag } from "./issue-flow";
 
 function priorityStripe(priority?: number): string | null {
   if (priority === 1) return "bg-red-500";
@@ -39,6 +39,7 @@ function IssueCard({ issue, projectName }: { issue: Issue; projectName?: string 
           <IssueFlowBadge issueKey={issue.key} />
         </div>
         <p className="mt-0.5 text-xs font-medium leading-snug line-clamp-3">{issue.title}</p>
+        <IssueWorkflowTag issue={issue} className="mt-1 flex" />
       </div>
     </div>
   );
@@ -69,6 +70,7 @@ function Column({
   name,
   color,
   projectId,
+  workflow,
   issues,
   projectNames,
   showProject,
@@ -77,6 +79,7 @@ function Column({
   name: string;
   color: string;
   projectId?: string;
+  workflow?: string;
   issues: Issue[];
   projectNames: Map<string, string>;
   showProject: boolean;
@@ -90,7 +93,7 @@ function Column({
         <h3 className="truncate text-sm font-semibold">{name}</h3>
         <span className="text-xs text-muted-foreground">{issues.length}</span>
         <span className="flex-1" />
-        <StatusStageTag status={name} projectId={projectId} />
+        <StatusStageTag status={name} projectId={projectId} workflow={workflow} />
       </div>
       <div
         ref={setNodeRef}
@@ -118,6 +121,8 @@ export function KanbanBoard({
   issues,
   project,
   workflow,
+  narrowedTo,
+  hiddenStatuses,
   order = "custom",
   projectNames,
   showProject,
@@ -128,6 +133,10 @@ export function KanbanBoard({
   project?: Project;
   /** The project's workflow, when it has one; orders the columns in workflow view. */
   workflow?: Workflow | null;
+  /** The name of the one workflow the board is narrowed to. */
+  narrowedTo?: string;
+  /** Statuses to leave out of a board narrowed to one workflow. */
+  hiddenStatuses?: ReadonlySet<string>;
   /** "custom" is the project's own status order; "workflow" groups its steps in the workflow's order. */
   order?: "custom" | "workflow";
   projectNames: Map<string, string>;
@@ -145,9 +154,9 @@ export function KanbanBoard({
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
   const columns = useMemo(() => {
-    const columns = boardColumns(issues, project);
+    const columns = boardColumns(issues, project).filter((column) => !hiddenStatuses?.has(column.name));
     return order === "workflow" && workflow ? orderByWorkflow(columns, workflow.statuses) : columns;
-  }, [issues, project, order, workflow]);
+  }, [issues, project, order, workflow, hiddenStatuses]);
   const byStatus = useMemo(() => {
     const map = new Map<string, Issue[]>();
     for (const issue of issues) {
@@ -199,6 +208,7 @@ export function KanbanBoard({
             name={col.name}
             color={col.color}
             projectId={project?.id}
+            workflow={narrowedTo}
             issues={byStatus.get(col.name) ?? []}
             projectNames={projectNames}
             showProject={showProject}

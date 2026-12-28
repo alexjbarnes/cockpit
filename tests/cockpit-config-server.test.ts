@@ -2555,6 +2555,117 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(await callToolParsed("delete_reusable_workflow", { reusable: "Frontend" })).toEqual({ deleted: true });
       });
 
+      describe("beside the main one", () => {
+        type Made = { name: string; workflow: { id?: string; statuses: Record<string, unknown> }; addedStatuses: string[]; error?: string };
+        const update = async (args: Record<string, unknown>) =>
+          (await callToolParsed("update_workflow", { project: "ISSB", ...args })) as Made;
+        const ONBOARDING = {
+          Onboarding: { kind: "agent", skill: "onboard-supplier", next: ["Validation"] },
+          Validation: { kind: "agent", skill: "check-supplier", next: ["Done", "Onboarding"] },
+        };
+
+        beforeAll(async () => {
+          await update({ statuses: { Refining: { kind: "agent", skill: "plan-issue", next: ["Plan Review"] } } });
+        });
+        afterAll(async () => {
+          await callToolParsed("delete_workflow", { project: "ISSB" });
+        });
+
+        it("are made by name, listed, read, renamed and changed by name", async () => {
+          const made = await update({ name: "Supplier onboarding", statuses: ONBOARDING });
+          expect(made).toMatchObject({ name: "Supplier onboarding", addedStatuses: ["Onboarding"] });
+          expect(made.workflow.id).toBeTruthy();
+
+          const row = ((await callToolParsed("list_workflows")) as { project: string }[]).find((w) => w.project === "ISSB");
+          expect(row).toMatchObject({
+            name: "Rover",
+            workflow: "Main",
+            statuses: { Refining: "agent runs plan-issue, then Plan Review" },
+            others: [
+              {
+                workflow: "Supplier onboarding",
+                source: { kind: "own" },
+                enabled: true,
+                statuses: { Validation: "agent runs check-supplier, then Done or Onboarding" },
+              },
+            ],
+          });
+
+          const renamed = await update({ workflow: "supplier onboarding", name: "Onboard", statuses: { Onboarding: null } });
+          expect(renamed).toMatchObject({ name: "Onboard", workflow: { id: made.workflow.id } });
+          expect(Object.keys(renamed.workflow.statuses)).toEqual(["Validation"]);
+          const read = (await callToolParsed("get_workflow", { project: "ISSB", workflow: "Onboard" })) as { id: string; others: unknown };
+          expect(read).toMatchObject({ id: made.workflow.id, others: [{ id: null, name: "Main" }] });
+          // The main one is named the same way, and is still the main one.
+          expect((await update({ workflow: "Main", name: "Feature" })).workflow).not.toHaveProperty("id");
+          expect((await update({ enabled: true })).name).toBe("Feature");
+        });
+
+        it("refuse a name that is taken or not there, and rules sent with a reusable one", async () => {
+          expect((await update({ name: "onboard" })).error).toMatch(/already has a workflow called "Onboard"/);
+          expect((await update({ workflow: "Refactor", enabled: true })).error).toBe(
+            'Rover has no workflow called "Refactor". It has: Feature, Onboard',
+          );
+          expect((await update({ workflow: "Onboard", reusable: "Frontend" })).error).toContain("Give it without `workflow`");
+        });
+
+        it("can be a reusable one", async () => {
+          await callToolParsed("update_reusable_workflow", {
+            name: "Investigation",
+            statuses: { Triage: { kind: "human", next: ["Done"] } },
+          });
+          expect(await update({ reusable: "Investigation", alongside: true })).toMatchObject({
+            name: "Investigation",
+            source: { kind: "reusable", name: "Investigation" },
+          });
+          expect(((await callToolParsed("list_reusable_workflows")) as { usedBy: string[] }[])[0].usedBy).toEqual(["ISSB"]);
+          expect(await callToolParsed("delete_workflow", { project: "ISSB", workflow: "Investigation" })).toEqual({ deleted: true });
+          expect(await callToolParsed("delete_reusable_workflow", { reusable: "Investigation" })).toEqual({ deleted: true });
+        });
+
+        it("are given to an issue as it is created or changed, though not by a workflow's own agent", async () => {
+          type Issue = { key: string; workflowId?: string; workflow?: string; error?: string };
+          const { created } = (await callToolParsed("create_issue", {
+            project: "ISSB",
+            title: "Onboard Example Supplies",
+            workflow: "Onboard",
+            status: "Validation",
+          })) as { created: Issue };
+          expect(created.workflowId).toBeTruthy();
+          expect(await callToolParsed("get_issue", { key: created.key })).toMatchObject({ workflow: "Onboard" });
+          const listed = (await callToolParsed("list_issues", { project: "ISSB" })) as Issue[];
+          expect(listed.find((i) => i.key === created.key)?.workflow).toBe("Onboard");
+          expect(((await callToolParsed("create_issue", { project: "ISSB", title: "No", workflow: "Nope" })) as Issue).error).toMatch(
+            /It has: Feature, Onboard/,
+          );
+
+          // Where its agent may move it is the issue's own workflow's to say.
+          registerWorkflowRunContext("stage-token-onboard", {
+            projectId: rover().id,
+            workStatus: "Validation",
+            skill: "check-supplier",
+            runId: "r",
+            issueKey: created.key,
+            sessionId: "s",
+          });
+          const asAgent = async (args: Record<string, unknown>) =>
+            (await callToolAsParsed("stage-token-onboard", "update_issue", { key: created.key, ...args })) as Issue;
+          expect((await asAgent({ status: "Plan Review" })).error).toContain('It can move it to: "Done", "Onboarding".');
+          expect((await asAgent({ workflow: "Feature" })).error).toBe(
+            "An agent a workflow started cannot change the workflow of an issue.",
+          );
+          // Naming the one it has is no change.
+          expect((await asAgent({ workflow: "Onboard" })).error).toBeUndefined();
+
+          const moved = (await callToolParsed("update_issue", { key: created.key, workflow: null })) as { after: Issue };
+          expect(moved.after.workflowId).toBeUndefined();
+          expect(await callToolParsed("get_issue", { key: created.key })).toMatchObject({ workflow: "Feature" });
+          expect(
+            ((await callToolParsed("list_issues", { project: "ISSB" })) as Issue[]).find((i) => i.key === created.key),
+          ).not.toHaveProperty("workflow");
+        });
+      });
+
       it("keeps the reusable tools away from jobs", async () => {
         for (const name of ["list_reusable_workflows", "get_reusable_workflow", "update_reusable_workflow", "delete_reusable_workflow"]) {
           const denied = (await callToolAsParsed(ISSUE_JOB_TOKEN, name, { reusable: "Frontend" })) as { error: string };

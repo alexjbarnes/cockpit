@@ -1,8 +1,9 @@
 import { rmSync } from "node:fs";
 import { NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/server/auth";
-import { addIssueAttachments, buildIssue, type IssueInput, loadIssues, loadProjects, saveIssue } from "@/server/issue-storage";
+import { addIssueAttachments, buildIssue, getProject, type IssueInput, loadIssues, loadProjects, saveIssue } from "@/server/issue-storage";
 import { storeIssueUpload, validateIssueUpload } from "@/server/issue-uploads";
+import { issueWorkflow } from "@/server/workflow-storage";
 import type { IssueStatus } from "@/types";
 
 /** More than this in one create form is a mistake, not an issue. */
@@ -43,6 +44,8 @@ export async function POST(req: NextRequest) {
 
   let input: IssueInput;
   let files: File[] = [];
+  // The id or name of one of the project's workflows. None is the main one.
+  let workflow: unknown;
   if ((req.headers.get("content-type") ?? "").includes("multipart/form-data")) {
     const form = await req.formData().catch(() => null);
     if (!form) return NextResponse.json({ error: "A form is required" }, { status: 400 });
@@ -59,12 +62,15 @@ export async function POST(req: NextRequest) {
       ...(priority ? { priority: Number(priority) as IssueInput["priority"] } : {}),
     };
     files = [...form.getAll("files"), ...form.getAll("file")].filter((value): value is File => value instanceof File);
+    workflow = field("workflow");
   } else {
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return NextResponse.json({ error: "projectId and title are required" }, { status: 400 });
     }
-    input = body as IssueInput;
+    const { workflow: named, ...rest } = body as Record<string, unknown>;
+    input = rest as IssueInput;
+    workflow = named;
   }
 
   if (!input.projectId || !input.title) {
@@ -81,6 +87,8 @@ export async function POST(req: NextRequest) {
 
   const written: string[] = [];
   try {
+    const project = getProject(input.projectId);
+    if (project && workflow) input = { ...input, workflow: issueWorkflow(project, workflow) };
     // Shared with the MCP create_issue tool so the two paths cannot drift
     // (the create_job lesson — see issue-storage.ts). buildIssue takes no
     // `key`, so a caller cannot construct a colliding key even by accident.

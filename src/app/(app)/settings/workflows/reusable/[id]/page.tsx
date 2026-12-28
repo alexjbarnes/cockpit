@@ -9,12 +9,13 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import { Sheet } from "@/components/ui/sheet";
 import { CountField } from "@/components/workflows/count-field";
+import { PathHeading } from "@/components/workflows/path-heading";
 import type { RepoSkillView } from "@/components/workflows/skill-select";
 import { StatusEditor, type StatusEditorData } from "@/components/workflows/status-editor";
 import { StatusPath } from "@/components/workflows/status-path";
 import { useSettings } from "@/hooks/use-settings";
-import { statusRows } from "@/lib/workflow-display";
-import type { Provider, ReusableWorkflow, Workflow, WorkflowStatusRule } from "@/types";
+import { copyChoices, type ListedProject, statusRows } from "@/lib/workflow-display";
+import type { Provider, ReusableWorkflow, WorkflowStatusRule } from "@/types";
 
 interface Draft {
   name: string;
@@ -35,12 +36,6 @@ interface View {
   usedBy: UsedBy[];
   skills: RepoSkillView[];
   statuses: string[];
-}
-
-interface OtherProject {
-  id: string;
-  name: string;
-  workflow: Workflow | null;
 }
 
 const BLANK: Draft = { name: "", enabled: true, maxParallel: 2, statuses: {} };
@@ -66,7 +61,7 @@ export default function ReusableWorkflowEditPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [others, setOthers] = useState<OtherProject[]>([]);
+  const [copies, setCopies] = useState<ReturnType<typeof copyChoices>>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [mcpServers, setMcpServers] = useState<string[]>([]);
   const [notifyTargets, setNotifyTargets] = useState<StatusEditorData["notifyTargets"]>([]);
@@ -87,7 +82,7 @@ export default function ReusableWorkflowEditPage() {
       .catch(() => setMissing(true));
     fetch("/api/workflows")
       .then((r) => r.json())
-      .then((d: { projects?: OtherProject[] }) => setOthers((d.projects ?? []).filter((p) => p.workflow)))
+      .then((d: { projects?: ListedProject[] }) => setCopies(copyChoices(d.projects ?? [])))
       .catch(() => {});
     fetch("/api/providers")
       .then((r) => r.json())
@@ -292,28 +287,28 @@ export default function ReusableWorkflowEditPage() {
         )}
 
         <section className="space-y-3">
-          <h2 className="text-sm font-semibold">What happens at each status</h2>
+          <PathHeading statuses={statuses} onOpen={setEditing} />
           {empty && (
             <div className="rounded-lg border border-dashed p-4" data-testid="reusable-workflow-empty">
               <p className="text-sm font-medium">Nothing happens at any status yet</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Press a status to say what happens to an issue there: an agent runs a skill on it, or it waits for you.
+                Press a status, or add one, to say what happens to an issue there: an agent runs a skill on it, or it waits for you.
               </p>
-              {others.length > 0 && (
+              {copies.length > 0 && (
                 <select
                   aria-label="Copy from a project"
                   data-testid="reusable-workflow-copy"
                   value=""
                   onChange={(e) => {
-                    const from = others.find((p) => p.id === e.target.value);
-                    if (from?.workflow) setDraft({ ...draft, statuses: from.workflow.statuses });
+                    const from = copies.find((c) => c.key === e.target.value);
+                    if (from) setDraft({ ...draft, statuses: from.statuses });
                   }}
                   className="mt-3 rounded-md border bg-background px-2.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                 >
                   <option value="">Copy from a project</option>
-                  {others.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
+                  {copies.map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.label}
                     </option>
                   ))}
                 </select>
@@ -370,7 +365,7 @@ export default function ReusableWorkflowEditPage() {
           </DialogHeader>
           {usedBy.length > 0 ? (
             <p className="mb-4 mt-2 text-sm text-muted-foreground">
-              It is used by {usedBy.map((p) => p.name).join(", ")}. Switch those projects to their own workflow first.
+              It is used by {usedBy.map((p) => p.name).join(", ")}. Stop using it in those projects first.
             </p>
           ) : (
             <p className="mb-4 mt-2 text-sm text-muted-foreground">

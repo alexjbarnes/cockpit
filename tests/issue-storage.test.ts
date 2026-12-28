@@ -878,6 +878,30 @@ describe("applyIssueUpdate", () => {
   });
 });
 
+describe("an issue's workflow", () => {
+  const OTHER = { id: "w2", name: "Supplier onboarding" };
+
+  it("is stored by its id when it is not the main one", () => {
+    const project = makeProject("WF");
+    expect(buildIssue({ projectId: project.id, title: "A", workflow: OTHER }, USER)).toMatchObject({ workflowId: "w2" });
+    expect(buildIssue({ projectId: project.id, title: "B", workflow: { name: "Main" } }, USER)).not.toHaveProperty("workflowId");
+  });
+
+  it("changes with a named entry, letting go of what held it, and stays put when it is the same", () => {
+    const project = makeProject("WF");
+    const issue = {
+      ...buildIssue({ projectId: project.id, title: "A" }, USER),
+      attention: { workStatus: "Validation", reason: "It broke", at: 1 },
+    };
+    const given = applyIssueUpdate(issue, { workflow: { from: "Main", to: OTHER } }, USER);
+    expect(given.workflowId).toBe("w2");
+    expect(given.attention).toBeUndefined();
+    expect(given.activity.at(-1)).toMatchObject({ kind: "field_changed", field: "workflow", from: "Main", to: "Supplier onboarding" });
+    expect(applyIssueUpdate(given, { workflow: { from: OTHER.name, to: OTHER } }, USER)).toBe(given);
+    expect(applyIssueUpdate(given, { workflow: { from: OTHER.name, to: { name: "Main" } } }, USER)).not.toHaveProperty("workflowId");
+  });
+});
+
 describe("addIssueComment / addIssueAttachment", () => {
   it("appends a comment and a commented activity entry without mutating the original issue", () => {
     const p = makeProject("CK");

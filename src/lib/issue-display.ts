@@ -20,17 +20,20 @@ export function commentsNewestFirst(comments: IssueComment[]): IssueComment[] {
 export interface IssueFilter {
   projectId?: string;
   status?: string;
+  /** The workflow an issue goes through: an id, or null for the project's main one. */
+  workflowId?: string | null;
 }
 
 /**
- * Pure filter backing the /issues list page's project/status dropdowns. Both
- * fields are optional — an absent one matches everything, so passing `{}`
- * returns every issue unchanged (by value, not by reference).
+ * Pure filter backing the /issues list page's project, workflow and status
+ * dropdowns. Every field is optional — an absent one matches everything, so
+ * passing `{}` returns every issue unchanged (by value, not by reference).
  */
 export function filterIssues(issues: Issue[], filter: IssueFilter): Issue[] {
   return issues.filter((issue) => {
     if (filter.projectId && issue.projectId !== filter.projectId) return false;
     if (filter.status && issue.status !== filter.status) return false;
+    if (filter.workflowId !== undefined && (issue.workflowId ?? null) !== filter.workflowId) return false;
     return true;
   });
 }
@@ -568,6 +571,7 @@ export function describeActivityAction(entry: IssueActivity): string {
     }
     case "field_changed": {
       if (entry.field === "status") return `changed status from ${entry.from} to ${entry.to}`;
+      if (entry.field === "workflow") return `changed workflow from ${entry.from} to ${entry.to}`;
       if (entry.field === "priority") {
         return `changed priority from ${priorityLabel(entry.from as number | undefined)} to ${priorityLabel(entry.to as number | undefined)}`;
       }

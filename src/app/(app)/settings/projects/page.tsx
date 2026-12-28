@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { useSettings } from "@/hooks/use-settings";
 import { ISSUE_STATUSES, LABEL_COLORS, statusColor } from "@/lib/issue-display";
 import { cn } from "@/lib/utils";
+import type { ListedProject } from "@/lib/workflow-display";
 import type { CustomStatus, Issue, Project, WorkflowStatusRule } from "@/types";
 
 interface FormState {
@@ -23,7 +24,7 @@ interface FormState {
   disabledStatuses: string[];
   customStatuses: CustomStatus[];
   baseBranch: string;
-  /** A reusable workflow id, or "" for the project's own workflow. */
+  /** The reusable workflow used as the main one, or "" for the project's own. */
   reusableWorkflowId: string;
 }
 
@@ -59,10 +60,10 @@ interface ReusableChoice {
   statuses: Record<string, WorkflowStatusRule>;
 }
 
-/** Every status a workflow's rules name, for locking those rows in the editor. */
-function statusesNamedBy(rules: Record<string, WorkflowStatusRule>): Set<string> {
+/** Every status these workflows' rules name, for locking those rows in the editor. */
+function statusesNamedBy(workflows: (Record<string, WorkflowStatusRule> | undefined)[]): Set<string> {
   const names = new Set<string>();
-  for (const [status, rule] of Object.entries(rules)) {
+  for (const [status, rule] of workflows.flatMap((rules) => Object.entries(rules ?? {}))) {
     names.add(status);
     if (rule.kind === "agent") for (const target of rule.next) names.add(target);
     else for (const choice of rule.next) names.add(choice.status);
@@ -79,7 +80,7 @@ function StatusEditor({
 }: {
   form: FormState;
   setForm: (f: FormState) => void;
-  /** Statuses the selected reusable workflow names; they cannot leave the board. */
+  /** Statuses the project's workflows name; they cannot leave the board. */
   locked: ReadonlySet<string>;
 }) {
   const [newName, setNewName] = useState("");
@@ -132,7 +133,7 @@ function StatusEditor({
             type="button"
             onClick={() => toggleBuiltin(s)}
             disabled={locked.has(s)}
-            title={locked.has(s) ? "The selected reusable workflow uses this status" : undefined}
+            title={locked.has(s) ? "A workflow of this project uses this status" : undefined}
             className={cn(
               "flex items-center gap-2 rounded border px-2 py-1 text-xs transition-colors",
               locked.has(s) ? "cursor-not-allowed opacity-60" : disabled.has(s) ? "opacity-40 hover:opacity-70" : "hover:bg-muted/50",
@@ -177,7 +178,7 @@ function StatusEditor({
                   type="button"
                   onClick={() => removeCustom(c.name)}
                   disabled={locked.has(c.name)}
-                  title={locked.has(c.name) ? "The selected reusable workflow uses this status" : "Remove this status"}
+                  title={locked.has(c.name) ? "A workflow of this project uses this status" : "Remove this status"}
                   className="shrink-0 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:text-muted-foreground"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -236,6 +237,7 @@ export default function ProjectsSettingsPage() {
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [reusable, setReusable] = useState<ReusableChoice[]>([]);
+  const [listed, setListed] = useState<ListedProject[]>([]);
   const [issueCounts, setIssueCounts] = useState<Map<string, number>>(new Map());
   const [loading, setLoading] = useState(true);
   const [editForm, setEditForm] = useState<FormState | null>(null);
@@ -264,7 +266,8 @@ export default function ProjectsSettingsPage() {
       setIssueCounts(counts);
     }
     if (workflowsRes.ok) {
-      const data = (await workflowsRes.json()) as { reusable?: ReusableChoice[] };
+      const data = (await workflowsRes.json()) as { projects?: ListedProject[]; reusable?: ReusableChoice[] };
+      setListed(data.projects ?? []);
       setReusable(data.reusable ?? []);
     }
     setLoading(false);
@@ -352,7 +355,12 @@ export default function ProjectsSettingsPage() {
   const selectedReusable = editForm?.reusableWorkflowId
     ? reusable.find((workflow) => workflow.id === editForm.reusableWorkflowId)
     : undefined;
-  const lockedStatuses = statusesNamedBy(selectedReusable?.statuses ?? {});
+  // The main workflow is whichever the form selects, so the project's own counts
+  // only while that is it. The others stay whatever the main one is.
+  const staying = (listed.find((p) => p.id === editForm?.id)?.workflows ?? []).filter(
+    (w) => w.id !== null || (w.source.kind === "own" && !editForm?.reusableWorkflowId),
+  );
+  const lockedStatuses = statusesNamedBy([selectedReusable?.statuses, ...staying.map((w) => w.workflow?.statuses)]);
 
   if (!settingsLoaded || !settings.issuesEnabled) return null;
 
@@ -487,7 +495,7 @@ export default function ProjectsSettingsPage() {
 
               <div className="border-t pt-3">
                 <label className="text-xs text-muted-foreground" htmlFor="project-workflow">
-                  Workflow
+                  Main workflow
                 </label>
                 <select
                   id="project-workflow"
@@ -504,7 +512,8 @@ export default function ProjectsSettingsPage() {
                   ))}
                 </select>
                 <p className="text-xs text-muted-foreground mt-1">
-                  A reusable workflow is shared by several projects. Its statuses are added to this project's board when you save.
+                  What this project's issues go through unless you choose another for one. A reusable workflow is shared by several
+                  projects, and its statuses are added to this project's board when you save. Add more workflows in Settings, Workflows.
                 </p>
               </div>
 

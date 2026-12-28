@@ -41,7 +41,7 @@ vi.mock("@/server/issue-storage", () => ({
 // Which projects the workflow engine has taken over. None, unless a test says so.
 const { workflowProjects } = vi.hoisted(() => ({ workflowProjects: new Set<string>() }));
 vi.mock("@/server/workflow-storage", () => ({
-  projectRunsWorkflow: (projectId: string) => workflowProjects.has(projectId),
+  issueRunsWorkflow: (issue: { projectId: string }) => workflowProjects.has(issue.projectId),
 }));
 
 const { trustCalls } = vi.hoisted(() => ({ trustCalls: [] as string[] }));

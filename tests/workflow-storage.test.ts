@@ -9,20 +9,27 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { setDefaults } from "@/server/defaults";
 import { applyProjectUpdate, buildProject, getProject, saveProject } from "@/server/issue-storage";
 import {
+  addProjectWorkflow,
+  addReusableWorkflow,
   agentWork,
   assertProjectKeepsWorkflowStatuses,
   assignReusableWorkflow,
+  deleteProjectWorkflows,
   deleteReusableWorkflow,
   deleteWorkflow,
   deleteWorkflowRuns,
+  findProjectWorkflow,
   getReusableWorkflow,
   getWorkflowSessionIds,
+  issueRunsWorkflow,
+  issueWorkflow,
+  issueWorkflowChange,
   loadReusableWorkflows,
   loadUnfinishedRuns,
   loadWorkflowRuns,
   loadWorkflows,
   prepareProjectUpdate,
-  projectRunsWorkflow,
+  projectWorkflows,
   resetWorkRuns,
   ruleAt,
   runsOf,
@@ -33,11 +40,12 @@ import {
   shapeWorkflow,
   WORKFLOW_MAX_RUNS_PER_ISSUE,
   workAt,
+  workflowForIssue,
   workflowForProject,
   workflowStatuses,
   workRunCount,
 } from "@/server/workflow-storage";
-import type { Project, WorkflowRun } from "@/types";
+import type { Issue, Project, WorkflowRun } from "@/types";
 
 let dir: string;
 let prevConfigDir: string | undefined;
@@ -324,16 +332,16 @@ describe("reading the work out of a workflow", () => {
     saveProject(bare);
 
     setDefaults({ issuesEnabled: true, workflowsEnabled: false });
-    expect(projectRunsWorkflow(project.id)).toBe(false);
+    expect(issueRunsWorkflow({ projectId: project.id })).toBe(false);
     setDefaults({ workflowsEnabled: true });
-    expect(projectRunsWorkflow(project.id)).toBe(true);
-    expect(projectRunsWorkflow(bare.id)).toBe(false);
-    expect(projectRunsWorkflow("nope")).toBe(false);
+    expect(issueRunsWorkflow({ projectId: project.id })).toBe(true);
+    expect(issueRunsWorkflow({ projectId: bare.id })).toBe(false);
+    expect(issueRunsWorkflow({ projectId: "nope" })).toBe(false);
     setProjectWorkflow(project, { enabled: false });
-    expect(projectRunsWorkflow(project.id)).toBe(false);
+    expect(issueRunsWorkflow({ projectId: project.id })).toBe(false);
     setProjectWorkflow(project, { enabled: true });
     setDefaults({ issuesEnabled: false });
-    expect(projectRunsWorkflow(project.id)).toBe(false);
+    expect(issueRunsWorkflow({ projectId: project.id })).toBe(false);
   });
 });
 
@@ -465,7 +473,7 @@ describe("reusable workflows", () => {
     expect(workflowForProject(project)).toMatchObject({ projectId: project.id, statuses: shared.statuses });
     expect(workflowForProject(second)?.maxParallel).toBe(shared.maxParallel);
     setDefaults({ issuesEnabled: true, workflowsEnabled: true });
-    expect(projectRunsWorkflow(project.id)).toBe(true);
+    expect(issueRunsWorkflow({ projectId: project.id })).toBe(true);
   });
 
   it("reaches every selecting project when a status is added, and removes nothing", () => {
@@ -519,7 +527,7 @@ describe("reusable workflows", () => {
 
     expect(workflowForProject(getProject(project.id))).toBeUndefined();
     setDefaults({ issuesEnabled: true, workflowsEnabled: true });
-    expect(projectRunsWorkflow(project.id)).toBe(true);
+    expect(issueRunsWorkflow({ projectId: project.id })).toBe(true);
   });
 
   it("refuses to delete one that a project uses", () => {
@@ -564,5 +572,218 @@ describe("reusable workflows", () => {
     const shared = reusable();
     project = assignReusableWorkflow(project, shared.id);
     expect(() => setProjectWorkflow(getProject(project.id) as Project, { statuses: RULES })).toThrow(/uses the reusable workflow/);
+  });
+});
+
+describe("more than one workflow", () => {
+  const ONBOARDING = {
+    Onboarding: { kind: "agent", skill: "onboard-supplier", next: ["Validation"] },
+    Validation: { kind: "agent", skill: "check-supplier", next: ["Done", "Onboarding"] },
+  };
+  const fresh = () => getProject(project.id) as Project;
+  const names = () => projectWorkflows(fresh()).map((w) => w.name);
+
+  it("gives the first workflow the main place and the next ones an id", () => {
+    const first = addProjectWorkflow(project, { name: "Feature", statuses: RULES });
+    expect(first.workflow).toMatchObject({ projectId: project.id, name: "Feature" });
+    expect(first.workflow.id).toBeUndefined();
+    expect(workflowForProject(fresh())).toEqual(first.workflow);
+
+    const second = addProjectWorkflow(fresh(), { name: " Supplier onboarding ", maxParallel: 1, statuses: ONBOARDING });
+    expect(second.workflow).toMatchObject({ name: "Supplier onboarding", maxParallel: 1 });
+    expect(second.workflow.id).toMatch(/^[0-9a-f-]{36}$/);
+    // Its statuses are on the board, and the main workflow is as it was.
+    expect(second.added).toEqual(["Onboarding", "Validation"]);
+    expect(fresh().customStatuses).toEqual([{ name: "Onboarding" }, { name: "Validation" }]);
+    expect(workflowForProject(fresh())).toEqual(first.workflow);
+    expect(names()).toEqual(["Feature", "Supplier onboarding"]);
+  });
+
+  it("calls a main workflow Main until it is named", () => {
+    setProjectWorkflow(project, { statuses: RULES });
+    expect(names()).toEqual(["Main"]);
+    setProjectWorkflow(fresh(), { name: "Feature" });
+    expect(names()).toEqual(["Feature"]);
+    // Changing something else keeps it.
+    setProjectWorkflow(fresh(), { enabled: false });
+    expect(workflowForProject(fresh())).toMatchObject({ name: "Feature", enabled: false });
+  });
+
+  it("changes the one that is named, in its place, and leaves the rest", () => {
+    setProjectWorkflow(project, { statuses: RULES });
+    const a = addProjectWorkflow(fresh(), { name: "Investigation", statuses: { Investigating: { ...PLAN, next: ["Done"] } } }).workflow;
+    addProjectWorkflow(fresh(), { name: "Supplier onboarding", statuses: ONBOARDING });
+    const changed = setProjectWorkflow(fresh(), { name: "Look into it", statuses: { Investigating: null, Digging: IMPLEMENT } }, a.id);
+    expect(changed.workflow).toMatchObject({ id: a.id, name: "Look into it", createdAt: a.createdAt });
+    expect(Object.keys(changed.workflow.statuses)).toEqual(["Digging"]);
+    expect(names()).toEqual(["Main", "Look into it", "Supplier onboarding"]);
+    expect(Object.keys(workflowForProject(fresh())?.statuses ?? {})).toEqual(Object.keys(RULES));
+    expect(() => setProjectWorkflow(fresh(), {}, "nope")).toThrow(/has no such workflow/);
+  });
+
+  it("refuses a name that is taken, missing or too long", () => {
+    setProjectWorkflow(project, { statuses: RULES });
+    expect(() => addProjectWorkflow(fresh(), { name: "main" })).toThrow('Cockpit already has a workflow called "Main"');
+    addProjectWorkflow(fresh(), { name: "Investigation" });
+    expect(() => addProjectWorkflow(fresh(), { name: "INVESTIGATION" })).toThrow(/already has a workflow called "Investigation"/);
+    expect(() => setProjectWorkflow(fresh(), { name: "investigation" })).toThrow(/already has/);
+    expect(() => addProjectWorkflow(fresh(), { name: " " })).toThrow(/name is required/);
+    expect(() => addProjectWorkflow(fresh(), { name: "x".repeat(61) })).toThrow(/60 characters/);
+    // Its own name, spelt differently, is a rename and not a clash.
+    const id = projectWorkflows(fresh())[1].id;
+    expect(setProjectWorkflow(fresh(), { name: "investigation" }, id).workflow.name).toBe("investigation");
+  });
+
+  it("keeps names apart from a main workflow that is set aside, or not made yet", () => {
+    // Its own main one comes back when the reusable one standing in for it goes.
+    setProjectWorkflow(project, { name: "Feature", statuses: RULES });
+    const shared = setReusableWorkflow({ name: "Frontend", statuses: { Refining: PLAN } }).workflow;
+    assignReusableWorkflow(fresh(), shared.id);
+    expect(() => addProjectWorkflow(fresh(), { name: "feature" })).toThrow('Cockpit already has a workflow called "Feature"');
+    const { id } = addProjectWorkflow(fresh(), { name: "Investigation" }).workflow;
+    expect(() => setProjectWorkflow(fresh(), { name: "Feature" }, id)).toThrow(/already has a workflow called "Feature"/);
+    assignReusableWorkflow(fresh(), null);
+    expect(names()).toEqual(["Feature", "Investigation"]);
+
+    // With no main one, another can be called Main, and then a main one needs a name.
+    deleteWorkflow(project.id);
+    setProjectWorkflow(fresh(), { name: "Main" }, id);
+    expect(() => setProjectWorkflow(fresh(), { statuses: RULES })).toThrow(/already has a workflow called "Main"/);
+    setProjectWorkflow(fresh(), { name: "Feature", statuses: RULES });
+    expect(names()).toEqual(["Feature", "Main"]);
+  });
+
+  it("sends an issue through the workflow it names, the main one, or none when that is gone", () => {
+    setProjectWorkflow(project, { statuses: RULES });
+    const { id } = addProjectWorkflow(fresh(), { name: "Supplier onboarding", statuses: ONBOARDING }).workflow;
+    const through = (workflowId?: string) => workflowForIssue({ projectId: project.id, workflowId })?.name ?? null;
+    expect(workflowForIssue({ projectId: project.id })?.statuses).toEqual(workflowForProject(fresh())?.statuses);
+    expect(through(id)).toBe("Supplier onboarding");
+    expect(through("gone")).toBeNull();
+    expect(workflowForIssue({ projectId: "nope" })).toBeUndefined();
+
+    setDefaults({ issuesEnabled: true, workflowsEnabled: true });
+    setProjectWorkflow(fresh(), { enabled: false }, id);
+    expect(issueRunsWorkflow({ projectId: project.id })).toBe(true);
+    expect(issueRunsWorkflow({ projectId: project.id, workflowId: id })).toBe(false);
+    // One that is named and gone is still claimed, so no old job starts on it.
+    expect(issueRunsWorkflow({ projectId: project.id, workflowId: "gone" })).toBe(true);
+  });
+
+  it("finds one by id or by name, and says which there are", () => {
+    expect(() => findProjectWorkflow(project, "Main")).toThrow("Cockpit has no workflow yet");
+    setProjectWorkflow(project, { statuses: RULES });
+    const { id } = addProjectWorkflow(fresh(), { name: "Supplier onboarding" }).workflow;
+    expect(findProjectWorkflow(fresh(), "supplier ONBOARDING").id).toBe(id);
+    expect(findProjectWorkflow(fresh(), id as string).name).toBe("Supplier onboarding");
+    expect(findProjectWorkflow(fresh(), "main").id).toBeUndefined();
+    expect(() => findProjectWorkflow(fresh(), "Refactor")).toThrow(
+      'Cockpit has no workflow called "Refactor". It has: Main, Supplier onboarding',
+    );
+    expect(issueWorkflow(fresh(), "Supplier onboarding")).toEqual({ id, name: "Supplier onboarding" });
+    for (const none of [undefined, null, "", "Main"]) expect(issueWorkflow(fresh(), none)).toEqual({ name: "Main" });
+    expect(() => issueWorkflow(fresh(), 4)).toThrow(/name or id/);
+
+    const issue = { projectId: project.id } as Issue;
+    expect(issueWorkflowChange(issue, id)).toEqual({ from: "Main", to: { id, name: "Supplier onboarding" } });
+    expect(issueWorkflowChange({ ...issue, workflowId: id }, null)).toEqual({ from: "Supplier onboarding", to: { name: "Main" } });
+    expect(issueWorkflowChange({ ...issue, workflowId: "gone" }, null).from).toBe("a removed workflow");
+    expect(() => issueWorkflowChange({ projectId: "nope" } as Issue, null)).toThrow(/Unknown project/);
+
+    // Without a main one, the choice that is left is none at all.
+    deleteWorkflow(project.id);
+    expect(issueWorkflowChange({ ...issue, workflowId: id }, null)).toEqual({ from: "Supplier onboarding", to: { name: "No workflow" } });
+  });
+
+  it("removes one without touching the others, and all of them with the project", () => {
+    setProjectWorkflow(project, { statuses: RULES });
+    const { id } = addProjectWorkflow(fresh(), { name: "Investigation" }).workflow;
+    addProjectWorkflow(fresh(), { name: "Supplier onboarding" });
+    expect(deleteWorkflow(project.id, id)).toBe(true);
+    expect(deleteWorkflow(project.id, id)).toBe(false);
+    expect(names()).toEqual(["Main", "Supplier onboarding"]);
+    // Without its main one, the project keeps the others.
+    expect(deleteWorkflow(project.id)).toBe(true);
+    expect(names()).toEqual(["Supplier onboarding"]);
+    expect(workflowForProject(fresh())).toBeUndefined();
+    deleteProjectWorkflows(project.id);
+    expect(loadWorkflows()).toEqual([]);
+  });
+
+  it("keeps every status any of them names on the board", () => {
+    setProjectWorkflow(project, { statuses: RULES });
+    addProjectWorkflow(fresh(), { name: "Supplier onboarding", statuses: ONBOARDING });
+    const without = applyProjectUpdate(fresh(), { customStatuses: [{ name: "Validation" }] });
+    expect(() => assertProjectKeepsWorkflowStatuses(without)).toThrow(
+      `Cockpit's "Supplier onboarding" workflow uses the status "Onboarding"`,
+    );
+    expect(() => assertProjectKeepsWorkflowStatuses(applyProjectUpdate(fresh(), { disabledStatuses: ["Refining"] }))).toThrow(
+      `Cockpit's workflow uses the status "Refining"`,
+    );
+  });
+
+  describe("with a reusable one beside the main one", () => {
+    const share = (name = "Investigation") =>
+      setReusableWorkflow({ name, statuses: { Investigating: { ...PLAN, next: ["Done"] } } }).workflow;
+
+    it("adds its statuses, is used by the project, and comes off it", () => {
+      setProjectWorkflow(project, { statuses: RULES });
+      const shared = share();
+      addReusableWorkflow(fresh(), shared.id);
+      expect(names()).toEqual(["Main", "Investigation"]);
+      expect(fresh().customStatuses).toEqual([{ name: "Investigating" }]);
+      expect(workflowForIssue({ projectId: project.id, workflowId: shared.id })).toMatchObject({ id: shared.id, name: "Investigation" });
+
+      // A change to it reaches this project's board, and it cannot be removed while in use.
+      const changed = setReusableWorkflow({ id: shared.id, statuses: { Findings: { kind: "human", next: ["Done"] } } });
+      expect(changed.projects).toMatchObject([{ id: project.id, added: ["Findings"] }]);
+      expect(() => deleteReusableWorkflow(shared.id)).toThrow(/used by Cockpit/);
+      expect(() => setProjectWorkflow(fresh(), {}, shared.id)).toThrow(/is a reusable workflow/);
+      expect(() => addReusableWorkflow(fresh(), shared.id)).toThrow('Cockpit already uses "Investigation"');
+
+      expect(deleteWorkflow(project.id, shared.id)).toBe(true);
+      expect(fresh()).not.toHaveProperty("extraReusableWorkflowIds");
+      expect(names()).toEqual(["Main"]);
+      expect(deleteReusableWorkflow(shared.id)).toBe(true);
+    });
+
+    it("becomes the main one of a project with none, and is not listed twice when it is made the main one", () => {
+      const shared = share();
+      expect(addReusableWorkflow(project, shared.id).reusableWorkflowId).toBe(shared.id);
+      assignReusableWorkflow(fresh(), null);
+
+      setProjectWorkflow(fresh(), { statuses: RULES });
+      addReusableWorkflow(fresh(), shared.id);
+      assignReusableWorkflow(fresh(), shared.id);
+      expect(names()).toEqual(["Investigation"]);
+      // An issue given it before still goes through it.
+      expect(workflowForIssue({ projectId: project.id, workflowId: shared.id })?.name).toBe("Investigation");
+    });
+
+    it("refuses one whose name the project already has, or that does not exist", () => {
+      setProjectWorkflow(project, { statuses: RULES });
+      addProjectWorkflow(fresh(), { name: "investigation" });
+      const shared = share();
+      expect(() => addReusableWorkflow(fresh(), shared.id)).toThrow(/already has a workflow called "investigation"/);
+      expect(() => assignReusableWorkflow(fresh(), shared.id)).toThrow(/already has a workflow called "investigation"/);
+      expect(() => addReusableWorkflow(fresh(), "nope")).toThrow(/does not exist/);
+    });
+
+    it("cannot be renamed to what a project using it calls another of its workflows", () => {
+      setProjectWorkflow(project, { name: "Feature", statuses: RULES });
+      const shared = share();
+      addReusableWorkflow(fresh(), shared.id);
+      expect(() => setReusableWorkflow({ id: shared.id, name: "feature" })).toThrow('Cockpit already has a workflow called "Feature"');
+      expect(getReusableWorkflow(shared.id)?.name).toBe("Investigation");
+      expect(setReusableWorkflow({ id: shared.id, name: "investigation" }).workflow.name).toBe("investigation");
+      expect(names()).toEqual(["Feature", "investigation"]);
+    });
+
+    it("goes to nothing when it is gone from the file", () => {
+      setProjectWorkflow(project, { statuses: RULES });
+      saveProject({ ...fresh(), extraReusableWorkflowIds: ["gone"] });
+      expect(projectWorkflows(fresh())[1]).toEqual({ id: "gone", name: "Removed workflow", reusableId: "gone" });
+      expect(workflowForIssue({ projectId: project.id, workflowId: "gone" })).toBeUndefined();
+    });
   });
 });

@@ -6,6 +6,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { resolveProjectStatuses, sortIssuesByOrder } from "@/lib/issue-display";
 import { CONTEXT_SIZES } from "@/lib/models";
 import type { PlanVersion } from "@/lib/plan-review/types";
+import type { ListedWorkflow } from "@/lib/workflow-display";
 import { rememberClaudeConfig } from "@/server/claude-config-guard";
 import { readClaudeUserConfig, updateClaudeUserConfig } from "@/server/claude-user-config";
 import { getDefaults, setDefaults } from "@/server/defaults";
@@ -39,19 +40,27 @@ import { addProvider, deleteProvider, getProviders, updateProvider } from "@/ser
 import { getJobScheduler, getWorkflowEngine } from "@/server/singleton";
 import { findSessionCwd, loadTranscript } from "@/server/transcript";
 import {
+  addProjectWorkflow,
+  addReusableWorkflow,
   assignReusableWorkflow,
   deleteReusableWorkflow,
   deleteWorkflow,
+  findProjectWorkflow,
+  issueWorkflow,
+  issueWorkflowChange,
   loadReusableWorkflows,
+  MAIN_WORKFLOW_NAME,
+  projectsUsing,
+  projectWorkflows,
   type ReusableWorkflowInput,
   reusableForProject,
   ruleAt,
   setProjectWorkflow,
   setReusableWorkflow,
   type WorkflowInput,
-  workflowForProject,
+  workflowForIssue,
 } from "@/server/workflow-storage";
-import { reusableWorkflowView, workflowView } from "@/server/workflow-view";
+import { listedWorkflows, reusableWorkflowView, workflowView } from "@/server/workflow-view";
 import type {
   InboxPriority,
   Issue,
@@ -256,7 +265,7 @@ function stageMoveRefusal(caller: McpCaller, issue: Issue, status: string): stri
   if (issue.key.toUpperCase() !== work.issueKey.toUpperCase()) {
     return `This run is working on ${work.issueKey} and can only change that issue's status. Comment on ${issue.key} instead.`;
   }
-  const workflow = workflowForProject(getProject(work.projectId));
+  const workflow = workflowForIssue(issue);
   const rule = workflow ? ruleAt(workflow, work.workStatus) : undefined;
   const moves = rule?.kind === "agent" ? rule.next : [];
   if (moves.includes(status)) return undefined;
@@ -424,6 +433,14 @@ function describeWorkflowStatuses(statuses: Record<string, WorkflowStatusRule>):
   );
 }
 
+/** What an issue's workflow reads as once it has been removed. */
+const REMOVED_WORKFLOW = "a removed workflow";
+
+/** The name of the workflow an issue was given instead of its project's main one. */
+function givenWorkflow(issue: Issue): string | undefined {
+  return issue.workflowId ? (workflowForIssue(issue)?.name ?? REMOVED_WORKFLOW) : undefined;
+}
+
 /**
  * Trim an Issue down to what list_issues returns. The pipeline calls
  * list_issues constantly to scan for matching issues by status/label before
@@ -432,13 +449,15 @@ function describeWorkflowStatuses(statuses: Record<string, WorkflowStatusRule>):
  * list would be wasteful — counts are enough to know an issue has discussion
  * worth reading with get_issue.
  */
-function issueSummary(issue: Issue): Record<string, unknown> {
+function issueSummary(issue: Issue, workflow?: string): Record<string, unknown> {
   return {
     id: issue.id,
     key: issue.key,
     projectId: issue.projectId,
     title: issue.title,
     status: issue.status,
+    // Named only when it is not the project's main one.
+    ...(workflow ? { workflow } : {}),
     priority: issue.priority,
     labels: issue.labels,
     // The manual position within the status, as reorder_issue sets it. Null
@@ -1007,6 +1026,11 @@ const TOOL_DEFINITIONS = [
           type: "string",
           description: "A status on the project's board (from list_projects), e.g. Backlog or Refine Ready. Omit for Backlog.",
         },
+        workflow: {
+          type: "string",
+          description:
+            "Which of the project's workflows it goes through, by name (from list_workflows), e.g. a short one for an investigation. Omit for the project's main one. An unknown name is refused with the ones there are.",
+        },
         priority: { type: "number", enum: [...PRIORITIES], description: "Linear's 0 (urgent) - 4 (low) scale. Optional." },
         labels: { type: "array", items: { type: "string" }, description: "Optional." },
       },
@@ -1016,7 +1040,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "update_issue",
     description:
-      "Update an existing issue's title, description, status, priority and/or labels, found by its key. Only the fields you pass are changed; everything else is left alone. Every changed field is appended to the issue's activity log, attributed to you automatically.",
+      "Update an existing issue's title, description, status, workflow, priority and/or labels, found by its key. Only the fields you pass are changed; everything else is left alone. Every changed field is appended to the issue's activity log, attributed to you automatically.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1028,6 +1052,11 @@ const TOOL_DEFINITIONS = [
           type: "string",
           description:
             "A built-in status or one of the issue's project custom statuses (from list_projects). An unknown value is refused with the valid list.",
+        },
+        workflow: {
+          type: ["string", "null"],
+          description:
+            "Which of its project's workflows it goes through from now on, by name (from list_workflows); null for the main one. Its status stays as it is. Refused while an agent is working on the issue, and from an agent a workflow started.",
         },
         priority: { type: "number", enum: [...PRIORITIES] },
         labels: { type: "array", items: { type: "string" } },
@@ -1190,23 +1219,27 @@ const TOOL_DEFINITIONS = [
   {
     name: "list_workflows",
     description:
-      "List every project and its workflow. A workflow says what happens to an issue at each of the project's statuses: nothing, an agent works on it by running a skill, or it waits for the user. A project uses either its own workflow or a reusable one it selects. For each project: whether it has a workflow, where it comes from (own, reusable, or missing when a selected reusable workflow has been removed), whether it is on, and its statuses that have a rule. Use list_reusable_workflows for the shared definitions themselves.",
+      "List every project and its workflows. A workflow says what happens to an issue at each of the project's statuses: nothing, an agent works on it by running a skill, or it waits for the user. A project has a main workflow, which its issues go through, and can have `others` beside it that an issue is given instead with create_issue or update_issue (a short one for an investigation, say). They share the project's board. Each is either the project's own or a reusable one. For each: its name (`workflow`), where it comes from (own, reusable, or missing when the reusable workflow has been removed), whether it is on, and its statuses that have a rule. Use list_reusable_workflows for the shared definitions themselves.",
     inputSchema: { type: "object", properties: {}, required: [] },
   },
   {
     name: "get_workflow",
     description:
-      "Get one project's effective workflow in full, with what is needed to change it: where it comes from (its own, or a reusable one with its name), the project's statuses in board order, the skills a run could use (the repo's .claude/skills/<name>/SKILL.md, or your ~/.claude/skills/<name>/SKILL.md), and `problems` listing anything that stops an agent starting, such as a skill a status names that neither place has. `workflow` is null when the project has none yet, and `source.kind` is \"missing\" when it selects a reusable workflow that no longer exists.",
+      "Get one of a project's workflows in full, the main one unless `workflow` names another, with what is needed to change it: where it comes from (its own, or a reusable one with its name), the project's statuses in board order, the skills a run could use (the repo's .claude/skills/<name>/SKILL.md, or your ~/.claude/skills/<name>/SKILL.md), and `problems` listing anything that stops an agent starting, such as a skill a status names that neither place has. `workflow` is null when the project has none yet, and `source.kind` is \"missing\" when it selects a reusable workflow that no longer exists.",
     inputSchema: {
       type: "object",
-      properties: { project: { type: "string", description: "Project id or prefix, from list_projects." } },
+      properties: {
+        project: { type: "string", description: "Project id or prefix, from list_projects." },
+        workflow: { type: "string", description: "Its name, from list_workflows. Omit for the project's main one." },
+      },
       required: ["project"],
     },
   },
   {
     name: "update_workflow",
     description:
-      "Create or change a project's own workflow, or select a reusable one. Give only what changes. `reusable` selects a reusable workflow by name or id, and null returns the project to its own workflow. While a reusable one is selected, this tool cannot change `statuses`, `enabled` or `maxParallel`: change those with update_reusable_workflow, or set reusable: null first. The project's own workflow is kept while a reusable one is selected, so switching back restores it. " +
+      "Create or change one of a project's workflows. Give only what changes. With neither `workflow` nor `name` it is the project's main workflow, the one its issues go through, which is created when there is none. `name` on its own makes another workflow of that name, beside the main one, for issues that need a different path (an investigation with no build, say); such an issue is given it with create_issue or update_issue. `workflow` names the one to change, and `name` with it renames it. The workflows of a project share its board, so two of them can use one status for different work: each has its own rules there. " +
+      "`reusable` selects a reusable workflow by name or id, and null returns the project to its own workflow. While a reusable one is selected, this tool cannot change `statuses`, `enabled` or `maxParallel`: change those with update_reusable_workflow, or set reusable: null first. The project's own workflow is kept while a reusable one is selected, so switching back restores it. With `alongside: true` the reusable workflow is instead added as another one an issue can be given. " +
       "`statuses` is keyed by status name and merges into the workflow: a status you name is set, null clears it (nothing happens there), and the rest are left as they are. A status the project does not have yet is added to its board. " +
       'Two kinds of rule. {"kind":"agent","skill":"plan-issue","next":["Plan Review","Needs Detail"]}: while the issue is in this status an agent runs that skill and ends by moving the issue to one of `next`, the only statuses it may move it to. The status is also where its issues wait for an agent, so a stage is one status: there is no separate queue status, and an issue in it starts as soon as a slot is free. {"kind":"human","review":"plan","next":[{"status":"Implementation","label":"Approve","role":"approve"},{"status":"Refinement","label":"Send back","role":"sendBack"}]}: the issue waits for the user; with review "plan" they review the issue\'s plan and the two roles are required, without it each `next` entry is a button. ' +
       "An agent's `next` may not name its own status. Done and Cancelled cannot have an agent. " +
@@ -1217,13 +1250,22 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         project: { type: "string", description: "Project id or prefix, from list_projects." },
+        workflow: { type: "string", description: "The workflow to change, by name (from list_workflows). Omit for the main one." },
+        name: {
+          type: "string",
+          description: "On its own: makes another workflow of this name for the project. With `workflow`: renames that one.",
+        },
         reusable: {
           type: ["string", "null"],
           description:
-            "A reusable workflow's name or id to select for this project, or null to return to the project's own workflow. Omit to leave the source alone.",
+            "A reusable workflow's name or id to make the project's main one, or null to return to the project's own. Omit to leave the source alone.",
+        },
+        alongside: {
+          type: "boolean",
+          description: "With `reusable`: add it as another workflow an issue can be given, instead of making it the main one.",
         },
         enabled: { type: "boolean", description: "Off: no new run starts for it. Runs already going finish." },
-        maxParallel: { type: "number", description: "Issues worked at once in this project, 1 to 50." },
+        maxParallel: { type: "number", description: "Issues worked at once in this workflow, 1 to 50." },
         replace: { type: "boolean", description: "With statuses: they are the whole workflow, and every status not named is cleared." },
         statuses: WORKFLOW_STATUSES_SCHEMA,
       },
@@ -1233,10 +1275,13 @@ const TOOL_DEFINITIONS = [
   {
     name: "delete_workflow",
     description:
-      "Remove a project's own workflow. Agents working on its issues are stopped and nothing of it stays held. The project's issues, statuses and run history are not touched. A project using a reusable workflow is refused: set reusable: null with update_workflow first.",
+      "Remove one of a project's workflows: the main one unless `workflow` names another. Agents working on its issues are stopped and nothing of it stays held. The project's issues, statuses and run history are not touched; an issue that was given the removed workflow goes through none until it is given another. A reusable one alongside the main one is only taken off the project. As the main one it is refused: set reusable: null with update_workflow first.",
     inputSchema: {
       type: "object",
-      properties: { project: { type: "string", description: "Project id or prefix, from list_projects." } },
+      properties: {
+        project: { type: "string", description: "Project id or prefix, from list_projects." },
+        workflow: { type: "string", description: "Its name, from list_workflows. Omit for the project's main one." },
+      },
       required: ["project"],
     },
   },
@@ -1279,7 +1324,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "delete_reusable_workflow",
     description:
-      "Remove a reusable workflow that no project selects. While any project uses it the call is refused and the projects are named; set reusable: null with update_workflow for each first. Its runs are not a concern: a workflow nobody selects has none.",
+      "Remove a reusable workflow that no project selects. While any project uses it the call is refused and the projects are named; for each, set reusable: null with update_workflow, or delete_workflow it where it is alongside the main one. Its runs are not a concern: a workflow nobody selects has none.",
     inputSchema: {
       type: "object",
       properties: { reusable: { type: "string", description: "A reusable workflow's name or id, from list_reusable_workflows." } },
@@ -2017,20 +2062,21 @@ async function handleToolCall(
         // Manual order is per status, so rank inside each status group while
         // keeping the groups in the order they were read. A caller scanning a
         // status then sees the same top-to-bottom order as the issue list.
-        const issues = projects
-          .flatMap((p) => {
-            const matching = loadIssues(p.id)
-              .filter((issue) => statusFilter === undefined || issue.status === statusFilter)
-              .filter((issue) => labelFilter === undefined || (issue.labels ?? []).includes(labelFilter));
-            const groups = new Map<string, Issue[]>();
-            for (const issue of matching) {
-              const group = groups.get(issue.status);
-              if (group) group.push(issue);
-              else groups.set(issue.status, [issue]);
-            }
-            return [...groups.values()].flatMap((group) => sortIssuesByOrder(group));
-          })
-          .map(issueSummary);
+        const issues = projects.flatMap((p) => {
+          const matching = loadIssues(p.id)
+            .filter((issue) => statusFilter === undefined || issue.status === statusFilter)
+            .filter((issue) => labelFilter === undefined || (issue.labels ?? []).includes(labelFilter));
+          const groups = new Map<string, Issue[]>();
+          for (const issue of matching) {
+            const group = groups.get(issue.status);
+            if (group) group.push(issue);
+            else groups.set(issue.status, [issue]);
+          }
+          const names = new Map(projectWorkflows(p).map((w) => [w.id, w.name]));
+          return [...groups.values()]
+            .flatMap((group) => sortIssuesByOrder(group))
+            .map((issue) => issueSummary(issue, issue.workflowId && (names.get(issue.workflowId) ?? REMOVED_WORKFLOW)));
+        });
 
         return { content: [{ type: "text", text: JSON.stringify(issues, null, 2) }] };
       }
@@ -2047,34 +2093,49 @@ async function handleToolCall(
         // Pictures in the text are named by the files they are stored in,
         // which an agent can open.
         const comments = issue.comments.map((c) => ({ ...c, body: imagesForAgent(issue, c.body) }));
+        const workflow = workflowForIssue(issue);
         return {
-          content: [{ type: "text", text: JSON.stringify({ ...issue, comments, plan: plan ? planForAgent(plan, issue) : null }, null, 2) }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ...issue,
+                  ...(workflow ? { workflow: workflow.name ?? MAIN_WORKFLOW_NAME } : {}),
+                  comments,
+                  plan: plan ? planForAgent(plan, issue) : null,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
         };
       }
       case "list_workflows": {
+        const about = (w: ListedWorkflow) => ({
+          workflow: w.name,
+          source: w.source,
+          ...(w.workflow
+            ? {
+                enabled: w.workflow.enabled,
+                maxParallel: w.workflow.maxParallel,
+                statuses: describeWorkflowStatuses(w.workflow.statuses),
+              }
+            : {}),
+        });
         const list = loadProjects()
           .filter((p) => !p.archived)
           .map((p) => {
-            const workflow = workflowForProject(p);
-            const shared = reusableForProject(p);
+            const all = listedWorkflows(p);
+            const main = all.find((w) => w.id === null);
+            const others = all.filter((w) => w.id !== null);
             return {
               project: p.prefix,
               name: p.name,
-              hasWorkflow: !!workflow,
-              source: shared
-                ? { kind: "reusable", id: shared.id, name: shared.name }
-                : p.reusableWorkflowId
-                  ? { kind: "missing", id: p.reusableWorkflowId }
-                  : workflow
-                    ? { kind: "own" }
-                    : { kind: "none" },
-              ...(workflow
-                ? {
-                    enabled: workflow.enabled,
-                    maxParallel: workflow.maxParallel,
-                    statuses: describeWorkflowStatuses(workflow.statuses),
-                  }
-                : {}),
+              hasWorkflow: !!main?.workflow,
+              ...(main ? about(main) : { source: { kind: "none" } }),
+              ...(others.length > 0 ? { others: others.map(about) } : {}),
             };
           });
         return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
@@ -2090,11 +2151,14 @@ async function handleToolCall(
             isError: true,
           };
         }
+        // Which of the project's workflows it is about. None named: the main one.
+        const target =
+          typeof args.workflow === "string" && args.workflow.trim() ? findProjectWorkflow(project, args.workflow.trim()) : undefined;
         if (name === "get_workflow") {
-          return { content: [{ type: "text", text: JSON.stringify(workflowView(project), null, 2) }] };
+          return { content: [{ type: "text", text: JSON.stringify(workflowView(project, target?.id), null, 2) }] };
         }
         if (name === "delete_workflow") {
-          if (project.reusableWorkflowId) {
+          if (!target?.id && project.reusableWorkflowId) {
             const shared = reusableForProject(project);
             return {
               content: [
@@ -2109,16 +2173,58 @@ async function handleToolCall(
             };
           }
           // Its runs are stopped before it goes, while the engine can still tell whose they are.
-          getWorkflowEngine()?.forget(project.id);
-          const deleted = deleteWorkflow(project.id);
+          getWorkflowEngine()?.forget(project.id, target?.id);
+          const deleted = deleteWorkflow(project.id, target?.id);
           return { content: [{ type: "text", text: JSON.stringify({ deleted }) }] };
         }
 
-        // update_workflow: resolve the resulting source first, then apply rules
-        // only to the project's own workflow.
+        // Only the fields the schema names, so nothing else a caller sends can
+        // ride into the stored workflow.
+        const patch: WorkflowInput = {};
+        if (args.name !== undefined) patch.name = args.name;
+        if (args.enabled !== undefined) patch.enabled = args.enabled as boolean;
+        if (args.maxParallel !== undefined) patch.maxParallel = args.maxParallel as number;
+        if (args.statuses !== undefined) patch.statuses = args.statuses;
+        if (args.replace === true) patch.replace = true;
+        const answer = (id: string | undefined, addedStatuses: string[]) => {
+          getWorkflowEngine()?.kick();
+          const view = workflowView(getProject(project.id) ?? project, id);
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  { name: view.name, workflow: view.workflow, source: view.source, addedStatuses, problems: view.problems },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        };
+
+        if (args.reusable === undefined && (target?.id || (!target && args.name !== undefined))) {
+          // One beside the main workflow: the one named, or a new one.
+          const saved = target?.id ? setProjectWorkflow(project, patch, target.id) : addProjectWorkflow(project, patch);
+          return answer(saved.workflow.id, saved.added);
+        }
+        if (args.reusable !== undefined && target?.id) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({ error: "reusable chooses the main workflow, or one alongside it. Give it without `workflow`." }),
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        // The main workflow: resolve the resulting source first, then apply
+        // rules only to the project's own.
         let current = project;
         let sourceChanged = false;
-        const ruleFields = ["enabled", "maxParallel", "statuses", "replace"].filter((key) => args[key] !== undefined);
+        const ruleFields = ["name", "enabled", "maxParallel", "statuses", "replace"].filter((key) => args[key] !== undefined);
         if (args.reusable !== undefined) {
           if (args.reusable !== null && typeof args.reusable !== "string") {
             return {
@@ -2160,6 +2266,10 @@ async function handleToolCall(
                 isError: true,
               };
             }
+            if (args.alongside === true) {
+              const next = addReusableWorkflow(current, shared.id);
+              return answer(next.reusableWorkflowId === shared.id ? undefined : shared.id, []);
+            }
             if (current.reusableWorkflowId !== shared.id) {
               current = assignReusableWorkflow(current, shared.id);
               sourceChanged = true;
@@ -2182,38 +2292,16 @@ async function handleToolCall(
         }
         if (sourceChanged) getWorkflowEngine()?.forget(project.id);
 
-        let addedStatuses: string[] = [];
-        if (!sharedNow) {
-          // Only the fields the schema names, so nothing else a caller sends
-          // can ride into the stored workflow.
-          const patch: WorkflowInput = {};
-          if (args.enabled !== undefined) patch.enabled = args.enabled as boolean;
-          if (args.maxParallel !== undefined) patch.maxParallel = args.maxParallel as number;
-          if (args.statuses !== undefined) patch.statuses = args.statuses;
-          if (args.replace === true) patch.replace = true;
-          const saved = setProjectWorkflow(current, patch);
-          addedStatuses = saved.added;
-        }
-        getWorkflowEngine()?.kick();
-        const view = workflowView(getProject(current.id) ?? current);
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({ workflow: view.workflow, source: view.source, addedStatuses, problems: view.problems }, null, 2),
-            },
-          ],
-        };
+        return answer(undefined, sharedNow ? [] : setProjectWorkflow(current, patch).added);
       }
       case "list_reusable_workflows": {
-        const projects = loadProjects();
         const list = loadReusableWorkflows().map((workflow) => ({
           id: workflow.id,
           name: workflow.name,
           enabled: workflow.enabled,
           maxParallel: workflow.maxParallel,
           statuses: describeWorkflowStatuses(workflow.statuses),
-          usedBy: projects.filter((p) => p.reusableWorkflowId === workflow.id).map((p) => p.prefix),
+          usedBy: projectsUsing(workflow.id).map((p) => p.prefix),
         }));
         return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
       }
@@ -2384,9 +2472,12 @@ async function handleToolCall(
         // stored issue. Only the fields picked out above are read, and the
         // actor comes from the token, never from args.
         const actor = actorFromCaller(caller);
-        const issue = buildIssue({ projectId: project.id, title, description, status, priority, labels }, actor);
+        const workflow = args.workflow === undefined ? undefined : issueWorkflow(project, args.workflow);
+        const issue = buildIssue({ projectId: project.id, title, description, status, priority, labels, workflow }, actor);
         saveIssue(issue);
-        const reply = file ? { created: issueSummary(issue), descriptionFile: file } : { created: issue };
+        const reply = file
+          ? { created: issueSummary(issue, issue.workflowId && workflow?.name), descriptionFile: file }
+          : { created: issue };
         return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }
       case "update_issue": {
@@ -2445,6 +2536,18 @@ async function handleToolCall(
           }
           patch.labels = args.labels as string[];
         }
+        if (args.workflow !== undefined) {
+          patch.workflow = issueWorkflowChange(issue, args.workflow);
+          if (patch.workflow.to.id !== issue.workflowId) {
+            const refusal =
+              caller.kind === "workflow"
+                ? "An agent a workflow started cannot change the workflow of an issue."
+                : getWorkflowEngine()?.liveRun(issue.key)
+                  ? `An agent is working on ${issue.key}. It has to stop before the workflow is changed.`
+                  : undefined;
+            if (refusal) return { content: [{ type: "text", text: JSON.stringify({ error: refusal }) }], isError: true };
+          }
+        }
 
         // The actor comes from the token, never from args (no field in the
         // schema could even carry one) — same discipline as create_issue.
@@ -2454,8 +2557,14 @@ async function handleToolCall(
         // patch (see its own comment in issue-storage.ts), so this skips an
         // unnecessary write rather than re-saving unchanged data.
         if (updated !== issue) saveIssue(updated);
+        // Its new workflow may have an agent for the status it is already in.
+        if (updated.workflowId !== issue.workflowId) getWorkflowEngine()?.kick();
         const reply = file
-          ? { before: issueSummary(issue), after: issueSummary(updated), descriptionFile: file }
+          ? {
+              before: issueSummary(issue, givenWorkflow(issue)),
+              after: issueSummary(updated, givenWorkflow(updated)),
+              descriptionFile: file,
+            }
           : { before: issue, after: updated };
         return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }

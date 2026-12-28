@@ -19,7 +19,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { ChevronRight, GripVertical, MessageSquarePlus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CopyIssueKey } from "@/components/issues/copy-issue-key";
-import { IssueFlowBadge, StatusStageTag } from "@/components/issues/issue-flow";
+import { IssueFlowBadge, IssueWorkflowTag, StatusStageTag } from "@/components/issues/issue-flow";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -118,8 +118,10 @@ export function IssueRow({ issue, projectName, onClick, handle, className, copya
       </div>
       <div className="flex-1 min-w-0">
         <div className="truncate text-sm font-medium">{issue.title}</div>
-        <div className="flex items-center gap-2 mt-0.5 text-xs text-muted-foreground">
+        {/* A workflow's name is as long as it was made, so its row may take a second line. */}
+        <div className={cn("flex items-center gap-x-2 gap-y-0.5 mt-0.5 text-xs text-muted-foreground", issue.workflowId && "flex-wrap")}>
           <IssueFlowBadge issueKey={issue.key} />
+          <IssueWorkflowTag issue={issue} className="text-xs" />
           {projectName && <span>{projectName}</span>}
           {priority !== "No priority" && <span>{priority}</span>}
           {issue.labels && issue.labels.length > 0 && <span className="truncate">{issue.labels.join(", ")}</span>}
@@ -178,6 +180,7 @@ function SortableIssueRow({
 function StatusGroup({
   group,
   project,
+  workflow,
   projectNames,
   onIssueClick,
   dragging,
@@ -189,6 +192,7 @@ function StatusGroup({
 }: {
   group: IssueStatusGroup;
   project?: Project;
+  workflow?: string;
   projectNames: Map<string, string>;
   onIssueClick: (issue: Issue) => void;
   dragging: boolean;
@@ -207,7 +211,7 @@ function StatusGroup({
       <span className={cn("h-2.5 w-2.5 shrink-0 rounded-full", statusColor(group.status, project))} />
       <h2 className="text-sm font-semibold">{group.status}</h2>
       <Badge variant="secondary">{group.issues.length}</Badge>
-      <StatusStageTag status={group.status} projectId={project?.id} />
+      <StatusStageTag status={group.status} projectId={project?.id} workflow={workflow} />
     </>
   );
 
@@ -306,6 +310,8 @@ export interface IssueListProps {
    *  dragged they appear as drop targets in a bar of their own. */
   statusGroups: IssueStatusGroup[];
   project?: Project;
+  /** The name of the one workflow the list is narrowed to. */
+  workflow?: string;
   projectNames: Map<string, string>;
   onIssueClick: (issue: Issue) => void;
   /** The neighbours the user saw around the drop. Resolved here, from the
@@ -334,6 +340,7 @@ export function IssueList({
   issues,
   statusGroups,
   project,
+  workflow,
   projectNames,
   onIssueClick,
   onDrop,
@@ -443,6 +450,7 @@ export function IssueList({
               key={group.status}
               group={group}
               project={project}
+              workflow={workflow}
               projectNames={projectNames}
               onIssueClick={onIssueClick}
               dragging={draggingId !== null}

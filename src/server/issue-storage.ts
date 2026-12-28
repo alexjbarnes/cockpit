@@ -537,7 +537,13 @@ export function saveIssue(issue: Issue): void {
   // Placed after writeJsonAtomic so a save that throws (unknown project, key
   // collision, a disk error) never emits for a change that was never persisted.
   if (previousStatus !== issue.status) {
-    emitIssueStatusChange({ key: issue.key, projectId: issue.projectId, from: previousStatus, to: issue.status });
+    emitIssueStatusChange({
+      key: issue.key,
+      projectId: issue.projectId,
+      ...(issue.workflowId ? { workflowId: issue.workflowId } : {}),
+      from: previousStatus,
+      to: issue.status,
+    });
   }
 }
 
@@ -639,7 +645,18 @@ export type IssueInput = {
   status?: string;
   priority?: 0 | 1 | 2 | 3 | 4;
   labels?: string[];
+  /** Which of the project's workflows it goes through. Omitted means the main
+   *  one. Resolved by the caller (issueWorkflow in workflow-storage), since
+   *  this module does not know a project's workflows. */
+  workflow?: IssueWorkflow;
 };
+
+/** One of a project's workflows, as an issue is given it: the id it is stored
+ *  by, absent for the main one, and the name the activity log says. */
+export interface IssueWorkflow {
+  id?: string;
+  name: string;
+}
 
 /**
  * Build a stored issue from caller input, allocating its key and seeding its
@@ -684,6 +701,7 @@ export function buildIssue(input: IssueInput, actor: IssueActor): Issue {
     title: input.title,
     description: input.description ?? "",
     status,
+    ...(input.workflow?.id ? { workflowId: input.workflow.id } : {}),
     priority: input.priority,
     labels: input.labels,
     createdAt: now,
@@ -694,7 +712,10 @@ export function buildIssue(input: IssueInput, actor: IssueActor): Issue {
   };
 }
 
-export type IssueUpdateInput = Partial<Pick<Issue, "title" | "description" | "status" | "priority" | "labels">>;
+export type IssueUpdateInput = Partial<Pick<Issue, "title" | "description" | "status" | "priority" | "labels">> & {
+  /** The workflow it is to go through from now on, and the one it is leaving. */
+  workflow?: { from: string; to: IssueWorkflow };
+};
 
 function sameLabels(a: string[] | undefined, b: string[] | undefined): boolean {
   if (a === b) return true;
@@ -703,7 +724,7 @@ function sameLabels(a: string[] | undefined, b: string[] | undefined): boolean {
 }
 
 /**
- * Apply a field-level patch (title/description/status/priority/labels) to an
+ * Apply a field-level patch (title/description/status/priority/labels/workflow) to an
  * issue, appending one activity entry per field that actually changed and
  * none at all when the patch is a no-op. Pure — does not persist; the caller
  * passes the result to saveIssue(). Storage never invents the actor: callers
@@ -772,6 +793,13 @@ export function applyIssueUpdate(
   if ("labels" in patch && !sameLabels(issue.labels, patch.labels)) {
     next.labels = patch.labels;
     record("labels", issue.labels, patch.labels);
+  }
+  if (patch.workflow && patch.workflow.to.id !== issue.workflowId) {
+    if (patch.workflow.to.id) next.workflowId = patch.workflow.to.id;
+    else delete next.workflowId;
+    // What held it was the work of the workflow it is leaving.
+    delete next.attention;
+    record("workflow", patch.workflow.from, patch.workflow.to.name);
   }
 
   if (activity.length === 0) return issue; // no-op patch: no activity noise
@@ -861,7 +889,13 @@ export function placeIssue(key: string, status: string, beforeKey?: string, afte
   // into another group is), which is the event the pipeline's onIssueStatus
   // trigger listens for — same as any other status change.
   if (moved.status !== status) {
-    emitIssueStatusChange({ key: moved.key, projectId: moved.projectId, from: moved.status, to: status });
+    emitIssueStatusChange({
+      key: moved.key,
+      projectId: moved.projectId,
+      ...(moved.workflowId ? { workflowId: moved.workflowId } : {}),
+      from: moved.status,
+      to: status,
+    });
   }
   // In the order they now sit, not the order they were read in: a caller
   // merging this into its list wants the sequence, and it costs nothing here.

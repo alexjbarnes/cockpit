@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/server/auth";
 import { deleteProject, getProject, loadIssues, type ProjectUpdateInput, saveProject } from "@/server/issue-storage";
 import { getWorkflowEngine } from "@/server/singleton";
-import { deleteWorkflow, prepareProjectUpdate } from "@/server/workflow-storage";
+import { deleteProjectWorkflows, prepareProjectUpdate } from "@/server/workflow-storage";
 
 function authenticate(req: NextRequest): boolean {
   const token = req.cookies.get("cockpit_session")?.value || req.headers.get("authorization")?.replace("Bearer ", "");
@@ -49,7 +49,7 @@ export function PUT(req: NextRequest, { params }: { params: Promise<{ id: string
         }
       }
       saveProject(updated);
-      // The old workflow's rules no longer apply to a project that changed source.
+      // The old main workflow's rules no longer apply to a project that changed it.
       if (existing.reusableWorkflowId !== updated.reusableWorkflowId) {
         getWorkflowEngine()?.forget(existing.id);
       }
@@ -71,13 +71,13 @@ export function DELETE(req: NextRequest, { params }: { params: Promise<{ id: str
   }
 
   return params.then(({ id }) => {
-    // Its workflow goes with it: runs are stopped while the engine can still tell whose they are.
-    getWorkflowEngine()?.forget(id);
+    // Its workflows go with it: runs are stopped while the engine can still tell whose they are.
+    getWorkflowEngine()?.forget(id, "all");
     const deleted = deleteProject(id);
     if (!deleted) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
-    deleteWorkflow(id);
+    deleteProjectWorkflows(id);
     return NextResponse.json({ ok: true });
   });
 }

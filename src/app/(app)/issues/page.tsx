@@ -13,6 +13,7 @@ import { IssuesWorkflowsSwitch } from "@/components/nav/place-switch";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Segmented } from "@/components/ui/segmented";
+import { useProjectWorkflows } from "@/hooks/use-project-workflows";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 import { useSettings } from "@/hooks/use-settings";
 import type { IssuePlacement, IssueProjectGroup, QuickFilter } from "@/lib/issue-display";
@@ -32,9 +33,13 @@ import {
 import { mergeIssueChanges, sendIssuePlacement } from "@/lib/issue-drag";
 import { createStaleGuard } from "@/lib/stale-guard";
 import { cn } from "@/lib/utils";
-import type { Issue, IssueStatus, Project, Workflow } from "@/types";
+import { statusesFor, workflowChoices } from "@/lib/workflow-display";
+import type { Issue, IssueStatus, Project } from "@/types";
 
 type IssueView = "status" | "project" | "board";
+
+/** The workflow filter's value for a project's main workflow, which has no id. */
+const MAIN_WORKFLOW = "main";
 
 const SELECT_CLASS = "rounded-md border bg-background px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
 // This was a fourth hand-written copy of the nine status strings until now —
@@ -181,13 +186,13 @@ export default function IssuesPage() {
 
   const [issues, setIssues] = useState<Issue[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [fetching, setFetching] = useState(true);
   const [projectFilter, setProjectFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<IssueStatus | "">("");
   const [newOpen, setNewOpen] = useState(false);
   const [view, setView] = useState<IssueView>("status");
   const [boardOrder, setBoardOrder] = useState<"custom" | "workflow">("custom");
-  const [boardWorkflow, setBoardWorkflow] = useState<{ projectId: string; workflow: Workflow } | null>(null);
+  const [workflowFilter, setWorkflowFilter] = useState("");
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
   const [filtersHydrated, setFiltersHydrated] = useState(false);
   const [moveError, setMoveError] = useState<string | null>(null);
@@ -201,6 +206,7 @@ export default function IssuesPage() {
       if (raw) {
         const saved = JSON.parse(raw);
         if (typeof saved.projectFilter === "string") setProjectFilter(saved.projectFilter);
+        if (typeof saved.workflowFilter === "string") setWorkflowFilter(saved.workflowFilter);
         if (
           saved.statusFilter === "" ||
           (typeof saved.statusFilter === "string" && (ISSUE_STATUSES as readonly string[]).includes(saved.statusFilter))
@@ -218,9 +224,9 @@ export default function IssuesPage() {
   useEffect(() => {
     if (!filtersHydrated) return;
     try {
-      localStorage.setItem(FILTERS_KEY, JSON.stringify({ projectFilter, statusFilter, quickFilter }));
+      localStorage.setItem(FILTERS_KEY, JSON.stringify({ projectFilter, workflowFilter, statusFilter, quickFilter }));
     } catch {}
-  }, [projectFilter, statusFilter, quickFilter, filtersHydrated]);
+  }, [projectFilter, workflowFilter, statusFilter, quickFilter, filtersHydrated]);
 
   // Experimental and off by default (see defaults.ts's issuesEnabled) — a
   // stale bookmark or typed URL must not land on a working page. Gated on
@@ -280,7 +286,7 @@ export default function IssuesPage() {
     ]);
     setIssues(issuesData.issues || []);
     setProjects(projectsData.projects || []);
-    setLoading(false);
+    setFetching(false);
   }, []);
 
   useEffect(() => {
@@ -289,16 +295,35 @@ export default function IssuesPage() {
 
   const projectNames = useMemo(() => new Map(projects.map((p) => [p.id, p.name])), [projects]);
 
+  // The board's columns are a single project's statuses; with All Projects it
+  // falls back to the built-in lifecycle (selectedProject undefined).
+  const selectedProject = useMemo(() => projects.find((p) => p.id === projectFilter), [projects, projectFilter]);
+
+  // Which of the project's workflows the page is narrowed to: undefined for all
+  // of them, null for its main one. A remembered choice the project does not
+  // have, one of another project or one since removed, is all of them.
+  const workflows = useProjectWorkflows(settings.workflowsEnabled);
+  const projectWorkflows = useMemo(() => workflows?.get(projectFilter) ?? [], [workflows, projectFilter]);
+  const choices = useMemo(() => workflowChoices(projectWorkflows), [projectWorkflows]);
+  const picked = choices.length > 1 ? choices.find((choice) => (choice.id ?? MAIN_WORKFLOW) === workflowFilter) : undefined;
+  const pickedWorkflow = picked?.id;
+  // Until they are here a remembered choice cannot be read, and showing every
+  // issue first would be the jump the saved filters are waited for to avoid.
+  const awaitingWorkflows = workflowFilter !== "" && workflows === null;
+  const loading = fetching || awaitingWorkflows;
+
   // The status dropdown only renders (and only applies) in the status view —
   // the project view replaces it with the quick filter pills, so its stale
   // value must not silently narrow the project view once the user switches.
   const filtered = useMemo(() => {
+    if (awaitingWorkflows) return [];
     const byDropdowns = filterIssues(issues, {
       projectId: projectFilter || undefined,
+      workflowId: pickedWorkflow,
       status: view === "status" ? statusFilter || undefined : undefined,
     });
     return filterByQuickFilter(byDropdowns, quickFilter, projects);
-  }, [issues, projects, projectFilter, statusFilter, quickFilter, view]);
+  }, [issues, projects, projectFilter, pickedWorkflow, awaitingWorkflows, statusFilter, quickFilter, view]);
 
   // The board reports an index in the column the user saw. Resolve it against
   // the filtered issues, the same list the column was drawn from; the page's
@@ -313,35 +338,19 @@ export default function IssuesPage() {
     [applyPlacement, filtered],
   );
 
-  // The board's columns are a single project's statuses; with All Projects it
-  // falls back to the built-in lifecycle (selectedProject undefined).
-  const selectedProject = useMemo(() => projects.find((p) => p.id === projectFilter), [projects, projectFilter]);
-
-  // Workflow view needs the workflow's own step order, which the issues route
-  // does not carry. Read it for the selected project while the board is shown.
-  useEffect(() => {
-    if (view !== "board" || !selectedProject || !settings.workflowsEnabled) {
-      setBoardWorkflow(null);
-      return;
-    }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await fetch(`/api/projects/${selectedProject.id}/workflow`);
-        if (!res.ok) return;
-        const body = (await res.json()) as { workflow: Workflow | null };
-        if (!cancelled && body.workflow) setBoardWorkflow({ projectId: selectedProject.id, workflow: body.workflow });
-      } catch {
-        // The board falls back to the project's own order.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [view, selectedProject, settings.workflowsEnabled]);
-
-  const workflowForBoard = selectedProject && boardWorkflow?.projectId === selectedProject.id ? boardWorkflow.workflow : null;
+  // Workflow order is the picked workflow's own, or the main one's while the
+  // board shows them all.
+  const workflowForBoard = projectWorkflows.find((w) => w.id === (pickedWorkflow ?? null))?.workflow ?? null;
   const canOrderByWorkflow = !!workflowForBoard && Object.keys(workflowForBoard.statuses).length > 0;
+
+  // Narrowed to one workflow, a status where only the others do something is
+  // left out, unless an issue is sitting in it.
+  const hiddenStatuses = useMemo(() => {
+    if (pickedWorkflow === undefined) return undefined;
+    const names = resolveProjectStatuses(selectedProject).map((s) => s.name);
+    const kept = new Set([...statusesFor(names, projectWorkflows, pickedWorkflow), ...filtered.map((issue) => issue.status)]);
+    return new Set(names.filter((name) => !kept.has(name)));
+  }, [pickedWorkflow, selectedProject, projectWorkflows, filtered]);
 
   // Empty statuses are in the list so a drag can drop into one; the list itself
   // renders them only while a drag is in flight. A selected project supplies
@@ -350,9 +359,15 @@ export default function IssuesPage() {
     () =>
       groupIssuesByStatus(filtered, {
         includeEmpty: true,
-        ...(selectedProject ? { statuses: resolveProjectStatuses(selectedProject).map((s) => s.name) } : {}),
+        ...(selectedProject
+          ? {
+              statuses: resolveProjectStatuses(selectedProject)
+                .map((s) => s.name)
+                .filter((name) => !hiddenStatuses?.has(name)),
+            }
+          : {}),
       }),
-    [filtered, selectedProject],
+    [filtered, selectedProject, hiddenStatuses],
   );
   const projectGroups = useMemo(() => groupIssuesByProject(filtered, projects), [filtered, projects]);
 
@@ -403,7 +418,10 @@ export default function IssuesPage() {
         <div className="flex items-center gap-2 flex-wrap">
           <select
             value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
+            onChange={(e) => {
+              setProjectFilter(e.target.value);
+              setWorkflowFilter("");
+            }}
             className={SELECT_CLASS}
             data-testid="issues-project-filter"
           >
@@ -414,6 +432,22 @@ export default function IssuesPage() {
               </option>
             ))}
           </select>
+          {choices.length > 1 && (
+            <select
+              value={picked ? workflowFilter : ""}
+              onChange={(e) => setWorkflowFilter(e.target.value)}
+              className={SELECT_CLASS}
+              aria-label="Workflow"
+              data-testid="issues-workflow-filter"
+            >
+              <option value="">All Workflows</option>
+              {choices.map((choice) => (
+                <option key={choice.id ?? MAIN_WORKFLOW} value={choice.id ?? MAIN_WORKFLOW}>
+                  {choice.name}
+                </option>
+              ))}
+            </select>
+          )}
           {view === "board" && canOrderByWorkflow && (
             <Segmented
               label="Board order"
@@ -440,6 +474,7 @@ export default function IssuesPage() {
               type="button"
               onClick={() => {
                 setProjectFilter("");
+                setWorkflowFilter("");
                 setStatusFilter("");
               }}
               className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
@@ -475,6 +510,8 @@ export default function IssuesPage() {
             issues={filtered}
             project={selectedProject}
             workflow={workflowForBoard}
+            narrowedTo={picked?.name}
+            hiddenStatuses={hiddenStatuses}
             order={boardOrder}
             projectNames={projectNames}
             showProject={!projectFilter}
@@ -486,6 +523,7 @@ export default function IssuesPage() {
             issues={filtered}
             statusGroups={statusGroups}
             project={selectedProject}
+            workflow={picked?.name}
             projectNames={projectNames}
             onIssueClick={(issue) => router.push(`/issues/${encodeURIComponent(issue.key)}`)}
             onDrop={applyPlacement}
@@ -513,7 +551,9 @@ export default function IssuesPage() {
           open={newOpen}
           onOpenChange={setNewOpen}
           projects={projects}
+          workflows={workflows}
           defaultProjectId={projectFilter}
+          defaultWorkflowId={pickedWorkflow ?? ""}
           onCreated={(issue) => {
             setIssues((prev) => [...prev, issue]);
             router.push(`/issues/${encodeURIComponent(issue.key)}`);

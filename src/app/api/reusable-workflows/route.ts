@@ -1,8 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/server/auth";
-import { loadProjects } from "@/server/issue-storage";
 import { getWorkflowEngine } from "@/server/singleton";
-import { loadReusableWorkflows, type ReusableWorkflowInput, setReusableWorkflow } from "@/server/workflow-storage";
+import { loadReusableWorkflows, projectsUsing, type ReusableWorkflowInput, setReusableWorkflow } from "@/server/workflow-storage";
 import { reusableWorkflowView } from "@/server/workflow-view";
 
 function authenticate(req: NextRequest): boolean {
@@ -13,7 +12,6 @@ function authenticate(req: NextRequest): boolean {
 /** Every reusable workflow and the projects that select it. */
 export function GET(req: NextRequest) {
   if (!authenticate(req)) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  const projects = loadProjects();
   return NextResponse.json({
     reusable: loadReusableWorkflows().map((workflow) => ({
       id: workflow.id,
@@ -21,7 +19,7 @@ export function GET(req: NextRequest) {
       enabled: workflow.enabled,
       maxParallel: workflow.maxParallel,
       statuses: workflow.statuses,
-      usedBy: projects.filter((p) => p.reusableWorkflowId === workflow.id).map((p) => ({ id: p.id, name: p.name, prefix: p.prefix })),
+      usedBy: projectsUsing(workflow.id).map((p) => ({ id: p.id, name: p.name, prefix: p.prefix })),
     })),
   });
 }

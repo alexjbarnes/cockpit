@@ -1,7 +1,77 @@
 // How a workflow and an issue's place in it read on screen: pure helpers the
 // issue page, the lists and the workflow settings share.
 
-import type { WorkflowAgentRule, WorkflowRun, WorkflowStatusRule } from "@/types";
+import type { Workflow, WorkflowAgentRule, WorkflowRun, WorkflowStatusRule } from "@/types";
+
+/** Where one of a project's workflows comes from: its own, a reusable one, a
+ *  reusable one that is gone, or nowhere when the project has none. */
+export type WorkflowSource =
+  { kind: "own" } | { kind: "reusable"; id: string; name: string } | { kind: "missing"; id: string } | { kind: "none" };
+
+/** One of a project's workflows as a list shows it. */
+export interface ListedWorkflow {
+  /** What an issue names it by, or null for the main one. */
+  id: string | null;
+  name: string;
+  workflow: Workflow | null;
+  source: WorkflowSource;
+}
+
+/** A project as /api/workflows lists it, with its workflows, the main one first. */
+export interface ListedProject {
+  id: string;
+  name: string;
+  prefix: string;
+  repoPath: string | null;
+  workflows: ListedWorkflow[];
+}
+
+/** What stands where a project's main workflow would be, when it has none. */
+export const NO_WORKFLOW_NAME = "No workflow";
+
+/**
+ * What an issue can be given: the project's main workflow and the ones beside
+ * it. A project with none as its main one still has the choice of leaving an
+ * issue without.
+ */
+export function workflowChoices(workflows: readonly Pick<ListedWorkflow, "id" | "name">[]): { id: string | null; name: string }[] {
+  const main = workflows.find((w) => w.id === null);
+  return [
+    { id: null, name: main?.name ?? NO_WORKFLOW_NAME },
+    ...workflows.filter((w) => w.id !== null).map(({ id, name }) => ({ id, name })),
+  ];
+}
+
+/** The statuses worth offering an issue that goes through the workflow `id`:
+ *  the project's, less those where only its other workflows do something. */
+export function statusesFor(order: readonly string[], workflows: readonly ListedWorkflow[], id: string | null): string[] {
+  const usedBy = (list: readonly ListedWorkflow[]) => new Set(list.flatMap((w) => Object.keys(w.workflow?.statuses ?? {})));
+  const own = usedBy(workflows.filter((w) => w.id === id));
+  const theirs = usedBy(workflows.filter((w) => w.id !== id));
+  return order.filter((status) => own.has(status) || !theirs.has(status));
+}
+
+/**
+ * The workflows a blank one can start as a copy of: every one with something
+ * in it but the one being written. One beside it in its project comes first and
+ * goes by its name; another project's goes by the project's, with its own too
+ * when that project has several.
+ */
+export function copyChoices(
+  projects: readonly ListedProject[],
+  here?: { projectId: string; workflowId: string | null },
+): { key: string; label: string; statuses: Rules }[] {
+  const beside = projects.filter((p) => p.id === here?.projectId);
+  const elsewhere = projects.filter((p) => p.id !== here?.projectId);
+  return [...beside, ...elsewhere].flatMap((p) =>
+    p.workflows.flatMap(({ id, name, workflow }) => {
+      const mine = p.id === here?.projectId;
+      if (!workflow || Object.keys(workflow.statuses).length === 0 || (mine && id === here.workflowId)) return [];
+      const label = mine ? `${name} (this project)` : p.workflows.length > 1 ? `${p.name}: ${name}` : p.name;
+      return [{ key: `${p.id}/${id ?? ""}`, label, statuses: workflow.statuses }];
+    }),
+  );
+}
 
 /** What the workflow is doing with an issue right now, in the order a person cares. */
 export type FlowState = "attention" | "yours" | "running" | "queued";
@@ -24,12 +94,16 @@ export interface IssueFlow {
 /** What happens at one of a project's statuses. */
 export interface StatusInfo {
   status: string;
+  /** What the workflow it is so in is called. */
+  workflow?: string;
   kind: "agent" | "human";
   /** The skill run here. */
   skill?: string;
   /** The skill is not in the project's repo, so nothing starts. */
   missing?: boolean;
   review?: "plan";
+  /** The skill each of the project's workflows runs here, when they differ. */
+  skills?: { workflow: string; skill: string }[];
 }
 
 interface ActivityRow {
@@ -50,30 +124,37 @@ export interface WorkflowActivityView {
   waiting: ActivityRow[];
   attention: (ActivityRow & { reason: string; at: number })[];
   statuses?: Record<string, StatusInfo[]>;
+  /** Per project: the workflows an issue can be given instead of the main one. */
+  others?: Record<string, { id: string; name: string }[]>;
   blocked?: { projectId: string; status: string; skill: string }[];
 }
 
 /**
- * What happens at a status, for a list's section heading. With a project it
- * is that project's. Across all projects it is given only when every workflow
- * that uses the status agrees on it, since the heading is shared and a wrong
- * label is worse than none.
+ * What happens at a status, for a list's section heading. With a project it is
+ * that project's: when its workflows run different skills there, that an agent
+ * works and which skill is whose, or just the one of the workflow named.
+ * Across all projects it is given only when every workflow that uses the
+ * status agrees on it, since the heading is shared and a wrong label is worse
+ * than none.
  */
 export function infoForStatus(
   statuses: Record<string, StatusInfo[]> | undefined,
   status: string,
   projectId?: string,
+  workflow?: string,
 ): StatusInfo | undefined {
-  if (!statuses) return undefined;
-  if (projectId) return statuses[projectId]?.find((s) => s.status === status);
-  let found: StatusInfo | undefined;
-  for (const list of Object.values(statuses)) {
-    const mine = list.find((s) => s.status === status);
-    if (!mine) continue;
-    if (found && (found.kind !== mine.kind || found.skill !== mine.skill)) return undefined;
-    found = mine;
-  }
-  return found;
+  const lists = projectId ? [statuses?.[projectId] ?? []] : Object.values(statuses ?? {});
+  const all = lists.flat().filter((s) => s.status === status && (workflow === undefined || s.workflow === workflow));
+  const [first] = all;
+  if (!first || all.some((s) => s.kind !== first.kind)) return undefined;
+  if (all.every((s) => s.skill === first.skill)) return first;
+  if (!projectId) return undefined;
+  return {
+    status,
+    kind: first.kind,
+    ...(all.some((s) => s.missing) ? { missing: true } : {}),
+    skills: all.map((s) => ({ workflow: s.workflow ?? "", skill: s.skill ?? "" })),
+  };
 }
 
 /** The few words a status's heading carries: what runs here, or whose it is. */
@@ -85,6 +166,10 @@ export function statusTag(info: StatusInfo): string {
 /** The same, said in full for a tooltip. */
 export function statusTagTitle(info: StatusInfo): string {
   if (info.kind === "human") return info.review === "plan" ? "Issues here wait for you to review the plan" : "Issues here wait for you";
+  if (info.skills) {
+    const each = info.skills.map((s) => `"${s.skill}" for ${s.workflow}`).join(", ");
+    return `An agent runs a skill on issues here, by their workflow: ${each}${info.missing ? ". One of them is not in the repo, so it does not start" : ""}`;
+  }
   const missing = info.missing ? `, but there is no "${info.skill}" skill in the repo, so nothing starts` : "";
   return `An agent runs the "${info.skill}" skill on issues here${missing}`;
 }
@@ -169,31 +254,40 @@ export interface TrackStop {
   review?: "plan";
 }
 
+/** Where a step sends an issue when nothing goes wrong: the first outcome it lists. */
+function firstOutcome(rule: WorkflowStatusRule | undefined): string | undefined {
+  if (!rule) return undefined;
+  return rule.kind === "agent" ? rule.next.find(Boolean) : rule.next.find((c) => c.status)?.status;
+}
+
 /**
- * The order a workflow's own steps run in: from the first step it lists,
- * following each step's primary outcome, then any step the walk did not reach.
- * A send-back is a later choice, so a cycle does not set the order.
+ * The order an issue goes through a workflow's own steps in. That is the
+ * board's order, except that a step comes after the one that leads to it: a
+ * board shared by several workflows cannot be in the order of them all, and a
+ * status added to it goes last wherever it belongs. Where steps lead round to
+ * each other, a send-back listed first, the board's order says which is the
+ * way forward.
  */
-export function workflowStepOrder(rules: Rules): string[] {
-  const steps = Object.keys(rules);
-  if (steps.length === 0) return [];
-  const primary = (rule: WorkflowStatusRule): string | undefined =>
-    rule.kind === "agent" ? rule.next.find(Boolean) : rule.next.find((c) => c.status)?.status;
-  const order: string[] = [];
-  const seen = new Set<string>();
-  const walk = (start: string) => {
-    let status: string | undefined = start;
-    while (status && !seen.has(status)) {
-      const rule = Object.hasOwn(rules, status) ? rules[status] : undefined;
-      if (!rule) break;
-      seen.add(status);
-      order.push(status);
-      status = primary(rule);
+export function workflowStepOrder(rules: Rules, board: readonly string[] = []): string[] {
+  const steps = statusRows(rules, board).flatMap(({ status, rule }) => (rule ? [status] : []));
+  const rank = new Map(steps.map((status, i) => [status, i]));
+  const leadsTo = (from: string, to: string): boolean => {
+    const seen = new Set<string>();
+    for (let at: string | undefined = from; at && !seen.has(at); at = firstOutcome(ruleOf(rules, at))) {
+      if (at === to) return true;
+      seen.add(at);
     }
+    return false;
   };
-  walk(steps[0]);
-  for (const status of steps) walk(status);
-  return order;
+  const goesBack = (from: string, to: string) => (rank.get(to) ?? 0) <= (rank.get(from) ?? 0) && leadsTo(to, from);
+  const order = new Set<string>();
+  const place = (status: string) => {
+    if (order.has(status)) return;
+    for (const from of steps) if (firstOutcome(rules[from]) === status && !goesBack(from, status)) place(from);
+    order.add(status);
+  };
+  for (const status of steps) place(status);
+  return [...order];
 }
 
 /**
@@ -203,7 +297,10 @@ export function workflowStepOrder(rules: Rules): string[] {
  * or anything else it does not run.
  */
 export function orderByWorkflow<T extends { name: string }>(columns: T[], rules: Rules): T[] {
-  const steps = workflowStepOrder(rules);
+  const steps = workflowStepOrder(
+    rules,
+    columns.map((column) => column.name),
+  );
   if (steps.length === 0) return columns;
   const stepSet = new Set(steps);
   const first = columns.findIndex((column) => stepSet.has(column.name));
@@ -215,14 +312,14 @@ export function orderByWorkflow<T extends { name: string }>(columns: T[], rules:
   return [...before, ...block, ...after];
 }
 
-/** The stops an issue's progress is drawn through, in board order. */
-export function trackStops(rules: Rules, order: readonly string[]): TrackStop[] {
-  const stops: TrackStop[] = [];
-  for (const { status, rule } of statusRows(rules, order)) {
-    if (rule?.kind === "agent") stops.push({ status, kind: "agent", skill: rule.skill });
-    else if (rule?.kind === "human") stops.push({ status, kind: "human", ...(rule.review ? { review: rule.review } : {}) });
-  }
-  return stops;
+/** The stops an issue's progress is drawn through, in the order it comes to them. */
+export function trackStops(rules: Rules, board: readonly string[]): TrackStop[] {
+  return workflowStepOrder(rules, board).map((status) => {
+    const rule = rules[status];
+    return rule.kind === "agent"
+      ? { status, kind: "agent", skill: rule.skill }
+      : { status, kind: "human", ...(rule.review ? { review: rule.review } : {}) };
+  });
 }
 
 /** The stop an issue in `status` is at: -1 when it is at none. */

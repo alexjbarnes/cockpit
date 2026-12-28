@@ -7,6 +7,7 @@ import { useShell } from "@/components/app-shell";
 import { IssueList } from "@/components/issues/issue-list";
 import { NewIssueDialog } from "@/components/issues/new-issue-dialog";
 import { Button } from "@/components/ui/button";
+import { useProjectWorkflows } from "@/hooks/use-project-workflows";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 import { useSettings } from "@/hooks/use-settings";
 import { groupIssuesByStatus, type IssuePlacement, placeOptimistically, projectForCwd, resolveProjectStatuses } from "@/lib/issue-display";
@@ -262,6 +263,7 @@ export function SessionIssuesButton() {
     },
     [router],
   );
+  const workflows = useProjectWorkflows(shown && settings.workflowsEnabled);
   const selected = projects.find((p) => p.id === projectId);
   const visible = useMemo(() => (projectId ? issues.filter((issue) => issue.projectId === projectId) : issues), [issues, projectId]);
   const groups = useMemo(
@@ -399,6 +401,7 @@ export function SessionIssuesButton() {
             open={newOpen}
             onOpenChange={setNewOpen}
             projects={projects}
+            workflows={workflows}
             defaultProjectId={projectId || matched?.id || ""}
             onCreated={(issue) => {
               setIssues((prev) => [...prev, issue]);

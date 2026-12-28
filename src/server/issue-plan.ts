@@ -21,7 +21,7 @@ import type { Issue, IssueActivity, IssueActor } from "@/types";
 import { embedImages } from "./issue-images";
 import { addIssueComment, allowedStatusesFor, applyIssueUpdate, getIssue, getProject, saveIssue } from "./issue-storage";
 import { latestVersion, readPlanRecord, recordPlanReview, recordPlanVersion, savePlanDraft } from "./plan-review-storage";
-import { workflowForProject } from "./workflow-storage";
+import { workflowForIssue } from "./workflow-storage";
 
 /** A request the caller got wrong, with the HTTP status that says how. */
 export class IssuePlanError extends Error {
@@ -41,6 +41,9 @@ export interface IssuePlan {
   reviewable: number | null;
   /** Where each decision sends the issue. */
   targets: PlanGateTargets;
+  /** False for an issue given a workflow in which nobody reviews a plan, so
+   *  there is none on its way. */
+  expected: boolean;
 }
 
 export interface PlanGateTargets {
@@ -53,14 +56,14 @@ export interface PlanGateTargets {
 const BUILT_IN_TARGETS: PlanGateTargets = { approve: "Implementation Ready", sendBack: "Refine Ready" };
 
 /**
- * Where a review of this issue's plan sends it. A project with a workflow
+ * Where a review of this issue's plan sends it. An issue with a workflow
  * answers from the status where the plan is reviewed: its choices marked as
  * the approval and the send-back. Without one it is the built-in lifecycle's
  * answer: an approved plan is ready to implement, and one sent back is ready
  * to be planned again.
  */
 export function planGateTargets(issue: Issue): PlanGateTargets {
-  const workflow = workflowForProject(getProject(issue.projectId));
+  const workflow = workflowForIssue(issue);
   const gate = Object.values(workflow?.statuses ?? {}).find((r) => r.kind === "human" && r.review === "plan");
   if (gate?.kind !== "human") return BUILT_IN_TARGETS;
   const approve = gate.next.find((c) => c.role === "approve");
@@ -86,11 +89,13 @@ export function readIssuePlan(key: string): IssuePlan {
   const issue = requireIssue(key);
   const record = readPlanRecord(subjectOf(issue));
   const newest = latestVersion(record);
+  const given = issue.workflowId ? workflowForIssue(issue) : undefined;
   return {
     versions: record.versions,
     draft: record.draft ?? null,
     reviewable: newest && !newest.review ? newest.n : null,
     targets: planGateTargets(issue),
+    expected: !given || Object.values(given.statuses).some((rule) => rule.kind === "human" && rule.review === "plan"),
   };
 }
 

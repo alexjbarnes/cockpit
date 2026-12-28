@@ -32,13 +32,14 @@ import {
   type AgentWork,
   agentWork,
   loadUnfinishedRuns,
+  projectWorkflows,
   resetWorkRuns,
   ruleAt,
   runsOf,
   saveWorkflowRun,
   workAt,
-  workflowForProject,
-  workflowForProjectId,
+  workflowForIssue,
+  workflowPicker,
   workRunCount,
 } from "./workflow-storage";
 import { trustDirectory } from "./workspace-trust";
@@ -59,6 +60,8 @@ const DEFAULT_RUN_RETRIES = 1;
 interface Live {
   issueKey: string;
   projectId: string;
+  /** The workflow the issue is going through. The project's main one has none. */
+  workflowId?: string;
   work: AgentWork;
   runId: string;
   record?: WorkflowRun;
@@ -92,6 +95,8 @@ export interface WorkflowActivityRow {
 /** What happens at one of a project's statuses, for the board to say. */
 export interface WorkflowStatusInfo {
   status: string;
+  /** What the workflow it is so in is called. */
+  workflow: string;
   kind: "agent" | "human";
   /** The skill run here. */
   skill?: string;
@@ -109,8 +114,10 @@ export interface WorkflowActivity {
   queued: WorkflowActivityRow[];
   /** At a status that is a person's: nothing moves until they act. */
   waiting: WorkflowActivityRow[];
-  /** Per project: what each status with a rule is. */
+  /** Per project: what each status with a rule is, in each of its workflows. */
   statuses: Record<string, WorkflowStatusInfo[]>;
+  /** Per project: the workflows an issue can be given instead of the main one. */
+  others: Record<string, { id: string; name: string }[]>;
   /** Statuses whose agent cannot start because its skill is missing. */
   blocked: { projectId: string; status: string; skill: string }[];
   attention: (WorkflowActivityRow & { reason: string; at: number })[];
@@ -165,6 +172,8 @@ export interface RunPlace {
   port?: number;
   /** Set when `cwd` is the issue's own worktree. */
   workspace?: IssueWorkspace;
+  /** What the issue's workflow is called, when it is not the project's main one. */
+  workflow?: string;
 }
 
 function placeLines(place: RunPlace): string[] {
@@ -204,6 +213,7 @@ export function buildRunPrompt(issue: Issue, project: Project, work: AgentWork, 
     "",
     `Issue: ${issue.key} ${issue.title}`,
     `Project: ${project.name}`,
+    ...(place.workflow ? [`Workflow: ${place.workflow}`] : []),
     ...placeLines(place),
     "",
     `What to do: run the "${skill}" skill on ${issue.key}, with the Skill tool (skill: "${skill}"), and follow it.`,
@@ -323,28 +333,35 @@ export class WorkflowEngine {
     const out: Candidate[] = [];
     for (const project of loadProjects()) {
       if (project.archived) continue;
-      const workflow = workflowForProject(project);
-      if (!workflow?.enabled) continue;
-      const { ready } = this.workOf(project, workflow);
-      if (ready.length === 0) continue;
+      const workflows = projectWorkflows(project);
+      const ready = new Map<Workflow, AgentWork[]>();
+      for (const { workflow } of workflows) {
+        if (workflow?.enabled) ready.set(workflow, this.workOf(project, workflow).ready);
+      }
+      if (ready.size === 0) continue;
+      const workflowOf = workflowPicker(workflows);
       for (const issue of loadIssues(project.id)) {
         if (issue.attention || this.live.has(issue.key.toUpperCase()) || hasOpenQuestions(issue)) continue;
-        const work = ready.find((w) => w.workStatus === issue.status);
+        const workflow = workflowOf(issue);
+        const work = workflow && ready.get(workflow)?.find((w) => w.workStatus === issue.status);
         if (work) out.push({ project, workflow, work, issue });
       }
     }
     return out.sort((a, b) => byUrgency(a.issue, b.issue));
   }
 
+  /** Whether the limits let another run start. The workflow's counts its own
+   *  issues. A status's is for work that must not overlap, such as merging, so
+   *  it counts that skill running there in any of the project's workflows. */
   private hasRoom(c: Candidate): boolean {
-    let inProject = 0;
+    let inWorkflow = 0;
     let inWork = 0;
     for (const run of this.live.values()) {
       if (run.projectId !== c.project.id) continue;
-      inProject++;
-      if (run.work.workStatus === c.work.workStatus) inWork++;
+      if (run.workflowId === c.workflow.id) inWorkflow++;
+      if (run.work.workStatus === c.work.workStatus && run.work.rule.skill === c.work.rule.skill) inWork++;
     }
-    return inProject < c.workflow.maxParallel && inWork < (c.work.rule.maxParallel ?? Number.MAX_SAFE_INTEGER);
+    return inWorkflow < c.workflow.maxParallel && inWork < (c.work.rule.maxParallel ?? Number.MAX_SAFE_INTEGER);
   }
 
   /** Live runs: the ones that count against the global limit. */
@@ -378,10 +395,10 @@ export class WorkflowEngine {
     return { kind: "workflow", workStatus: live.work.workStatus, skill: live.work.rule.skill, runId: live.runId, sessionId };
   }
 
-  /** The work as the stored workflow has it now, when it is still the same
-   *  work: an agent in that status running that skill. */
-  private current(projectId: string, work: AgentWork): AgentWork | undefined {
-    const workflow = workflowForProjectId(projectId);
+  /** The work as the issue's stored workflow has it now, when it is still the
+   *  same work: an agent in that status running that skill. */
+  private current(issue: Issue, work: AgentWork): AgentWork | undefined {
+    const workflow = workflowForIssue(issue);
     if (!workflow) return undefined;
     return agentWork(workflow).find((w) => w.workStatus === work.workStatus && w.rule.skill === work.rule.skill);
   }
@@ -421,9 +438,9 @@ export class WorkflowEngine {
   }
 
   private startRun(c: Candidate): void {
-    const { project, work } = c;
+    const { project, workflow, work } = c;
     const issue = getIssue(c.issue.key);
-    if (!issue || issue.status !== work.workStatus || issue.attention) return;
+    if (!issue || issue.status !== work.workStatus || issue.workflowId !== c.issue.workflowId || issue.attention) return;
     const key = issue.key.toUpperCase();
     if (this.live.has(key)) return;
 
@@ -452,7 +469,7 @@ export class WorkflowEngine {
     }
 
     const runId = uuidv4();
-    const live: Live = { issueKey: issue.key, projectId: project.id, work, runId, nudged: false };
+    const live: Live = { issueKey: issue.key, projectId: project.id, workflowId: workflow.id, work, runId, nudged: false };
     // Held before the session exists, so nothing else can claim the issue
     // while it is being started.
     this.live.set(key, live);
@@ -470,7 +487,7 @@ export class WorkflowEngine {
         const fresh = getIssue(issue.key);
         // The workflow may have been changed in that time too. The run is
         // judged by the stored rule, so it starts from it or not at all.
-        const now = this.current(project.id, work);
+        const now = fresh && this.current(fresh, work);
         if (!fresh || !now || fresh.status !== now.workStatus || fresh.attention) {
           this.release(key);
           return;
@@ -538,7 +555,12 @@ export class WorkflowEngine {
     try {
       trustDirectory(cwd);
       const port = reserveRunPort(runId);
-      const place = { cwd, port, workspace: issue.workspace?.path === cwd ? issue.workspace : undefined };
+      const place: RunPlace = {
+        cwd,
+        port,
+        workspace: issue.workspace?.path === cwd ? issue.workspace : undefined,
+        workflow: issue.workflowId ? workflowForIssue(issue)?.name : undefined,
+      };
       startAgentRun<WorkflowRun>(this.sessionManager, {
         log: { prefix: "workflow", fields: { issueKey: issue.key, workStatus: work.workStatus, runId } },
         cwd,
@@ -849,8 +871,7 @@ export class WorkflowEngine {
   private react(event: IssueStatusChangeEvent): void {
     const issue = getIssue(event.key);
     if (!issue) return;
-    const project = loadProjects().find((p) => p.id === issue.projectId);
-    const workflow = workflowForProject(project);
+    const workflow = workflowForIssue(issue);
     const mover = lastMover(issue);
     const live = this.live.get(issue.key.toUpperCase());
 
@@ -912,8 +933,7 @@ export class WorkflowEngine {
     const issue = getIssue(issueKey);
     if (!issue) throw new Error(`Issue not found: ${issueKey}`);
     if (hasOpenQuestions(issue)) throw new Error(`Answer the questions on ${issue.key} first`);
-    const project = loadProjects().find((p) => p.id === issue.projectId);
-    const workflow = workflowForProject(project);
+    const workflow = workflowForIssue(issue);
     const work = workflow ? workAt(workflow, issue.status) : undefined;
     if (!work) throw new Error(`${issue.key} is not at a status an agent works on`);
     if (this.live.has(issue.key.toUpperCase())) throw new Error(`A run is already working on ${issue.key}`);
@@ -937,8 +957,7 @@ export class WorkflowEngine {
       this.kick();
       return issue;
     }
-    const project = loadProjects().find((p) => p.id === issue.projectId);
-    const workflow = workflowForProject(project);
+    const workflow = workflowForIssue(issue);
     const work = workflow ? workAt(workflow, issue.attention.workStatus) : undefined;
     if (work) resetWorkRuns(issue.key, work.workStatus, work.rule.skill);
     const { attention: _cleared, ...rest } = issue;
@@ -948,13 +967,15 @@ export class WorkflowEngine {
     return rest;
   }
 
-  /** A project's workflow is gone: its runs stop, and nothing of its stays held. */
-  forget(projectId: string): void {
+  /** A project's workflow is gone: its runs stop, and nothing of its stays held.
+   *  The main one, unless `workflowId` names another, or `"all"` of them. */
+  forget(projectId: string, workflowId?: string): void {
+    const itsOwn = (id: string | undefined) => workflowId === "all" || id === workflowId;
     for (const live of [...this.live.values()]) {
-      if (live.projectId === projectId) this.stopLive(live, "Stopped: the project's workflow was removed.");
+      if (live.projectId === projectId && itsOwn(live.workflowId)) this.stopLive(live, "Stopped: the project's workflow was removed.");
     }
     for (const issue of loadIssues(projectId)) {
-      if (!issue.attention) continue;
+      if (!issue.attention || !itsOwn(issue.workflowId)) continue;
       const { attention: _cleared, ...rest } = issue;
       saveIssue(rest);
     }
@@ -971,7 +992,7 @@ export class WorkflowEngine {
   private recover(): void {
     for (const run of loadUnfinishedRuns()) {
       const issue = getIssue(run.issueKey);
-      const workflow = issue ? workflowForProjectId(issue.projectId) : undefined;
+      const workflow = issue ? workflowForIssue(issue) : undefined;
       const work =
         workflow && run.workStatus
           ? agentWork(workflow).find((w) => w.workStatus === run.workStatus && w.rule.skill === run.skill)
@@ -998,6 +1019,7 @@ export class WorkflowEngine {
         const live: Live = {
           issueKey: issue.key,
           projectId: issue.projectId,
+          workflowId: workflow?.id,
           work,
           runId: run.id,
           record: run,
@@ -1074,19 +1096,33 @@ export class WorkflowEngine {
     const attention: WorkflowActivity["attention"] = [];
     const waiting: WorkflowActivity["waiting"] = [];
     const statuses: WorkflowActivity["statuses"] = {};
+    const others: WorkflowActivity["others"] = {};
     const blocked: WorkflowActivity["blocked"] = [];
     if (on) {
       for (const project of loadProjects()) {
-        const workflow = workflowForProject(project);
-        if (!workflow || project.archived) continue;
-        const missing = new Set(this.workOf(project, workflow).blocked.map((w) => w.workStatus));
-        for (const status of missing)
-          blocked.push({ projectId: project.id, status, skill: (workflow.statuses[status] as WorkflowAgentRule).skill });
-        statuses[project.id] = Object.entries(workflow.statuses).map(([status, rule]): WorkflowStatusInfo => {
-          if (rule.kind === "human") return { status, kind: "human", ...(rule.review ? { review: rule.review } : {}) };
-          return { status, kind: "agent", skill: rule.skill, ...(missing.has(status) ? { missing: true } : {}) };
-        });
+        if (project.archived) continue;
+        const workflows = projectWorkflows(project);
+        if (!workflows.some((w) => w.workflow)) continue;
+        statuses[project.id] = [];
+        for (const { name, workflow } of workflows) {
+          if (!workflow) continue;
+          const missing = new Set(this.workOf(project, workflow).blocked.map((w) => w.workStatus));
+          for (const status of missing)
+            blocked.push({ projectId: project.id, status, skill: (workflow.statuses[status] as WorkflowAgentRule).skill });
+          for (const [status, rule] of Object.entries(workflow.statuses)) {
+            statuses[project.id].push(
+              rule.kind === "human"
+                ? { status, workflow: name, kind: "human", ...(rule.review ? { review: rule.review } : {}) }
+                : { status, workflow: name, kind: "agent", skill: rule.skill, ...(missing.has(status) ? { missing: true } : {}) },
+            );
+          }
+        }
+        const more = workflows.flatMap(({ id, name }) => (id ? [{ id, name }] : []));
+        if (more.length > 0) others[project.id] = more;
+        const workflowOf = workflowPicker(workflows);
         for (const issue of loadIssues(project.id)) {
+          const workflow = workflowOf(issue);
+          if (!workflow) continue;
           if (issue.attention) {
             const held = ruleAt(workflow, issue.attention.workStatus);
             attention.push({
@@ -1107,6 +1143,7 @@ export class WorkflowEngine {
       queued: [...preparing, ...(on ? this.candidates().map((c) => row(c.issue, c.work.rule.skill)) : [])],
       waiting,
       statuses,
+      others,
       blocked,
       attention: attention.sort((a, b) => b.at - a.at),
     };

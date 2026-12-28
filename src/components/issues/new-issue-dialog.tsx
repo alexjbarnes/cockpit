@@ -1,38 +1,50 @@
 "use client";
 
 import { Loader2, Paperclip, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import type { ProjectWorkflows } from "@/hooks/use-project-workflows";
 import { resolveProjectStatuses } from "@/lib/issue-display";
+import { statusesFor, trackStops, workflowChoices } from "@/lib/workflow-display";
 import type { Issue, Project } from "@/types";
 
 const SELECT_CLASS = "rounded-md border bg-background px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
 
-/** Where a new issue lands unless the person chooses otherwise. */
-function initialStatus(project?: Project): string {
-  const names = resolveProjectStatuses(project).map((status) => status.name);
-  return names.includes("Backlog") ? "Backlog" : (names[0] ?? "Backlog");
-}
-
-/** Creating an issue from either list: the Issues page and the session
- *  header's modal. Shared so the two cannot drift. */
-export function NewIssueDialog({
-  open,
-  onOpenChange,
-  projects,
-  defaultProjectId,
-  onCreated,
-}: {
+interface NewIssueDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projects: Project[];
+  /** From useProjectWorkflows, so there is no choice while workflows are off. */
+  workflows: ProjectWorkflows | null;
   defaultProjectId: string;
+  /** The workflow to start on, for the default project. "" is its main one. */
+  defaultWorkflowId?: string;
   onCreated: (issue: Issue) => void;
-}) {
-  const [projectId, setProjectId] = useState(defaultProjectId);
-  const [status, setStatus] = useState("Backlog");
+}
+
+/** Creating an issue from either list: the Issues page and the session
+ *  header's modal. Shared so the two cannot drift. Mounted only while it is
+ *  open, so each issue starts blank, and the list being read again behind it
+ *  leaves what has been typed alone. */
+export function NewIssueDialog({ open, ...props }: NewIssueDialogProps) {
+  return open ? <OpenNewIssueDialog {...props} /> : null;
+}
+
+function OpenNewIssueDialog({
+  onOpenChange,
+  projects,
+  workflows,
+  defaultProjectId,
+  defaultWorkflowId = "",
+  onCreated,
+}: Omit<NewIssueDialogProps, "open">) {
+  // Null until it is picked. Until then each follows the page, whose projects
+  // and workflows can arrive after the dialog has opened.
+  const [pickedProject, setPickedProject] = useState<string | null>(null);
+  const [pickedWorkflow, setPickedWorkflow] = useState<string | null>(null);
+  const [pickedStatus, setPickedStatus] = useState<string | null>(null);
   const [priority, setPriority] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -40,19 +52,6 @@ export function NewIssueDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (open) {
-      const id = defaultProjectId || projects[0]?.id || "";
-      setProjectId(id);
-      setStatus(initialStatus(projects.find((project) => project.id === id)));
-      setPriority("");
-      setTitle("");
-      setDescription("");
-      setImages([]);
-      setError(null);
-    }
-  }, [open, defaultProjectId, projects]);
 
   function addImages(files: File[]): void {
     if (files.length === 0) return;
@@ -64,7 +63,18 @@ export function NewIssueDialog({
     setError(null);
   }
 
-  const statusOptions = resolveProjectStatuses(projects.find((project) => project.id === projectId)).map((entry) => entry.name);
+  const projectId = pickedProject ?? (defaultProjectId || projects[0]?.id || "");
+  const workflowId = pickedWorkflow ?? (projectId === defaultProjectId ? defaultWorkflowId : "");
+  const boardStatuses = resolveProjectStatuses(projects.find((p) => p.id === projectId)).map((entry) => entry.name);
+  const flows = workflows?.get(projectId) ?? [];
+  const choices = workflowChoices(flows);
+  const rules = flows.find((flow) => flow.id === (workflowId || null))?.workflow?.statuses ?? {};
+  const path = trackStops(rules, boardStatuses).map((stop) => stop.status);
+  // A status where only the project's other workflows do something is not on
+  // offer, and one picked before the workflow was changed goes back to the start.
+  const statusOptions = statusesFor(boardStatuses, flows, workflowId || null);
+  const firstStatus = statusOptions.includes("Backlog") ? "Backlog" : (statusOptions[0] ?? "Backlog");
+  const status = pickedStatus !== null && statusOptions.includes(pickedStatus) ? pickedStatus : firstStatus;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -76,6 +86,7 @@ export function NewIssueDialog({
       form.append("projectId", projectId);
       form.append("title", title.trim());
       form.append("status", status);
+      if (workflowId) form.append("workflow", workflowId);
       if (priority) form.append("priority", priority);
       if (description.trim()) form.append("description", description.trim());
       for (const image of images) form.append("files", image, image.name);
@@ -95,7 +106,7 @@ export function NewIssueDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent onClose={() => onOpenChange(false)} data-testid="new-issue-dialog">
         <DialogHeader>
           <DialogTitle>New Issue</DialogTitle>
@@ -109,8 +120,9 @@ export function NewIssueDialog({
               <select
                 value={projectId}
                 onChange={(e) => {
-                  setProjectId(e.target.value);
-                  setStatus(initialStatus(projects.find((project) => project.id === e.target.value)));
+                  setPickedProject(e.target.value);
+                  setPickedWorkflow(null);
+                  setPickedStatus(null);
                 }}
                 data-testid="new-issue-project"
                 className={`w-full ${SELECT_CLASS}`}
@@ -122,12 +134,35 @@ export function NewIssueDialog({
                 ))}
               </select>
             </div>
+            {choices.length > 1 && (
+              <div className="space-y-1.5">
+                <label className="text-sm font-medium" htmlFor="new-issue-workflow">
+                  Workflow
+                </label>
+                <select
+                  id="new-issue-workflow"
+                  value={workflowId}
+                  onChange={(e) => setPickedWorkflow(e.target.value)}
+                  data-testid="new-issue-workflow"
+                  className={`w-full ${SELECT_CLASS}`}
+                >
+                  {choices.map((choice) => (
+                    <option key={choice.id ?? ""} value={choice.id ?? ""}>
+                      {choice.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-muted-foreground" data-testid="new-issue-workflow-path">
+                  {path.length > 0 ? path.join(" → ") : "Nothing happens to the issue by itself."}
+                </p>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="text-sm font-medium">Status</label>
                 <select
                   value={status}
-                  onChange={(e) => setStatus(e.target.value)}
+                  onChange={(e) => setPickedStatus(e.target.value)}
                   data-testid="new-issue-status"
                   className={`w-full ${SELECT_CLASS}`}
                 >

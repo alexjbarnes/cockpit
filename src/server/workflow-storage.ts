@@ -1,14 +1,20 @@
 // Workflows and their runs, on disk.
 //
-// A project has at most one workflow: for each of its statuses, what happens
-// to an issue there. Nothing (the status is not named), an agent working on it
-// by running a skill, or waiting for a person. An agent's status is also where
-// its issues wait: there is no separate queue status. The
-// workflow is either the project's own, kept in workflows.json keyed by
-// projectId, or a reusable one defined outside any project and selected by
-// several projects. Each run of an agent on an issue is kept in that issue's
-// own file under workflow-runs/, so two issues worked at the same moment never
-// write the same file.
+// A workflow says, for each of a project's statuses, what happens to an issue
+// there. Nothing (the status is not named), an agent working on it by running a
+// skill, or waiting for a person. An agent's status is also where its issues
+// wait: there is no separate queue status.
+//
+// A project has a main workflow, which its issues go through, and can have
+// others beside it, each with a name and an id, that an issue is given instead:
+// a short one for an investigation, say. They share the project's board, so a
+// status two of them name can mean different work in each. Any of them is
+// either the project's own, kept in workflows.json with its projectId, or a
+// reusable one defined outside any project and used by several.
+//
+// Each run of an agent on an issue is kept in that issue's own file under
+// workflow-runs/, so two issues worked at the same moment never write the same
+// file.
 //
 // Synchronous and uncached, like issue-storage: a call reads, changes and
 // writes before returning, so two writers in one process cannot interleave.
@@ -16,8 +22,10 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { NO_WORKFLOW_NAME } from "@/lib/workflow-display";
 import {
   ISSUE_STATUSES,
+  type Issue,
   type Project,
   type ReusableWorkflow,
   THINKING_LEVELS,
@@ -31,7 +39,15 @@ import {
 } from "@/types";
 import { writeJsonAtomic } from "./atomic-write";
 import { getDefaults } from "./defaults";
-import { allowedStatusesFor, applyProjectUpdate, getProject, loadProjects, type ProjectUpdateInput, saveProject } from "./issue-storage";
+import {
+  allowedStatusesFor,
+  applyProjectUpdate,
+  getProject,
+  type IssueWorkflow,
+  loadProjects,
+  type ProjectUpdateInput,
+  saveProject,
+} from "./issue-storage";
 import { getCockpitDir } from "./paths";
 import { SKILL_NAME } from "./skills";
 
@@ -58,6 +74,9 @@ function runsFile(issueKey: string): string | undefined {
 }
 
 // ── Workflows ─────────────────────────────────────────────────────────
+
+/** What a project's main workflow is called until it is given a name. */
+export const MAIN_WORKFLOW_NAME = "Main";
 
 /** Both kinds of workflow live in the same file: a project's own entry carries
  *  projectId, a reusable one carries kind and its own id. */
@@ -127,7 +146,19 @@ function writeWorkflowStore(entries: StoredWorkflow[]): void {
   writeJsonAtomic(workflowsFile(), { workflows: entries });
 }
 
-/** Project-owned workflows, one per project. */
+/** Put one entry in the file: where it was when it is there already, so a list
+ *  of workflows keeps its order when one is edited, and at the end otherwise. */
+function putWorkflow(entry: StoredWorkflow): void {
+  const same = (other: StoredWorkflow): boolean =>
+    isReusableWorkflow(entry)
+      ? isReusableWorkflow(other) && other.id === entry.id
+      : isWorkflow(other) && other.projectId === entry.projectId && other.id === entry.id;
+  const store = readWorkflowStore();
+  const at = store.findIndex(same);
+  writeWorkflowStore(at === -1 ? [...store, entry] : store.map((other, i) => (i === at ? entry : other)));
+}
+
+/** Every project's own workflows, main ones and the others. */
 export function loadWorkflows(): Workflow[] {
   return readWorkflowStore().filter(isWorkflow);
 }
@@ -140,62 +171,147 @@ export function getReusableWorkflow(id: string): ReusableWorkflow | undefined {
   return loadReusableWorkflows().find((w) => w.id === id);
 }
 
-/** A project's own workflow, ignoring any reusable one it selects. */
+/** A project's own main workflow, ignoring any reusable one it selects. */
 function ownWorkflowForProject(projectId: string): Workflow | undefined {
-  return loadWorkflows().find((w) => w.projectId === projectId);
+  return loadWorkflows().find((w) => w.projectId === projectId && w.id === undefined);
 }
 
-/** The reusable workflow a project selects, when it selects one. */
+/** The reusable workflow a project selects as its main one, when it does. */
 export function reusableForProject(project: Project | undefined): ReusableWorkflow | undefined {
   return project?.reusableWorkflowId ? getReusableWorkflow(project.reusableWorkflowId) : undefined;
 }
 
+/** A reusable workflow as one project has it: the same shape as its own, so
+ *  callers need not tell them apart. */
+function reusableIn(project: Project, shared: ReusableWorkflow, id?: string): Workflow {
+  return {
+    projectId: project.id,
+    ...(id ? { id } : {}),
+    name: shared.name,
+    enabled: shared.enabled,
+    maxParallel: shared.maxParallel,
+    statuses: shared.statuses,
+    createdAt: shared.createdAt,
+    updatedAt: shared.updatedAt,
+  };
+}
+
+/** One of the workflows an issue of a project can go through. */
+export interface ProjectWorkflow {
+  /** What an issue names it by. The main one has none. */
+  id?: string;
+  name: string;
+  /** The reusable workflow it is, when it is not the project's own. */
+  reusableId?: string;
+  /** Undefined when that reusable workflow no longer exists. */
+  workflow?: Workflow;
+}
+
+/** Every workflow an issue of the project can go through: the main one first,
+ *  then its own others in the order they were made, then the reusable ones. */
+export function projectWorkflows(project: Project): ProjectWorkflow[] {
+  const store = readWorkflowStore();
+  const own = store.filter(isWorkflow).filter((w) => w.projectId === project.id);
+  const reusable = (sharedId: string, id?: string): ProjectWorkflow => {
+    const shared = store.filter(isReusableWorkflow).find((w) => w.id === sharedId);
+    return {
+      ...(id ? { id } : {}),
+      name: shared?.name ?? "Removed workflow",
+      reusableId: sharedId,
+      ...(shared ? { workflow: reusableIn(project, shared, id) } : {}),
+    };
+  };
+  const main = own.find((w) => w.id === undefined);
+  return [
+    ...(project.reusableWorkflowId
+      ? [reusable(project.reusableWorkflowId)]
+      : main
+        ? [{ name: main.name ?? MAIN_WORKFLOW_NAME, workflow: main }]
+        : []),
+    ...own.filter((w) => w.id !== undefined).map((w) => ({ id: w.id, name: w.name ?? "Unnamed workflow", workflow: w })),
+    ...(project.extraReusableWorkflowIds ?? []).map((id) => reusable(id, id)),
+  ];
+}
+
 /**
- * The workflow a project's issues move through: the reusable one it selects,
- * with the project's id filled in so callers see the same shape as an own
- * workflow, or the project's own when it selects none. A pointer to a missing
- * workflow resolves to nothing rather than falling back to the own workflow,
- * so a dangling reference cannot start unexpected work.
+ * The main workflow a project's issues go through: the reusable one it selects,
+ * or the project's own when it selects none. A pointer to a missing workflow
+ * resolves to nothing rather than falling back to the own workflow, so a
+ * dangling reference cannot start unexpected work.
  */
 export function workflowForProject(project: Project | undefined): Workflow | undefined {
   if (!project) return undefined;
-  if (project.reusableWorkflowId) {
-    const shared = getReusableWorkflow(project.reusableWorkflowId);
-    if (!shared) return undefined;
-    return {
-      projectId: project.id,
-      enabled: shared.enabled,
-      maxParallel: shared.maxParallel,
-      statuses: shared.statuses,
-      createdAt: shared.createdAt,
-      updatedAt: shared.updatedAt,
-    };
-  }
-  return ownWorkflowForProject(project.id);
+  if (!project.reusableWorkflowId) return ownWorkflowForProject(project.id);
+  const shared = getReusableWorkflow(project.reusableWorkflowId);
+  return shared ? reusableIn(project, shared) : undefined;
 }
 
-/** For callers that hold only an id. */
-export function workflowForProjectId(projectId: string): Workflow | undefined {
-  return workflowForProject(getProject(projectId));
+/** Which of `all`, the project's workflows, each of its issues goes through, so
+ *  the file is read once however many issues are asked about. One naming a
+ *  workflow that is not there any more goes through none, for the reason given
+ *  above. */
+export function workflowPicker(all: ProjectWorkflow[]): (issue: Pick<Issue, "workflowId">) => Workflow | undefined {
+  const main = all.find((w) => w.id === undefined);
+  return ({ workflowId }) =>
+    // A reusable workflow an issue was given can since have become the main one.
+    (workflowId === undefined || workflowId === main?.reusableId ? main : all.find((w) => w.id === workflowId))?.workflow;
+}
+
+/** The workflow an issue goes through. */
+export function workflowForIssue(issue: Pick<Issue, "projectId" | "workflowId">): Workflow | undefined {
+  const project = getProject(issue.projectId);
+  return project ? workflowPicker(projectWorkflows(project))(issue) : undefined;
+}
+
+/** One of a project's workflows by what a caller calls it: its id, or its name
+ *  whatever its case. Throws with the names there are when it is neither. */
+export function findProjectWorkflow(project: Project, ref: string): ProjectWorkflow {
+  const all = projectWorkflows(project);
+  const name = ref.trim().toLowerCase();
+  const found = all.find((w) => w.id !== undefined && w.id === ref) ?? all.find((w) => w.name.toLowerCase() === name);
+  if (found) return found;
+  return fail(
+    all.length === 0
+      ? `${project.name} has no workflow yet`
+      : `${project.name} has no workflow called "${ref}". It has: ${all.map((w) => w.name).join(", ")}`,
+  );
+}
+
+/** The workflow an issue is to be given, from the id or name a caller sent. The
+ *  main one for nothing, null or an empty string. Throws when the project has
+ *  no such workflow, naming the ones it has. */
+export function issueWorkflow(project: Project, ref: unknown): IssueWorkflow {
+  if (ref === undefined || ref === null || ref === "") {
+    return { name: projectWorkflows(project).find((w) => w.id === undefined)?.name ?? NO_WORKFLOW_NAME };
+  }
+  if (typeof ref !== "string") return fail("workflow must be the name or id of one of the project's workflows");
+  const { id, name } = findProjectWorkflow(project, ref);
+  return { ...(id ? { id } : {}), name };
+}
+
+/** The change that gives an issue another workflow, for applyIssueUpdate. */
+export function issueWorkflowChange(issue: Issue, ref: unknown): { from: string; to: IssueWorkflow } {
+  const project = getProject(issue.projectId);
+  if (!project) return fail(`Unknown project "${issue.projectId}"`);
+  const current = issue.workflowId ? projectWorkflows(project).find((w) => w.id === issue.workflowId) : undefined;
+  const from = issue.workflowId ? (current?.name ?? "a removed workflow") : issueWorkflow(project, undefined).name;
+  return { from, to: issueWorkflow(project, ref) };
 }
 
 /**
- * Whether a project's issues are the workflow engine's to move: workflows are
- * switched on, and the project's workflow is too. The status-triggered jobs
- * step aside for such a project, or an issue would be worked twice. A pointer
- * to a missing reusable workflow still counts as claimed, so those jobs do not
- * start on a project the user believes a workflow owns.
+ * Whether an issue is the workflow engine's to move: workflows are switched on,
+ * and so is the issue's own. The status-triggered jobs step aside for such an
+ * issue, or it would be worked twice. A workflow that is named and not there
+ * still counts, so those jobs do not start on an issue the user believes a
+ * workflow has.
  */
-export function projectRunsWorkflow(projectId: string): boolean {
+export function issueRunsWorkflow(issue: Pick<Issue, "projectId" | "workflowId">): boolean {
   const settings = getDefaults();
   if (!settings.issuesEnabled || !settings.workflowsEnabled) return false;
-  const project = getProject(projectId);
+  const project = getProject(issue.projectId);
   if (!project) return false;
-  if (project.reusableWorkflowId) {
-    const shared = getReusableWorkflow(project.reusableWorkflowId);
-    return shared ? shared.enabled === true : true;
-  }
-  return ownWorkflowForProject(project.id)?.enabled === true;
+  const workflow = workflowPicker(projectWorkflows(project))(issue);
+  return workflow ? workflow.enabled : !!(issue.workflowId ?? project.reusableWorkflowId);
 }
 
 /** What happens at a status, when anything does. */
@@ -273,6 +389,29 @@ function toolFilters(value: unknown, field: string): Record<string, string[]> | 
     out[server] = tools as string[];
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Long enough to say what a workflow is for, short enough for a list and a card. */
+const MAX_NAME_CHARS = 60;
+
+function workflowName(value: unknown): string {
+  const name = text(value, "name");
+  if (name.length > MAX_NAME_CHARS) fail(`A workflow's name can have ${MAX_NAME_CHARS} characters at most`);
+  return name;
+}
+
+/** Two workflows of one name could not be told apart where one is chosen. */
+function assertNameFree(project: Project, name: string, among: Pick<ProjectWorkflow, "name">[]): void {
+  const clash = among.find((w) => w.name.toLowerCase() === name.toLowerCase());
+  if (clash) fail(`${project.name} already has a workflow called "${clash.name}"`);
+}
+
+/** What another workflow of the project cannot be called: what the rest are,
+ *  and its own main one while a reusable one stands in for it, since that one
+ *  comes back with its name. */
+function namesTaken(project: Project, all: ProjectWorkflow[]): Pick<ProjectWorkflow, "name">[] {
+  const aside = project.reusableWorkflowId ? ownWorkflowForProject(project.id) : undefined;
+  return aside ? [...all, { name: aside.name ?? MAIN_WORKFLOW_NAME }] : all;
 }
 
 /** One thing a person can decide. A bare status name is a button called that. */
@@ -403,6 +542,7 @@ function assertFits(statuses: Record<string, WorkflowStatusRule>): void {
 }
 
 export interface WorkflowInput {
+  name?: unknown;
   enabled?: boolean;
   maxParallel?: number;
   /** By status name. `null` clears a status. */
@@ -429,6 +569,7 @@ export function shapeWorkflow(project: Project, input: WorkflowInput, existing?:
   const enabled = input.enabled ?? existing?.enabled ?? true;
   if (typeof enabled !== "boolean") fail("enabled must be true or false");
   const maxParallel = count(input.maxParallel ?? existing?.maxParallel ?? 2, "maxParallel", 1, 50) ?? 2;
+  const name = input.name === undefined ? existing?.name : workflowName(input.name);
 
   const known = new Map(allowedStatusesFor(project).map((name) => [name.toLowerCase(), name]));
   const added: string[] = [];
@@ -475,6 +616,8 @@ export function shapeWorkflow(project: Project, input: WorkflowInput, existing?:
   return {
     workflow: {
       projectId: project.id,
+      ...(existing?.id ? { id: existing.id } : {}),
+      ...(name ? { name } : {}),
       enabled,
       maxParallel,
       statuses,
@@ -487,21 +630,10 @@ export function shapeWorkflow(project: Project, input: WorkflowInput, existing?:
   };
 }
 
-/**
- * Create or change a project's workflow and persist it. The project gains any
- * status the workflow names that it lacks, and shows again any built-in it had
- * hidden: a workflow that moves issues into a status the board does not have
- * would lose them from view. Throws with the reason when the result would not
- * be a workflow.
- */
-export function setProjectWorkflow(project: Project, input: WorkflowInput): ShapedWorkflow {
-  if (project.reusableWorkflowId) {
-    const shared = reusableForProject(project);
-    fail(
-      `${project.name} uses the reusable workflow "${shared?.name ?? project.reusableWorkflowId}". Stop using it before changing its own workflow.`,
-    );
-  }
-  const shaped = shapeWorkflow(project, input, ownWorkflowForProject(project.id));
+/** Save a shaped workflow, with the statuses its project has to gain first: a
+ *  workflow that moves issues into a status the board does not have would lose
+ *  them from view. */
+function saveShaped(project: Project, shaped: ShapedWorkflow): void {
   if (shaped.added.length > 0 || shaped.shown.length > 0) {
     saveProject(
       applyProjectUpdate(project, {
@@ -514,16 +646,71 @@ export function setProjectWorkflow(project: Project, input: WorkflowInput): Shap
       }),
     );
   }
-  writeWorkflowStore([...readWorkflowStore().filter((entry) => !isWorkflow(entry) || entry.projectId !== project.id), shaped.workflow]);
+  putWorkflow(shaped.workflow);
+}
+
+/**
+ * Create or change a project's main workflow, or change the one beside it that
+ * `id` names, and persist it. The project gains any status it names that the
+ * board lacks, and shows again any built-in it had hidden. Throws with the
+ * reason when the result would not be a workflow.
+ */
+export function setProjectWorkflow(project: Project, input: WorkflowInput, id?: string): ShapedWorkflow {
+  const all = projectWorkflows(project);
+  const current = all.find((w) => w.id === id);
+  if (id !== undefined && !current) fail(`${project.name} has no such workflow`);
+  if (current?.reusableId) {
+    fail(
+      id === undefined
+        ? `${project.name} uses the reusable workflow "${current.name}". Stop using it before changing its own workflow.`
+        : `"${current.name}" is a reusable workflow. Change it in Settings, Workflows, for every project using it.`,
+    );
+  }
+  const shaped = shapeWorkflow(project, input, current?.workflow);
+  const name = shaped.workflow.name ?? MAIN_WORKFLOW_NAME;
+  if (name !== current?.name) {
+    const others = all.filter((w) => w.id !== id);
+    assertNameFree(project, name, id === undefined ? others : namesTaken(project, others));
+  }
+  saveShaped(project, shaped);
   return shaped;
 }
 
-/** Remove a project's own workflow. False when it had none. */
-export function deleteWorkflow(projectId: string): boolean {
+/** Give a project another workflow of its own, under a name. A project with
+ *  none gets it as its main one. */
+export function addProjectWorkflow(project: Project, input: WorkflowInput): ShapedWorkflow {
+  const name = workflowName(input.name);
+  const all = projectWorkflows(project);
+  if (all.length === 0) return setProjectWorkflow(project, input);
+  assertNameFree(project, name, namesTaken(project, all));
+  const shaped = shapeWorkflow(project, input);
+  shaped.workflow = { ...shaped.workflow, id: randomUUID() };
+  saveShaped(project, shaped);
+  return shaped;
+}
+
+/** Remove one of a project's workflows: the main one, or the one `id` names. A
+ *  reusable one is only taken off the project. False when there is no such one
+ *  to remove, or when the main one is reusable, which is selected and cleared
+ *  with assignReusableWorkflow. Issues that name it go through none. */
+export function deleteWorkflow(projectId: string, id?: string): boolean {
+  const project = getProject(projectId);
+  if (id !== undefined && project?.extraReusableWorkflowIds?.includes(id)) {
+    saveProject(withExtraReusable(project, (ids) => ids.filter((other) => other !== id)));
+    return true;
+  }
   const store = readWorkflowStore();
-  if (!store.some((entry) => isWorkflow(entry) && entry.projectId === projectId)) return false;
-  writeWorkflowStore(store.filter((entry) => !isWorkflow(entry) || entry.projectId !== projectId));
+  const left = store.filter((entry) => !isWorkflow(entry) || entry.projectId !== projectId || entry.id !== id);
+  if (left.length === store.length) return false;
+  writeWorkflowStore(left);
   return true;
+}
+
+/** A project is gone: none of its own workflows is kept. */
+export function deleteProjectWorkflows(projectId: string): void {
+  const store = readWorkflowStore();
+  const left = store.filter((entry) => !isWorkflow(entry) || entry.projectId !== projectId);
+  if (left.length !== store.length) writeWorkflowStore(left);
 }
 
 export interface ReusableWorkflowInput {
@@ -639,6 +826,18 @@ function syncSharedStatuses(
   };
 }
 
+/** The projects that use a reusable workflow, as their main one or beside it. */
+export function projectsUsing(id: string): Project[] {
+  return loadProjects().filter((p) => p.reusableWorkflowId === id || p.extraReusableWorkflowIds?.includes(id));
+}
+
+/** The project with its list of reusable workflows beside the main one changed. */
+function withExtraReusable(project: Project, change: (ids: string[]) => string[]): Project {
+  const { extraReusableWorkflowIds: before, ...rest } = project;
+  const ids = change(before ?? []);
+  return { ...rest, ...(ids.length > 0 ? { extraReusableWorkflowIds: ids } : {}), updatedAt: Date.now() };
+}
+
 /**
  * Create or change a reusable workflow and sync its statuses into every project
  * that selects it. All conflicts are found before anything is written. Project
@@ -657,12 +856,17 @@ export function setReusableWorkflow(input: ReusableWorkflowInput): {
   );
   if (clash) fail(`A reusable workflow called "${workflow.name}" already exists`);
 
-  const selecting = loadProjects().filter((project) => project.reusableWorkflowId === workflow.id);
+  const selecting = projectsUsing(workflow.id);
+  for (const project of selecting) {
+    const others = projectWorkflows(project).filter((w) => w.reusableId !== workflow.id);
+    // As the main one it is what stands in for the project's own, so only the others can clash.
+    assertNameFree(project, workflow.name, project.reusableWorkflowId === workflow.id ? others : namesTaken(project, others));
+  }
   const synced = selecting.map((project) => syncSharedStatuses(project, workflow));
   for (let i = 0; i < synced.length; i++) {
     if (synced[i].project !== selecting[i]) saveProject(synced[i].project);
   }
-  writeWorkflowStore([...readWorkflowStore().filter((entry) => !isReusableWorkflow(entry) || entry.id !== workflow.id), workflow]);
+  putWorkflow(workflow);
   return {
     workflow,
     projects: synced
@@ -676,11 +880,9 @@ export function setReusableWorkflow(input: ReusableWorkflowInput): {
 export function deleteReusableWorkflow(id: string): boolean {
   const workflow = getReusableWorkflow(id);
   if (!workflow) return false;
-  const users = loadProjects().filter((project) => project.reusableWorkflowId === id);
+  const users = projectsUsing(id);
   if (users.length > 0) {
-    fail(
-      `The reusable workflow "${workflow.name}" is used by ${users.map((p) => p.name).join(", ")}. Switch those projects to their own workflow first.`,
-    );
+    fail(`The reusable workflow "${workflow.name}" is used by ${users.map((p) => p.name).join(", ")}. Take it off those projects first.`);
   }
   writeWorkflowStore(readWorkflowStore().filter((entry) => !isReusableWorkflow(entry) || entry.id !== id));
   return true;
@@ -708,14 +910,37 @@ export function prepareProjectUpdate(project: Project, patch: ProjectUpdateInput
     if (!shared) fail("That reusable workflow does not exist");
     const synced = syncSharedStatuses(next, shared);
     if (synced.project !== next || next.reusableWorkflowId !== shared.id) {
-      next = { ...synced.project, reusableWorkflowId: shared.id, updatedAt: Date.now() };
+      if (next.reusableWorkflowId !== shared.id && !next.extraReusableWorkflowIds?.includes(shared.id)) {
+        // The main one is on its way out, so only the others can clash with it.
+        assertNameFree(
+          next,
+          shared.name,
+          projectWorkflows(next).filter((w) => w.id !== undefined),
+        );
+      }
+      // It is the main one now, not one beside it as well.
+      next = { ...withExtraReusable(synced.project, (ids) => ids.filter((id) => id !== shared.id)), reusableWorkflowId: shared.id };
     }
   }
   assertProjectKeepsWorkflowStatuses(next);
   return next;
 }
 
-/** Select or clear a reusable workflow for a project and persist it. */
+/** Let a project's issues be given a reusable workflow, beside its main one. A
+ *  project with no workflow gets it as its main one. */
+export function addReusableWorkflow(project: Project, id: string): Project {
+  const all = projectWorkflows(project);
+  if (all.length === 0) return assignReusableWorkflow(project, id);
+  const shared = getReusableWorkflow(id);
+  if (!shared) return fail("That reusable workflow does not exist");
+  if (projectsUsing(id).some((p) => p.id === project.id)) fail(`${project.name} already uses "${shared.name}"`);
+  assertNameFree(project, shared.name, namesTaken(project, all));
+  const next = withExtraReusable(syncSharedStatuses(project, shared).project, (ids) => [...ids, id]);
+  saveProject(next);
+  return next;
+}
+
+/** Select or clear a reusable workflow as a project's main one and persist it. */
 export function assignReusableWorkflow(project: Project, id: string | null): Project {
   const next = prepareProjectUpdate(project, {}, id);
   if (next !== project) saveProject(next);
@@ -723,21 +948,19 @@ export function assignReusableWorkflow(project: Project, id: string | null): Pro
 }
 
 /**
- * Refuse a change to a project that would take away a status its workflow
- * names. Called with the project as it would be saved.
+ * Refuse a change to a project that would take away a status one of its
+ * workflows names. Called with the project as it would be saved.
  */
 export function assertProjectKeepsWorkflowStatuses(project: Project): void {
-  const workflow = workflowForProject(project);
-  if (!workflow) return;
   const allowed = new Set(allowedStatusesFor(project));
   const hidden = new Set(project.disabledStatuses ?? []);
-  const lost = workflowStatuses(workflow).filter((s) => !allowed.has(s) || hidden.has(s));
-  if (lost.length > 0) {
-    const shared = reusableForProject(project);
-    const fix = shared
-      ? `Change "${shared.name}" in Settings, Workflows, or stop using it first.`
+  for (const { name, id, reusableId, workflow } of projectWorkflows(project)) {
+    const lost = workflow ? workflowStatuses(workflow).filter((s) => !allowed.has(s) || hidden.has(s)) : [];
+    if (lost.length === 0) continue;
+    const fix = reusableId
+      ? `Change "${name}" in Settings, Workflows, or stop using it first.`
       : `Change the workflow first (Settings, Workflows), then remove ${lost.length === 1 ? "it" : "them"}.`;
-    fail(`${project.name}'s workflow uses the status "${lost.join('", "')}". ${fix}`);
+    fail(`${project.name}'s ${id ? `"${name}" ` : ""}workflow uses the status "${lost.join('", "')}". ${fix}`);
   }
 }
 

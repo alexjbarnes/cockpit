@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/server/auth";
-import { allowedStatusesFor, applyIssueUpdate, deleteIssue, getIssue, getProject, saveIssue } from "@/server/issue-storage";
+import {
+  allowedStatusesFor,
+  applyIssueUpdate,
+  deleteIssue,
+  getIssue,
+  getProject,
+  type IssueUpdateInput,
+  saveIssue,
+} from "@/server/issue-storage";
 import { getWorkflowEngine } from "@/server/singleton";
-import { deleteWorkflowRuns } from "@/server/workflow-storage";
+import { deleteWorkflowRuns, issueWorkflowChange } from "@/server/workflow-storage";
 
 function authenticate(req: NextRequest): boolean {
   const token = req.cookies.get("cockpit_session")?.value || req.headers.get("authorization")?.replace("Bearer ", "");
@@ -34,7 +42,8 @@ export function PUT(req: NextRequest, { params }: { params: Promise<{ key: strin
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
 
-    const body = await req.json();
+    const { workflow, ...fields } = (await req.json()) as Record<string, unknown>;
+    const engine = getWorkflowEngine();
     try {
       // UI actions have no MCP token, so they're attributed as the "user"
       // actor kind (types/index.ts's IssueActor) rather than
@@ -43,8 +52,15 @@ export function PUT(req: NextRequest, { params }: { params: Promise<{ key: strin
       // value, so it has to be inside this try too, not just saveIssue —
       // otherwise a bad value would 500 instead of 400.
       const allowed = allowedStatusesFor(getProject(existing.projectId));
-      const updated = applyIssueUpdate(existing, body, { kind: "user" }, allowed);
+      const patch: IssueUpdateInput = fields;
+      if (workflow !== undefined) patch.workflow = issueWorkflowChange(existing, workflow);
+      if (patch.workflow && patch.workflow.to.id !== existing.workflowId && engine?.liveRun(existing.key)) {
+        throw new Error(`An agent is working on ${existing.key}. Stop it before changing the workflow.`);
+      }
+      const updated = applyIssueUpdate(existing, patch, { kind: "user" }, allowed);
       saveIssue(updated);
+      // Its new workflow may have an agent for the status it is already in.
+      if (updated.workflowId !== existing.workflowId) engine?.kick();
       return NextResponse.json({ issue: updated });
     } catch (err) {
       return NextResponse.json({ error: err instanceof Error ? err.message : "Failed to save issue" }, { status: 400 });

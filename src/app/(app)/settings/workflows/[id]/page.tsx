@@ -1,31 +1,37 @@
 "use client";
 
 import { ArrowLeft, Loader2, Trash2 } from "lucide-react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { usePageHeader } from "@/components/app-shell";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Sheet } from "@/components/ui/sheet";
 import { CountField } from "@/components/workflows/count-field";
+import { PathHeading } from "@/components/workflows/path-heading";
 import type { RepoSkillView } from "@/components/workflows/skill-select";
 import { StatusEditor, type StatusEditorData } from "@/components/workflows/status-editor";
 import { StatusPath, TrackSummary } from "@/components/workflows/status-path";
 import { useSettings } from "@/hooks/use-settings";
-import { statusRows } from "@/lib/workflow-display";
+import { copyChoices, type ListedProject, statusRows, type WorkflowSource } from "@/lib/workflow-display";
 import type { Provider, Workflow, WorkflowStatusRule } from "@/types";
 
 /** What the page edits: the parts of a workflow a person sets. */
 interface Draft {
+  name: string;
   enabled: boolean;
   maxParallel: number;
   statuses: Record<string, WorkflowStatusRule>;
 }
 
-type WorkflowSource = { kind: "own" } | { kind: "reusable"; id: string; name: string } | { kind: "missing"; id: string } | { kind: "none" };
-
 interface View {
   project: { id: string; name: string; prefix: string; repoPath?: string; baseBranch?: string };
+  /** Null for the project's main workflow. */
+  id: string | null;
+  name: string;
+  /** The project's other workflows. */
+  others: { id: string | null; name: string }[];
   workflow: Workflow | null;
   source: WorkflowSource;
   reusableWorkflows: { id: string; name: string }[];
@@ -34,26 +40,25 @@ interface View {
   problems: string[];
 }
 
-interface OtherProject {
-  id: string;
-  name: string;
-  workflow: Workflow | null;
-}
+const BLANK: Draft = { name: "", enabled: true, maxParallel: 2, statuses: {} };
 
-const BLANK: Draft = { enabled: true, maxParallel: 2, statuses: {} };
-
-function draftOf(workflow: Workflow | null): Draft {
-  return workflow ? { enabled: workflow.enabled, maxParallel: workflow.maxParallel, statuses: workflow.statuses } : BLANK;
+function draftOf({ name, workflow }: View): Draft {
+  return workflow
+    ? { name, enabled: workflow.enabled, maxParallel: workflow.maxParallel, statuses: workflow.statuses }
+    : { ...BLANK, name };
 }
 
 /**
- * One project's workflow: its statuses in board order, and what happens to an
- * issue at each. The page is addressed by the project's id, since a workflow
- * belongs to one project.
+ * One of a project's workflows: its statuses in board order, and what happens
+ * to an issue at each. The page is addressed by the project's id, since a
+ * workflow belongs to one project, and is about its main workflow unless
+ * `?workflow=` names one of the others.
  */
 export default function WorkflowEditPage() {
   usePageHeader("Workflow", { hideActions: true });
   const { id } = useParams<{ id: string }>();
+  const workflowId = useSearchParams().get("workflow") || null;
+  const api = `/api/projects/${id}/workflow${workflowId ? `?workflow=${encodeURIComponent(workflowId)}` : ""}`;
   const router = useRouter();
   const { settings, loaded } = useSettings();
   const [view, setView] = useState<View | null>(null);
@@ -64,33 +69,33 @@ export default function WorkflowEditPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [others, setOthers] = useState<OtherProject[]>([]);
+  const [listed, setListed] = useState<ListedProject[]>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [mcpServers, setMcpServers] = useState<string[]>([]);
   const [notifyTargets, setNotifyTargets] = useState<StatusEditorData["notifyTargets"]>([]);
 
   const take = useCallback((next: View) => {
     setView(next);
-    const d = draftOf(next.workflow);
+    const d = draftOf(next);
     setDraft(d);
     setSaved(JSON.stringify(d));
   }, []);
 
   const reloadView = useCallback(async () => {
     try {
-      const res = await fetch(`/api/projects/${id}/workflow`);
+      const res = await fetch(api);
       if (!res.ok) return setMissing(true);
       take((await res.json()) as View);
     } catch {
       setMissing(true);
     }
-  }, [id, take]);
+  }, [api, take]);
 
   useEffect(() => {
     void reloadView();
     fetch("/api/workflows")
       .then((r) => r.json())
-      .then((d: { projects?: OtherProject[] }) => setOthers((d.projects ?? []).filter((p) => p.id !== id && p.workflow)))
+      .then((d: { projects?: ListedProject[] }) => setListed(d.projects ?? []))
       .catch(() => {});
     fetch("/api/providers")
       .then((r) => r.json())
@@ -106,7 +111,7 @@ export default function WorkflowEditPage() {
         setNotifyTargets((d.providers ?? []).filter((p) => p.enabled)),
       )
       .catch(() => {});
-  }, [id, reloadView]);
+  }, [reloadView]);
 
   useEffect(() => {
     if (loaded && !settings.issuesEnabled) router.replace("/settings");
@@ -128,6 +133,7 @@ export default function WorkflowEditPage() {
   }, [view, draft]);
 
   const rows = useMemo(() => statusRows(draft.statuses, statuses), [draft, statuses]);
+  const copies = useMemo(() => copyChoices(listed, { projectId: id, workflowId }), [listed, id, workflowId]);
   const missingSkills = useMemo(() => {
     const have = new Set((view?.skills ?? []).map((s) => s.name));
     const out = new Set<string>();
@@ -145,7 +151,7 @@ export default function WorkflowEditPage() {
           <ArrowLeft className="mr-1 h-4 w-4" />
           Workflows
         </Button>
-        <p className="mt-8 text-center text-sm text-muted-foreground">Project not found.</p>
+        <p className="mt-8 text-center text-sm text-muted-foreground">{workflowId ? "Workflow" : "Project"} not found.</p>
       </div>
     );
   }
@@ -158,6 +164,9 @@ export default function WorkflowEditPage() {
   }
 
   const { project } = view;
+  const several = view.others.length > 0;
+  // A project's only workflow is known by the project; one of several needs its name.
+  const title = several ? view.name : `${project.name}'s workflow`;
   const shared = view.source.kind === "reusable" ? view.source : null;
   const sourceMissing = view.source.kind === "missing";
   const dirty = JSON.stringify(draft) !== saved;
@@ -179,12 +188,13 @@ export default function WorkflowEditPage() {
   async function save() {
     setSaving(true);
     setError(null);
+    const { name, ...rest } = draft;
     try {
-      const res = await fetch(`/api/projects/${id}/workflow`, {
+      const res = await fetch(api, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         // What is on the page is the whole workflow: a status cleared here is cleared.
-        body: JSON.stringify({ ...draft, replace: true }),
+        body: JSON.stringify({ ...rest, ...(name === view?.name ? {} : { name }), replace: true }),
       });
       const body = await res.json();
       if (!res.ok) setError(body.error || "Could not save the workflow");
@@ -199,7 +209,7 @@ export default function WorkflowEditPage() {
     setSaving(true);
     setError(null);
     try {
-      const res = await fetch(`/api/projects/${id}/workflow`, { method: "DELETE" });
+      const res = await fetch(api, { method: "DELETE" });
       if (res.ok) return router.push("/settings/workflows");
       setError((await res.json().catch(() => ({}))).error || "Could not remove the workflow");
     } catch {
@@ -210,6 +220,9 @@ export default function WorkflowEditPage() {
   }
 
   async function stopUsing() {
+    // One beside the main workflow just comes off the project. Without its
+    // main one, the project goes back to the workflow of its own.
+    if (workflowId) return remove();
     setSaving(true);
     setError(null);
     try {
@@ -239,12 +252,12 @@ export default function WorkflowEditPage() {
 
           <header className="space-y-1">
             <h1 className="text-xl font-semibold" data-testid="workflow-title">
-              {project.name}'s workflow
+              {title}
             </h1>
             <p className="text-sm text-muted-foreground">
               {shared
-                ? `This project uses the reusable workflow "${shared.name}". Editing it here would change every project using it.`
-                : "The reusable workflow this project selected no longer exists. Stop using it to return to its own workflow."}
+                ? `${project.name} uses the reusable workflow "${shared.name}". Editing it here would change every project using it.`
+                : `The reusable workflow ${project.name} selected no longer exists. Stop using it to ${workflowId ? "take it off the project" : "return to its own workflow"}.`}
             </p>
           </header>
 
@@ -255,7 +268,9 @@ export default function WorkflowEditPage() {
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   {shared
                     ? "It is edited once, for every project that uses it."
-                    : "Choose its own workflow or another reusable one in Settings, Projects."}
+                    : workflowId
+                      ? "Issues given it go through no workflow until you choose another for them."
+                      : "Choose its own workflow or another reusable one in Settings, Projects."}
                 </p>
               </div>
               <div className="flex shrink-0 gap-2">
@@ -306,11 +321,13 @@ export default function WorkflowEditPage() {
         </div>
 
         <header className="space-y-1">
-          <h1 className="text-xl font-semibold" data-testid="workflow-title">
-            {project.name}'s workflow
+          <h1 className="text-xl font-semibold [overflow-wrap:anywhere]" data-testid="workflow-title">
+            {title}
           </h1>
           <p className="text-sm text-muted-foreground">
-            What happens to {project.name}'s issues at each status.{" "}
+            {workflowId
+              ? `What happens at each status to the ${project.name} issues you give this workflow.`
+              : `What happens to ${project.name}'s issues at each status${several ? ", unless you give them another workflow" : ""}.`}{" "}
             {project.repoPath ? (
               <>
                 Agents run skills from <span className="font-mono text-xs">{project.repoPath}</span>, or your user skills.
@@ -321,21 +338,42 @@ export default function WorkflowEditPage() {
           </p>
         </header>
 
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card p-4" data-testid="workflow-source">
-          <div className="min-w-0">
-            <div className="text-sm font-medium">Its own workflow</div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              To use a reusable workflow instead, choose one for this project in Settings, Projects.
-            </p>
-          </div>
-          {view.reusableWorkflows.length > 0 && (
-            <span className="text-xs text-muted-foreground">
-              {view.reusableWorkflows.length} reusable {view.reusableWorkflows.length === 1 ? "workflow" : "workflows"} available.
-            </span>
-          )}
-        </section>
+        {!workflowId && (
+          <section
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card p-4"
+            data-testid="workflow-source"
+          >
+            <div className="min-w-0">
+              <div className="text-sm font-medium">Its own workflow</div>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                To use a reusable workflow instead, choose one for this project in Settings, Projects.
+              </p>
+            </div>
+            {view.reusableWorkflows.length > 0 && (
+              <span className="text-xs text-muted-foreground">
+                {view.reusableWorkflows.length} reusable {view.reusableWorkflows.length === 1 ? "workflow" : "workflows"} available.
+              </span>
+            )}
+          </section>
+        )}
 
         <section className="divide-y rounded-lg border bg-card">
+          <div className="flex items-center justify-between gap-4 px-4 py-3">
+            <div className="min-w-0">
+              <label className="text-sm font-medium" htmlFor="workflow-name">
+                Name
+              </label>
+              <p className="text-xs text-muted-foreground">Shown when you choose a workflow for an issue.</p>
+            </div>
+            <Input
+              id="workflow-name"
+              value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              maxLength={60}
+              className="w-44 shrink-0 sm:w-64"
+              data-testid="workflow-name"
+            />
+          </div>
           <div className="flex items-center justify-between gap-4 px-4 py-3">
             <div className="min-w-0">
               <div className="text-sm font-medium">Run this workflow</div>
@@ -358,7 +396,9 @@ export default function WorkflowEditPage() {
           <div className="flex items-center justify-between gap-4 px-4 py-3">
             <div className="min-w-0">
               <div className="text-sm font-medium">Issues worked at once</div>
-              <p className="text-xs text-muted-foreground">In this project. The rest wait their turn, most urgent first.</p>
+              <p className="text-xs text-muted-foreground">
+                In this {several ? "workflow" : "project"}. The rest wait their turn, most urgent first.
+              </p>
             </div>
             <CountField
               className="w-16 text-center"
@@ -374,30 +414,30 @@ export default function WorkflowEditPage() {
 
         {/* The board's statuses, in board order, and what happens at each. */}
         <section className="space-y-3">
-          <h2 className="text-sm font-semibold">What happens at each status</h2>
+          <PathHeading statuses={statuses} onOpen={setEditing} />
           {empty && (
             <div className="rounded-lg border border-dashed p-4" data-testid="workflow-empty">
               <p className="text-sm font-medium">Nothing happens at any status yet</p>
               <p className="mt-1 text-xs text-muted-foreground">
-                Press a status to say what happens to an issue there: an agent runs one of this repo's skills on it, or it waits for you. Or
-                ask an agent working in this repo to write the skills and set this up.
+                Press a status, or add one, to say what happens to an issue there: an agent runs one of this repo's skills on it, or it
+                waits for you. Or ask an agent working in this repo to write the skills and set this up.
               </p>
-              {others.length > 0 && (
+              {copies.length > 0 && (
                 <select
-                  aria-label="Copy from another project"
+                  aria-label="Copy from another workflow"
                   data-testid="workflow-copy"
                   value=""
                   onChange={(e) => {
-                    const from = others.find((p) => p.id === e.target.value);
+                    const from = copies.find((c) => c.key === e.target.value);
                     // Brought onto the page as unsaved changes, so it is read before it runs.
-                    if (from?.workflow) setDraft({ ...draft, statuses: from.workflow.statuses });
+                    if (from) setDraft({ ...draft, statuses: from.statuses });
                   }}
                   className="mt-3 rounded-md border bg-background px-2.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                 >
-                  <option value="">Copy from another project</option>
-                  {others.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
+                  <option value="">Copy from another workflow</option>
+                  {copies.map((c) => (
+                    <option key={c.key} value={c.key}>
+                      {c.label}
                     </option>
                   ))}
                 </select>
@@ -451,10 +491,11 @@ export default function WorkflowEditPage() {
       <Dialog open={confirmDelete} onOpenChange={(v) => !saving && setConfirmDelete(v)}>
         <DialogContent className="max-w-sm">
           <DialogHeader>
-            <DialogTitle>Remove {project.name}'s workflow?</DialogTitle>
+            <DialogTitle>Remove {title}?</DialogTitle>
           </DialogHeader>
           <p className="mb-4 mt-2 text-sm text-muted-foreground">
             Agents working on its issues are stopped. The issues, the project's statuses and the run history are not touched.
+            {several && " Its issues go through no workflow until you choose another for them."}
           </p>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setConfirmDelete(false)} disabled={saving}>

@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Bot, Clock, Hand, Loader2, Pause, User } from "lucide-react";
+import { AlertTriangle, Bot, Clock, Hand, Loader2, Pause, User, Workflow as WorkflowIcon } from "lucide-react";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import {
@@ -13,6 +13,7 @@ import {
   statusTagTitle,
   type WorkflowActivityView,
 } from "@/lib/workflow-display";
+import type { Issue } from "@/types";
 
 /** How often the page asks what the workflows are doing, while one is on. */
 const ACTIVITY_POLL_MS = 5000;
@@ -82,8 +83,19 @@ function FlowIcon({ state, paused, className }: { state: FlowState; paused?: boo
  * agent runs a skill there, or it waits for you. This is what ties a board's
  * columns to the workflow. Nothing for a status where nothing happens.
  */
-export function StatusStageTag({ status, projectId, className }: { status: string; projectId?: string; className?: string }) {
-  const info = infoForStatus(useContext(FlowsContext).activity?.statuses, status, projectId);
+export function StatusStageTag({
+  status,
+  projectId,
+  workflow,
+  className,
+}: {
+  status: string;
+  projectId?: string;
+  /** The name of the one workflow the list is narrowed to. */
+  workflow?: string;
+  className?: string;
+}) {
+  const info = infoForStatus(useContext(FlowsContext).activity?.statuses, status, projectId, workflow);
   if (!info) return null;
   const Icon = info.kind === "human" ? User : Bot;
   return (
@@ -134,6 +146,23 @@ export function IssueFlowBadge({ issueKey, className }: { issueKey: string; clas
     >
       <FlowIcon state={flow.state} paused={paused} className="h-3 w-3" />
       {paused ? "Paused" : FLOW_LABEL[flow.state]}
+    </span>
+  );
+}
+
+/** The workflow an issue goes through, when it is not its project's main one. */
+export function IssueWorkflowTag({ issue, className }: { issue: Pick<Issue, "key" | "projectId" | "workflowId">; className?: string }) {
+  const others = useContext(FlowsContext).activity?.others?.[issue.projectId];
+  const name = issue.workflowId && others?.find((w) => w.id === issue.workflowId)?.name;
+  if (!name) return null;
+  return (
+    <span
+      title={`Workflow: ${name}`}
+      data-testid={`issue-workflow-tag-${issue.key}`}
+      className={cn("inline-flex min-w-0 max-w-full items-center gap-1 text-[11px] text-muted-foreground", className)}
+    >
+      <WorkflowIcon className="h-3 w-3 shrink-0" />
+      <span className="truncate">{name}</span>
     </span>
   );
 }

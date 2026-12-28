@@ -44,6 +44,7 @@ import {
   buildIssue,
   buildProject,
   getIssue,
+  getProject,
   saveIssue,
   saveProject,
 } from "@/server/issue-storage";
@@ -51,6 +52,8 @@ import { setSessionPrefs } from "@/server/session-prefs";
 import { readLastAssistantText, turnState } from "@/server/transcript";
 import { buildRunPrompt, WORKFLOW_MAX_WORK_RUNS, WorkflowEngine } from "@/server/workflow-engine";
 import {
+  addProjectWorkflow,
+  addReusableWorkflow,
   agentWork,
   assignReusableWorkflow,
   deleteWorkflow,
@@ -303,8 +306,8 @@ describe("a skill that is not there", () => {
     expect(activity.queued).toEqual([]);
     expect(activity.statuses[project.id]).toEqual(
       expect.arrayContaining([
-        { status: "Refining", kind: "agent", skill: "not-written-yet", missing: true },
-        { status: "Implementation", kind: "agent", skill: "implement-issue" },
+        { status: "Refining", workflow: "Main", kind: "agent", skill: "not-written-yet", missing: true },
+        { status: "Implementation", workflow: "Main", kind: "agent", skill: "implement-issue" },
       ]),
     );
 
@@ -1194,6 +1197,7 @@ describe("the activity view", () => {
       queued: [],
       waiting: [],
       statuses: {},
+      others: {},
       blocked: [],
       attention: [],
     });
@@ -1333,5 +1337,139 @@ describe("telling a running agent something", () => {
     rmSync(path.join(dir, "issues"), { recursive: true, force: true });
     confirm(true);
     await expect(told).resolves.toBeUndefined();
+  });
+});
+
+describe("a project with more than one workflow", () => {
+  /** The main one checks its issues at Validation, and so does onboarding, with
+   *  a skill of its own. */
+  const CHECKED = {
+    ...RULES,
+    Implementation: { ...BUILD, next: ["Validation"] },
+    Validation: { kind: "agent", skill: "validate-issue", maxParallel: 1, next: ["Code Review"] },
+  };
+  const ONBOARDING = {
+    Onboarding: { kind: "agent", skill: "onboard-supplier", next: ["Validation"] },
+    Validation: { kind: "agent", skill: "check-supplier", next: ["Done", "Onboarding"] },
+  };
+  let onboarding: string;
+
+  beforeEach(() => {
+    for (const name of ["validate-issue", "onboard-supplier", "check-supplier"]) skill(name);
+    setup(CHECKED);
+    onboarding = addProjectWorkflow(project, { name: "Supplier onboarding", maxParallel: 1, statuses: ONBOARDING }).workflow.id as string;
+  });
+
+  const names = () => sm.sessions.map((s) => s.name);
+
+  it("works an issue by the workflow it was given, at a status both of them use", () => {
+    const main = makeIssue("Validation");
+    const supplier = makeIssue("Validation", { workflowId: onboarding });
+    engine.fill();
+    expect(names()).toEqual([`[${main.key}] validate-issue`, `[${supplier.key}] check-supplier`]);
+    expect(sm.sessions[0].messages[0]).not.toContain("Workflow:");
+    const prompt = sm.sessions[1].messages[0];
+    expect(prompt).toContain("Workflow: Supplier onboarding");
+    expect(prompt).toContain('- "Done"');
+    expect(prompt).toContain('- "Onboarding"');
+    expect(prompt).not.toContain("Code Review");
+  });
+
+  it("leaves an issue alone at a status only another of the workflows uses", () => {
+    makeIssue("Refining", { workflowId: onboarding });
+    makeIssue("Onboarding");
+    engine.fill();
+    expect(names()).toEqual([]);
+  });
+
+  it("goes through no workflow once the one an issue was given is removed", () => {
+    const supplier = makeIssue("Validation", { workflowId: onboarding });
+    engine.forget(project.id, onboarding);
+    deleteWorkflow(project.id, onboarding);
+    engine.fill();
+    // Not the main one's Validation: nobody asked for that work.
+    expect(names()).toEqual([]);
+    expect(() => engine.retry(supplier.key)).toThrow(/not at a status an agent works on/);
+  });
+
+  it("counts each workflow's issues on its own, within the limit across them all", () => {
+    makeIssue("Refining");
+    makeIssue("Refining");
+    makeIssue("Onboarding", { workflowId: onboarding });
+    makeIssue("Onboarding", { workflowId: onboarding });
+    engine.fill();
+    // Two of the main one's five, and onboarding's one at a time.
+    expect(names().filter((n) => n.includes("plan-issue"))).toHaveLength(2);
+    expect(names().filter((n) => n.includes("onboard-supplier"))).toHaveLength(1);
+    expect(engine.activity().queued).toMatchObject([{ status: "Onboarding", skill: "onboard-supplier" }]);
+  });
+
+  it("keeps work that must not overlap apart whichever workflow it is in", () => {
+    const merge = { kind: "agent", skill: "accept-issue", maxParallel: 1, next: ["Done"] };
+    skill("accept-issue");
+    setProjectWorkflow(project, { statuses: { Accepted: merge } });
+    setProjectWorkflow(project, { statuses: { Accepted: merge } }, onboarding);
+    makeIssue("Accepted");
+    makeIssue("Accepted", { workflowId: onboarding });
+    // The same column with another skill in it is other work: the one started
+    // first does not take the main workflow's one place there.
+    makeIssue("Validation", { workflowId: onboarding, priority: 1 });
+    makeIssue("Validation");
+    setDefaults({ workflowMaxParallel: 9 });
+    setProjectWorkflow(project, { maxParallel: 9 }, onboarding);
+    engine.fill();
+    expect(names().filter((n) => n.includes("accept-issue"))).toHaveLength(1);
+    expect(names().filter((n) => n.includes("validate-issue") || n.includes("check-supplier"))).toHaveLength(2);
+  });
+
+  it("stops and lets go of only the removed workflow's issues", () => {
+    const main = makeIssue("Refining");
+    const supplier = makeIssue("Onboarding", { workflowId: onboarding });
+    const held = makeIssue("Validation", { attention: { workStatus: "Validation", reason: "It broke", at: 1 } });
+    const heldToo = makeIssue("Validation", { workflowId: onboarding, attention: { workStatus: "Validation", reason: "It broke", at: 1 } });
+    engine.fill();
+    expect(names()).toHaveLength(2);
+    engine.forget(project.id, onboarding);
+    expect(loadWorkflowRuns(supplier.key)).toMatchObject([{ status: "stopped" }]);
+    expect(loadWorkflowRuns(main.key)).toMatchObject([{ status: "running" }]);
+    expect(getIssue(heldToo.key)?.attention).toBeUndefined();
+    expect(getIssue(held.key)?.attention).toBeDefined();
+    engine.forget(project.id, "all");
+    expect(loadWorkflowRuns(main.key)).toMatchObject([{ status: "stopped" }]);
+    expect(getIssue(held.key)?.attention).toBeUndefined();
+  });
+
+  it("says what each status is in each of them, and which an issue can be given", () => {
+    const yours = makeIssue("Plan Review");
+    // Plan Review is a person's in the main workflow and nothing in this one.
+    makeIssue("Plan Review", { workflowId: onboarding });
+    const activity = engine.activity();
+    expect(activity.others).toEqual({ [project.id]: [{ id: onboarding, name: "Supplier onboarding" }] });
+    expect(activity.statuses[project.id].filter((s) => s.status === "Validation")).toEqual([
+      { status: "Validation", workflow: "Main", kind: "agent", skill: "validate-issue" },
+      { status: "Validation", workflow: "Supplier onboarding", kind: "agent", skill: "check-supplier" },
+    ]);
+    expect(activity.waiting.map((w) => w.issueKey)).toEqual([yours.key]);
+  });
+
+  it("carries on a cut-short run by the issue's own workflow", () => {
+    const supplier = makeIssue("Validation", { workflowId: onboarding });
+    oldRun(supplier, "cut", { workStatus: "Validation", skill: "check-supplier", from: "Validation", status: "running", to: undefined });
+    engine.start();
+    expect(loadWorkflowRuns(supplier.key)).toMatchObject([{ id: "cut", status: "failure" }]);
+    engine.fill();
+    expect(names()).toEqual([`[${supplier.key}] check-supplier`]);
+  });
+
+  it("can use a reusable workflow beside the main one", () => {
+    const shared = setReusableWorkflow({
+      name: "Investigation",
+      statuses: { Investigating: { kind: "agent", skill: "plan-issue", next: ["Done"] } },
+    }).workflow;
+    addReusableWorkflow(getProject(project.id) as Project, shared.id);
+    const issue = makeIssue("Investigating", { workflowId: shared.id });
+    makeIssue("Investigating");
+    engine.fill();
+    expect(names()).toEqual([`[${issue.key}] plan-issue`]);
   });
 });
