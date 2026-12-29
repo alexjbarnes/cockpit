@@ -40,10 +40,37 @@ import type { Issue, Project } from "@/types";
  * or row directly under the pointer lost to one further right. In the gaps
  * between droppables, the corners still give the nearest group.
  */
-const collisionDetection: CollisionDetection = (args) => {
+const underPointer: CollisionDetection = (args) => {
   const hits = pointerWithin(args);
   return hits.length > 0 ? hits : closestCorners(args);
 };
+
+/**
+ * Past the top or bottom of `view`, the part of the list on show, the target is
+ * the row half a row in from that edge. The rows scrolled out of sight are laid
+ * out there, and one of them would take the drop where it cannot be seen.
+ */
+function targetOnShow(args: Parameters<CollisionDetection>[0], view: DOMRect | undefined): ReturnType<CollisionDetection> {
+  const { pointerCoordinates: pointer, collisionRect: rect } = args;
+  if (!view || !pointer || (pointer.y >= view.top && pointer.y <= view.bottom)) return underPointer(args);
+  const edge = pointer.y < view.top ? view.top + rect.height / 2 : view.bottom - rect.height / 2;
+  const shift = edge - pointer.y;
+  return underPointer({
+    ...args,
+    // Rows only: a status chip is chosen by being on it.
+    droppableContainers: args.droppableContainers.filter((container) => container.data.current?.sortable),
+    pointerCoordinates: { x: pointer.x, y: edge },
+    collisionRect: { ...rect, top: rect.top + shift, bottom: rect.bottom + shift },
+  });
+}
+
+/**
+ * A row held at the top or bottom of the list, or past it, scrolls it, faster
+ * the further out it is. It starts about half a row in, so every row that is
+ * wholly on show can be aimed at. dnd-kit's own settings start a fifth of the
+ * height in, at several times the speed, and moved the rows being aimed at.
+ */
+const EDGE_SCROLL = { threshold: { x: 0, y: 0.06 }, acceleration: 1.5 };
 
 export function timeAgo(ts: number): string {
   const diff = Date.now() - ts;
@@ -355,6 +382,11 @@ export function IssueList({
   const rootRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { delay: 150, tolerance: 5 } }));
+  // The caller's container, with nothing between, is what scrolls the list.
+  const collisionDetection = useCallback<CollisionDetection>(
+    (args) => targetOnShow(args, rootRef.current?.parentElement?.getBoundingClientRect()),
+    [],
+  );
   const byId = useMemo(() => new Map(issues.map((issue) => [issue.id, issue])), [issues]);
   const emptyStatuses = useMemo(
     () => statusGroups.filter((group) => group.issues.length === 0).map((group) => group.status),
@@ -421,11 +453,7 @@ export function IssueList({
     <DndContext
       sensors={sensors}
       collisionDetection={collisionDetection}
-      // No edge auto-scroll: dragging a row near the top of a long list made
-      // the list keep scrolling under the pointer, moving the row the user was
-      // aiming at and dropping it somewhere else. The list's own wheel handler
-      // scrolls it during a drag instead.
-      autoScroll={false}
+      autoScroll={EDGE_SCROLL}
       onDragStart={(event: DragStartEvent) => {
         draggingRef.current = true;
         setDraggingId(String(event.active.id));

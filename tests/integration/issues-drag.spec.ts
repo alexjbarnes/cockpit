@@ -6,6 +6,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { CDPSession, Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import type { Harness } from "./harness";
 
@@ -250,6 +251,184 @@ test("a row dragged from deep in a section to position three lands there", async
 
     const keys = inStatus(harness, project.id, "Backlog");
     expect(keys[2], `dropped ${movedKey} on position 3; stored ${keys.join(", ")}`).toBe(movedKey);
+  } finally {
+    rmSync(repoPath, { recursive: true, force: true });
+  }
+});
+
+/** A project with `count` issues in Backlog, LNG-1 to LNG-<count> in that order. */
+async function longList(page: Page, harness: Harness, repoPath: string, count: number): Promise<string> {
+  const api = harness.cockpitUrl;
+  await page.request.patch(`${api}/api/defaults`, { data: { issuesEnabled: true } });
+  const made = await page.request.post(`${api}/api/projects`, { data: { name: "Long project", prefix: "LNG", repoPath } });
+  expect(made.ok(), await made.text()).toBe(true);
+  const { project } = (await made.json()) as { project: { id: string } };
+  for (let i = 1; i <= count; i++) {
+    const res = await page.request.post(`${api}/api/issues`, { data: { projectId: project.id, title: `Row ${i}`, status: "Backlog" } });
+    expect(res.ok()).toBe(true);
+  }
+  return project.id;
+}
+
+const backlogRow = (page: Page, key: string) =>
+  page.locator('[data-testid="issue-group-Backlog"] [role="button"]').filter({ hasText: new RegExp(`${key}(?!\\d)`) });
+
+test.describe("on a phone, a row dragged off the top or bottom", () => {
+  test.use({ viewport: { width: 393, height: 760 }, hasTouch: true, isMobile: true });
+
+  let repoPath: string;
+  test.beforeEach(() => {
+    repoPath = mkdtempSync(path.join(tmpdir(), "cockpit-it-issues-"));
+  });
+  test.afterEach(() => {
+    rmSync(repoPath, { recursive: true, force: true });
+  });
+
+  /** The session's list of `count` issues, and a finger to drag them with. */
+  async function open(page: Page, harness: Harness, count: number) {
+    const projectId = await longList(page, harness, repoPath, count);
+    harness.trustWorkDir(repoPath);
+    const res = await page.request.post(`${harness.cockpitUrl}/api/sessions`, { data: { cwd: repoPath, runtime: "pty" } });
+    const { sessionId } = (await res.json()) as { sessionId: string };
+    await page.goto(`${harness.cockpitUrl}/sessions/${sessionId}?cwd=${encodeURIComponent(repoPath)}`);
+    await page.getByTestId("session-issues").tap({ timeout: 20_000 });
+    await expect(backlogRow(page, `LNG-${count}`)).toBeAttached({ timeout: 20_000 });
+
+    const list = page.getByTestId("session-issues-list");
+    const box = await list.boundingBox();
+    if (!box) throw new Error("the list is not on the page");
+    const cdp: CDPSession = await page.context().newCDPSession(page);
+    const at = { x: 0, y: 0 };
+    const send = (type: "touchStart" | "touchMove" | "touchEnd") =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ ...at }] });
+    return {
+      projectId,
+      top: box.y,
+      bottom: box.y + box.height,
+      scrolled: () => list.evaluate((el) => el.scrollTop),
+      scrollTo: (top: number) => list.evaluate((el, to) => el.scrollTo(0, to), top),
+      end: () => list.evaluate((el) => el.scrollHeight - el.clientHeight),
+      async lift(key: string) {
+        const grip = await backlogRow(page, key).getByRole("button", { name: "Drag to reorder" }).boundingBox();
+        if (!grip) throw new Error(`${key} has no handle on the page`);
+        at.x = grip.x + grip.width / 2;
+        at.y = grip.y + grip.height / 2;
+        await send("touchStart");
+        await page.waitForTimeout(250);
+      },
+      async moveTo(y: number) {
+        const from = at.y;
+        for (let i = 1; i <= 10; i++) {
+          at.y = from + ((y - from) * i) / 10;
+          await send("touchMove");
+          await page.waitForTimeout(20);
+        }
+      },
+      async drop() {
+        await send("touchEnd");
+        await page.waitForTimeout(800);
+      },
+    };
+  }
+
+  test("scrolls the list until it is brought back, and lands where it is shown", async ({ page, harness }) => {
+    test.setTimeout(120_000);
+    const list = await open(page, harness, 30);
+    const middle = (list.top + list.bottom) / 2;
+
+    // Down past the bottom: the list follows, and stops once it is back inside.
+    await list.lift("LNG-3");
+    await list.moveTo(list.bottom + 40);
+    await expect.poll(list.scrolled, { timeout: 10_000 }).toBeGreaterThan(500);
+    await list.moveTo(middle);
+    const stopped = await list.scrolled();
+    await page.waitForTimeout(400);
+    expect(await list.scrolled(), "still, once the row is back over the list").toBe(stopped);
+    const slot = await backlogRow(page, "LNG-3").boundingBox();
+    await list.drop();
+    expect(await backlogRow(page, "LNG-3").boundingBox(), "in the slot it was shown in").toEqual(slot);
+    const order = inStatus(harness, list.projectId, "Backlog");
+    expect(order.indexOf("LNG-3"), `taken down a list that was scrolled to: ${order.join(", ")}`).toBeGreaterThan(9);
+
+    // Let go past the bottom, part way down: it takes the last row on show, not
+    // one of those laid out below it.
+    await list.scrollTo(0);
+    await list.lift("LNG-2");
+    await list.moveTo(list.bottom + 20);
+    await expect.poll(list.scrolled, { timeout: 10_000 }).toBeGreaterThan(200);
+    await list.drop();
+    const landed = await backlogRow(page, "LNG-2").boundingBox();
+    if (!landed) throw new Error("the row is not on the page");
+    expect(list.bottom - landed.y, "at least half of it is on show").toBeGreaterThanOrEqual(landed.height / 2 - 8);
+    expect(landed.y + landed.height, "at the bottom of what is").toBeGreaterThan(list.bottom - landed.height);
+
+    // And back up past the top, to the very start.
+    await list.lift("LNG-2");
+    await list.moveTo(list.top - 30);
+    await expect.poll(list.scrolled, { timeout: 10_000 }).toBe(0);
+    await list.drop();
+    expect(inStatus(harness, list.projectId, "Backlog")[0]).toBe("LNG-2");
+  });
+
+  test("ends at the last row, not on a status the drag has put below it", async ({ page, harness }) => {
+    test.setTimeout(120_000);
+    const list = await open(page, harness, 14);
+    await list.lift("LNG-4");
+    await list.moveTo(list.bottom + 40);
+    await expect.poll(async () => (await list.end()) - (await list.scrolled()), { timeout: 10_000 }).toBeLessThanOrEqual(1);
+    await expect(page.getByTestId("issue-empty-targets")).toBeInViewport();
+    await page.waitForTimeout(200);
+    await list.drop();
+    expect(inStatus(harness, list.projectId, "Backlog").at(-1)).toBe("LNG-4");
+  });
+
+  test("does not scroll while a row wholly on show is aimed at, nor when it is only picked up", async ({ page, harness }) => {
+    test.setTimeout(120_000);
+    const list = await open(page, harness, 30);
+    // LNG-8 just under the top of the list, as the first whole row on show.
+    const height = (await backlogRow(page, "LNG-8").boundingBox())?.height ?? 0;
+    const flush = await backlogRow(page, "LNG-8").evaluate((el, top) => el.getBoundingClientRect().top - top, list.top);
+    await list.scrollTo(flush);
+    const start = await list.scrolled();
+
+    await list.lift("LNG-12");
+    await list.moveTo(list.top + height / 2);
+    await page.waitForTimeout(600);
+    expect(await list.scrolled(), "the row aimed at has not moved").toBe(start);
+    await list.drop();
+    expect(inStatus(harness, list.projectId, "Backlog").slice(6, 9)).toEqual(["LNG-7", "LNG-12", "LNG-8"]);
+
+    // Picked up right at the top edge, where moving out would scroll.
+    await list.scrollTo(start + height - 24);
+    const edge = await list.scrolled();
+    await list.lift("LNG-8");
+    await page.waitForTimeout(400);
+    await list.moveTo((list.top + list.bottom) / 2);
+    expect(await list.scrolled(), "only taken away from the edge").toBe(edge);
+    await list.drop();
+  });
+});
+
+test("the Issues page scrolls under a row held at its edge", async ({ page, harness }) => {
+  test.setTimeout(120_000);
+  const repoPath = mkdtempSync(path.join(tmpdir(), "cockpit-it-issues-"));
+  try {
+    const projectId = await longList(page, harness, repoPath, 30);
+    await page.goto(`${harness.cockpitUrl}/issues`);
+    const grip = await backlogRow(page, "LNG-2").getByRole("button", { name: "Drag to reorder" }).boundingBox({ timeout: 20_000 });
+    if (!grip) throw new Error("the row has no handle on the page");
+    const x = grip.x + grip.width / 2;
+    await page.mouse.move(x, grip.y + grip.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    const bottom = page.viewportSize()?.height ?? 0;
+    await page.mouse.move(x, bottom / 2, { steps: 5 });
+    await page.mouse.move(x, bottom - 4, { steps: 5 });
+    await expect(backlogRow(page, "LNG-30")).toBeInViewport({ timeout: 15_000 });
+    await page.mouse.move(x, bottom / 2, { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(800);
+    expect(inStatus(harness, projectId, "Backlog").indexOf("LNG-2")).toBeGreaterThan(15);
   } finally {
     rmSync(repoPath, { recursive: true, force: true });
   }
