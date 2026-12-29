@@ -51,6 +51,32 @@ describe("mock-api server", () => {
     expect(body).toContain("event: message_stop");
   });
 
+  describe("a request for a session title", () => {
+    const ask = async (body: Record<string, unknown>) => {
+      const res = await fetch(`${baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer test-key" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [], ...body }),
+      });
+      return res.text();
+    };
+    const title = { output_config: { format: { type: "json_schema" } } };
+
+    it("does not take a turn's answer, whichever comes first", async () => {
+      server.setScript([{ events: textResponse("First turn") }, { events: textResponse("Second turn") }]);
+      expect(await ask(title)).toContain('{\\"title\\":\\"\\"}');
+      expect(await ask({})).toContain("First turn");
+      await ask(title);
+      expect(await ask({})).toContain("Second turn");
+    });
+
+    it("gets the script's own answer where it has one", async () => {
+      server.setScript([{ match: '"json_schema"', events: textResponse("Named by the test") }, { events: textResponse("First turn") }]);
+      expect(await ask(title)).toContain("Named by the test");
+      expect(await ask({})).toContain("First turn");
+    });
+  });
+
   it("echoes the requested model into message_start when builder is given one", async () => {
     server.setScript([{ events: textResponse("ok", "end_turn", { model: "claude-opus-4-7" }) }]);
 

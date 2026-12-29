@@ -5,7 +5,7 @@
 // it back when Claude Code sends POST /v1/messages requests.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { resetSeq } from "./builder";
+import { resetSeq, textResponse } from "./builder";
 import type { TurnScript } from "./types";
 
 export interface MockApiServer {
@@ -27,6 +27,14 @@ interface StoredRequest {
   body: string;
   headers: Record<string, string | string[] | undefined>;
 }
+
+/** What sets the CLI's request for a session title apart from a turn. */
+const TITLE_REQUEST = '"json_schema"';
+/** The CLI asks for a title beside a turn, and asks again until it has one.
+ *  Either request can arrive first, so one answered from the script takes a
+ *  turn's answer. A script can have an entry of its own for it. Otherwise it
+ *  gets this, an empty title, which leaves the session's name alone. */
+const NO_TITLE: TurnScript = { match: TITLE_REQUEST, events: textResponse('{"title":""}') };
 
 export function createMockApiServer(): Promise<MockApiServer> {
   return new Promise((resolve) => {
@@ -206,7 +214,7 @@ export function createMockApiServer(): Promise<MockApiServer> {
             return;
           }
 
-          const matched = script.find((t) => t.match && raw.includes(t.match));
+          const matched = [...script, NO_TITLE].find((t) => t.match && raw.includes(t.match));
           const turns = script.filter((t) => !t.match);
           const turn = matched ?? turns[turnIndex] ?? turns[turns.length - 1];
           if (!turn) {
