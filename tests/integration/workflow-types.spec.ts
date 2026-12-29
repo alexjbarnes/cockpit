@@ -346,6 +346,48 @@ test("a new issue being written is left alone when a workflow moves something be
   }
 });
 
+test("a new issue kept for a workflow that has since gone takes the main one", async ({ page, harness }) => {
+  const api = harness.cockpitUrl;
+  const repo = mkdtempSync(path.join(tmpdir(), "cockpit-it-wf-types-"));
+
+  try {
+    const project = await storefront(page, harness, repo);
+    const { id: onboarding } = await (
+      await page.request.post(`${api}/api/projects/${project.id}/workflow`, {
+        data: { name: "Supplier onboarding", statuses: ONBOARDING },
+      })
+    ).json();
+    // Written with the page narrowed to that workflow, so the form is on it.
+    await page.goto(`${api}/issues`);
+    await page.getByTestId("issues-project-filter").selectOption(project.id);
+    await page.getByTestId("issues-workflow-filter").selectOption(onboarding);
+    await page.getByRole("button", { name: "New Issue" }).click();
+    await expect(page.getByTestId("new-issue-workflow")).toHaveValue(onboarding);
+    await page.getByTestId("new-issue-title").fill("Onboard Example Supplies");
+
+    // Come back to with the page showing them all, it still is.
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Clear filters" }).click();
+    await page.getByRole("button", { name: "New Issue" }).click();
+    await expect(page.getByTestId("new-issue-workflow")).toHaveValue(onboarding);
+    await expect(page.getByTestId("new-issue-title")).toHaveValue("Onboard Example Supplies");
+
+    // With only the main one left there is no choice to correct it with.
+    const removed = await page.request.delete(`${api}/api/projects/${project.id}/workflow?workflow=${onboarding}`);
+    expect(removed.ok(), await removed.text()).toBe(true);
+    const listed = page.waitForResponse((r) => r.url().endsWith("/api/workflows"));
+    await page.reload();
+    await listed;
+    await page.getByRole("button", { name: "New Issue" }).click();
+    await expect(page.getByTestId("new-issue-title")).toHaveValue("Onboard Example Supplies");
+    await expect(page.getByTestId("new-issue-workflow")).toBeHidden();
+    await page.getByTestId("new-issue-create").click();
+    await expect(page).toHaveURL(`${api}/issues/SF-1`, { timeout: 15_000 });
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("a new issue made from a session's own list is given a workflow the same way", async ({ page, harness }) => {
   test.skip(!CLAUDE_AVAILABLE, `claude binary not found at ${CLAUDE_BIN} (set CLAUDE_BIN env)`);
   test.setTimeout(120_000);

@@ -7,6 +7,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import type { ProjectWorkflows } from "@/hooks/use-project-workflows";
 import { resolveProjectStatuses } from "@/lib/issue-display";
+import { forgetNewIssueDraft, keepNewIssueDraft, type NewIssueDraft, readNewIssueDraft } from "@/lib/new-issue-draft";
 import { statusesFor, trackStops, workflowChoices } from "@/lib/workflow-display";
 import type { Issue, Project } from "@/types";
 
@@ -25,9 +26,9 @@ interface NewIssueDialogProps {
 }
 
 /** Creating an issue from either list: the Issues page and the session
- *  header's modal. Shared so the two cannot drift. Mounted only while it is
- *  open, so each issue starts blank, and the list being read again behind it
- *  leaves what has been typed alone. */
+ *  header's modal. Shared so the two cannot drift. What is written is kept
+ *  until the issue is created or Cancel is pressed, however else the form is
+ *  left, and the list being read again behind it leaves it alone. */
 export function NewIssueDialog({ open, ...props }: NewIssueDialogProps) {
   return open ? <OpenNewIssueDialog {...props} /> : null;
 }
@@ -40,15 +41,8 @@ function OpenNewIssueDialog({
   defaultWorkflowId = "",
   onCreated,
 }: Omit<NewIssueDialogProps, "open">) {
-  // Null until it is picked. Until then each follows the page, whose projects
-  // and workflows can arrive after the dialog has opened.
-  const [pickedProject, setPickedProject] = useState<string | null>(null);
-  const [pickedWorkflow, setPickedWorkflow] = useState<string | null>(null);
-  const [pickedStatus, setPickedStatus] = useState<string | null>(null);
-  const [priority, setPriority] = useState("");
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [images, setImages] = useState<File[]>([]);
+  const [draft, setDraft] = useState(readNewIssueDraft);
+  const { priority, title, description, images } = draft;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -59,22 +53,35 @@ function OpenNewIssueDialog({
       setError("Attach at most 10 images");
       return;
     }
-    setImages([...images, ...files]);
+    change({ images: [...images, ...files] });
     setError(null);
   }
 
-  const projectId = pickedProject ?? (defaultProjectId || projects[0]?.id || "");
-  const workflowId = pickedWorkflow ?? (projectId === defaultProjectId ? defaultWorkflowId : "");
+  // The project, workflow and status follow the page until they are picked: its
+  // projects and workflows can arrive after the dialog has opened. A kept draft
+  // can also name one that has been removed since.
+  const picked = projects.find((p) => p.id === draft.projectId);
+  const projectId = picked?.id ?? (defaultProjectId || projects[0]?.id || "");
   const boardStatuses = resolveProjectStatuses(projects.find((p) => p.id === projectId)).map((entry) => entry.name);
   const flows = workflows?.get(projectId) ?? [];
   const choices = workflowChoices(flows);
+  const offered = workflows === null || choices.some((choice) => (choice.id ?? "") === draft.workflowId);
+  const workflowId = (offered ? draft.workflowId : null) ?? (projectId === defaultProjectId ? defaultWorkflowId : "");
   const rules = flows.find((flow) => flow.id === (workflowId || null))?.workflow?.statuses ?? {};
   const path = trackStops(rules, boardStatuses).map((stop) => stop.status);
   // A status where only the project's other workflows do something is not on
   // offer, and one picked before the workflow was changed goes back to the start.
   const statusOptions = statusesFor(boardStatuses, flows, workflowId || null);
   const firstStatus = statusOptions.includes("Backlog") ? "Backlog" : (statusOptions[0] ?? "Backlog");
-  const status = pickedStatus !== null && statusOptions.includes(pickedStatus) ? pickedStatus : firstStatus;
+  const status = draft.status !== null && statusOptions.includes(draft.status) ? draft.status : firstStatus;
+
+  /** The draft goes with the project and workflow it was written under, so the
+   *  form comes back the same wherever it is opened next. */
+  function change(patch: Partial<NewIssueDraft>): void {
+    const next = { ...draft, projectId, ...(choices.length > 1 ? { workflowId } : {}), ...patch };
+    setDraft(next);
+    keepNewIssueDraft(next);
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -96,6 +103,7 @@ function OpenNewIssueDialog({
         setError(data.error || "Failed to create issue");
         return;
       }
+      forgetNewIssueDraft();
       onCreated(data.issue);
       onOpenChange(false);
     } catch {
@@ -119,11 +127,7 @@ function OpenNewIssueDialog({
               <label className="text-sm font-medium">Project</label>
               <select
                 value={projectId}
-                onChange={(e) => {
-                  setPickedProject(e.target.value);
-                  setPickedWorkflow(null);
-                  setPickedStatus(null);
-                }}
+                onChange={(e) => change({ projectId: e.target.value, workflowId: null, status: null })}
                 data-testid="new-issue-project"
                 className={`w-full ${SELECT_CLASS}`}
               >
@@ -142,7 +146,7 @@ function OpenNewIssueDialog({
                 <select
                   id="new-issue-workflow"
                   value={workflowId}
-                  onChange={(e) => setPickedWorkflow(e.target.value)}
+                  onChange={(e) => change({ workflowId: e.target.value })}
                   data-testid="new-issue-workflow"
                   className={`w-full ${SELECT_CLASS}`}
                 >
@@ -162,7 +166,7 @@ function OpenNewIssueDialog({
                 <label className="text-sm font-medium">Status</label>
                 <select
                   value={status}
-                  onChange={(e) => setPickedStatus(e.target.value)}
+                  onChange={(e) => change({ status: e.target.value })}
                   data-testid="new-issue-status"
                   className={`w-full ${SELECT_CLASS}`}
                 >
@@ -177,7 +181,7 @@ function OpenNewIssueDialog({
                 <label className="text-sm font-medium">Priority</label>
                 <select
                   value={priority}
-                  onChange={(e) => setPriority(e.target.value)}
+                  onChange={(e) => change({ priority: e.target.value })}
                   data-testid="new-issue-priority"
                   className={`w-full ${SELECT_CLASS}`}
                 >
@@ -193,7 +197,7 @@ function OpenNewIssueDialog({
               <label className="text-sm font-medium">Title</label>
               <Input
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => change({ title: e.target.value })}
                 placeholder="What needs doing?"
                 required
                 autoFocus
@@ -204,7 +208,7 @@ function OpenNewIssueDialog({
               <label className="text-sm font-medium">Description (optional)</label>
               <textarea
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => change({ description: e.target.value })}
                 onPaste={(e) => {
                   const pasted = Array.from(e.clipboardData.files).filter((file) => file.type.startsWith("image/"));
                   if (pasted.length === 0) return;
@@ -246,7 +250,7 @@ function OpenNewIssueDialog({
                       <button
                         type="button"
                         aria-label={`Remove ${file.name}`}
-                        onClick={() => setImages(images.filter((_, i) => i !== index))}
+                        onClick={() => change({ images: images.filter((_, i) => i !== index) })}
                         className="shrink-0 text-muted-foreground hover:text-destructive"
                       >
                         <X className="h-3.5 w-3.5" />
@@ -258,7 +262,14 @@ function OpenNewIssueDialog({
             </div>
             {error && <p className="text-sm text-destructive">{error}</p>}
             <div className="flex justify-end gap-2 pt-1">
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  forgetNewIssueDraft();
+                  onOpenChange(false);
+                }}
+              >
                 Cancel
               </Button>
               <Button type="submit" disabled={saving || !title.trim()} data-testid="new-issue-create">
