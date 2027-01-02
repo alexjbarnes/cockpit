@@ -4,7 +4,7 @@
 // an issue whose run did not end well.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -751,6 +751,55 @@ describe("where an agent works", () => {
     expect(second.destroyed).toBe(true);
   });
 
+  describe("once main has moved on too", () => {
+    /** Commit a file in one of the repository's checkouts, past its hooks. */
+    function commitIn(cwd: string, file: string, text: string): void {
+      mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+      writeFileSync(path.join(cwd, file), text);
+      const run = (...args: string[]) =>
+        execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd, stdio: "ignore" });
+      run("add", ".");
+      run("commit", "-q", "--no-verify", "-m", file);
+    }
+    /** An issue planned in its worktree, with `file` changed there and on main,
+     *  and now handed to the agent that builds it. */
+    async function planned(file: string): Promise<{ issue: Issue; worktree: string }> {
+      gitRepo();
+      writeFileSync(path.join(repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      setup({ ...RULES, Refining: { ...PLAN, workspace: "worktree" }, Implementation: { ...BUILD, workspace: "worktree" } });
+      saveProject({ ...project, baseBranch: "main" });
+      const issue = makeIssue("Refining");
+      engine.fill();
+      await until(() => sm.sessions.length === 1);
+      const [{ id, cwd }] = sm.sessions;
+      commitIn(cwd, file, "On the branch.\n");
+      commitIn(repo, file, "On main.\n");
+      moveAs(issue.key, "Plan Review", runActor(issue.key));
+      sm.endTurn(id);
+      moveAs(issue.key, "Implementation", USER);
+      engine.fill();
+      return { issue, worktree: cwd };
+    }
+
+    it("starts the next agent when the two differ only in the graph, whatever the project's checks say", async () => {
+      const file = ".graphene/facts/style.md";
+      const { issue, worktree } = await planned(file);
+      await until(() => sm.sessions.length === 2);
+      expect(sm.sessions[1].cwd).toBe(worktree);
+      expect(readFileSync(path.join(worktree, file), "utf-8")).toBe("On the branch.\nOn main.\n");
+      expect(getIssue(issue.key)?.attention).toBeUndefined();
+    });
+
+    it("holds the issue when they changed the same code, and names it", async () => {
+      const { issue, worktree } = await planned("README.md");
+      await until(() => !!getIssue(issue.key)?.attention);
+      expect(getIssue(issue.key)?.attention?.reason).toBe(
+        `Its worktree is not ready: Could not bring ${worktree} up to date with main: both sides changed README.md`,
+      );
+      expect(sm.sessions).toHaveLength(1);
+    });
+  });
+
   it("holds the issue when the skill is in the project's folder but not in the issue's worktree", async () => {
     gitRepo();
     // Written after the commit the worktree is cut from, and never committed.
@@ -772,7 +821,7 @@ describe("where an agent works", () => {
     const issue = makeIssue("Refining");
     engine.fill();
     await until(() => !!getIssue(issue.key)?.attention);
-    expect(getIssue(issue.key)?.attention?.reason).toContain("Its worktree could not be made");
+    expect(getIssue(issue.key)?.attention?.reason).toContain("Its worktree is not ready");
     expect(getIssue(issue.key)?.attention?.reason).toContain("not a git repository");
     expect(sm.sessions).toHaveLength(0);
     expect(engine.activity().slots.used).toBe(0);

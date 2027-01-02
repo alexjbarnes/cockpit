@@ -2,7 +2,7 @@
 // An issue's worktree and a job run's differ in how long they last and in what
 // becomes of the work in them. What they have in common is here.
 
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { userEnv } from "./child-env";
@@ -10,6 +10,9 @@ import { getCockpitDir } from "./paths";
 
 /** Long enough for a fetch over a slow link; a hung git must not hold a slot for ever. */
 const GIT_TIMEOUT_MS = 120_000;
+/** How long a git that took too long is then given to stop, and its hooks to clean up. */
+const GIT_GRACE_MS = 10_000;
+const MAX_OUTPUT = 64 * 1024 * 1024;
 
 /** The folder every worktree cockpit makes is in. */
 export function worktreesRoot(): string {
@@ -89,30 +92,98 @@ function reason(said: string): string {
   return lines.slice(-3).join(" ");
 }
 
+/** The command being run, past the settings given before it: `git commit`. */
+function commandName(args: string[]): string {
+  return `git ${args.find((arg, i) => !arg.startsWith("-") && args[i - 1] !== "-c")}`;
+}
+
+/** Windows has no process groups to start git in, or to stop it by. */
+const GROUPS = process.platform !== "win32";
+
+/**
+ * Stop git and everything it started, which are a process group of their own,
+ * and wait for them to have gone. They are asked first, since a hook may have
+ * something to put away, and killed if they are still there after `graceMs`.
+ */
+async function stopGroup(pid: number, graceMs: number): Promise<void> {
+  const signal = (name: NodeJS.Signals | 0): boolean => {
+    try {
+      return process.kill(GROUPS ? -pid : pid, name);
+    } catch {
+      return false;
+    }
+  };
+  signal("SIGTERM");
+  const until = Date.now() + graceMs;
+  while (signal(0)) {
+    if (Date.now() >= until) {
+      signal("SIGKILL");
+      return;
+    }
+    await new Promise((next) => setTimeout(next, 50));
+  }
+}
+
+export interface GitOptions {
+  input?: string;
+  timeoutMs?: number;
+  graceMs?: number;
+}
+
 /** What git printed, untouched. Rejects with git's own words, and its exit code as `code`. */
-export function gitOutput(dir: string, args: string[], input?: string): Promise<string> {
+export function gitOutput(dir: string, args: string[], options: GitOptions = {}): Promise<string> {
+  const { input, timeoutMs = GIT_TIMEOUT_MS, graceMs = GIT_GRACE_MS } = options;
   return new Promise((done, reject) => {
-    const child = execFile(
-      "git",
-      ["-C", dir, ...args],
-      {
-        timeout: GIT_TIMEOUT_MS,
-        maxBuffer: 64 * 1024 * 1024,
-        // A checkout runs the repository's own hooks, which are the user's
-        // programs and not the server's. Nobody is there to be asked for a
-        // password, so a remote that wants one is an error and not a wait.
-        env: { ...userEnv(), GIT_TERMINAL_PROMPT: "0" } as unknown as NodeJS.ProcessEnv,
-      },
-      (err, stdout, stderr) => {
-        if (!err) return done(stdout);
-        const said = err.killed ? `git ${args[0]} was stopped after ${GIT_TIMEOUT_MS / 60_000} minutes` : stderr || err.message;
-        reject(Object.assign(new Error(reason(said)), { code: err.code }));
-      },
-    );
-    if (input === undefined) return;
+    const child = spawn("git", ["-C", dir, ...args], {
+      // A checkout runs the repository's own hooks, which are the user's
+      // programs and not the server's. Nobody is there to be asked for a
+      // password, so a remote that wants one is an error and not a wait.
+      env: { ...userEnv(), GIT_TERMINAL_PROMPT: "0" } as unknown as NodeJS.ProcessEnv,
+      detached: GROUPS,
+    });
+    let stdout = "";
+    let stderr = "";
+    let stopped = "";
+    let gone = Promise.resolve();
+    const stop = (why: string) => {
+      // Once git has ended, only something a hook left running can be holding
+      // its output open. That is not waited for, and is let be.
+      const ended = child.exitCode !== null || child.signalCode !== null;
+      if (!ended && !stopped && child.pid) {
+        stopped = why;
+        gone = stopGroup(child.pid, graceMs);
+      }
+      void gone.then(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      });
+    };
+    const timer = setTimeout(() => stop(`was stopped after ${timeoutMs / 60_000} minutes`), timeoutMs);
+    child.stdout.setEncoding("utf-8").on("data", (text: string) => {
+      stdout += text;
+      if (stdout.length > MAX_OUTPUT) stop("printed too much");
+    });
+    child.stderr.setEncoding("utf-8").on("data", (text: string) => {
+      stderr += text;
+    });
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", async (code, signal) => {
+      clearTimeout(timer);
+      await gone;
+      if (code === 0 && !stopped) return done(stdout);
+      const said = reason(stderr);
+      const ended = signal ? `was killed (${signal})` : `failed with exit code ${code}`;
+      const message = stopped
+        ? [`${commandName(args)} ${stopped}`, said].filter(Boolean).join(": ")
+        : said || `${commandName(args)} ${ended}`;
+      reject(Object.assign(new Error(message), { code }));
+    });
     // git may end without reading it all, and says why itself.
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(input);
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
   });
 }
 

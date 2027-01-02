@@ -133,6 +133,8 @@ Issues waiting are taken most urgent first, then in board order, then oldest.
 
 An agent set to work in **the issue's own worktree** gets a git worktree and branch for that issue, which every agent on the issue shares. That is what lets several issues be worked in one repository at once. Cockpit makes it on the first run, starting from the project's base branch, and removes it when the issue is Done or Cancelled. The branch is left. Each run also gets a port of its own in `$COCKPIT_RUN_PORT`, for a skill that starts a server.
 
+Before each later run Cockpit merges the base branch into the issue's branch, unless the worktree has uncommitted work. It skips the repository's hooks that check a commit, since nobody is there to answer one. When both sides changed the same code, the merge is undone and the issue is held, naming the files. When only the notes in `.graphene/` conflict, what both sides wrote is kept and the run goes ahead.
+
 An agent can also be set to **carry on in the same session** when an issue comes back to its status, so a plan sent back is revised by the session that wrote it. If you are in the middle of a turn in that session yourself, it takes a fresh one.
 
 ## When a run does not end well

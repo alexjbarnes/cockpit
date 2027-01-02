@@ -7,10 +7,11 @@
 // the repository's history, and it outlives any one run, so the agent that
 // validates finds what the agent that built left.
 
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Issue, IssueWorkspace, Project } from "@/types";
-import { git, gitOk, inTurn, resolveBase, worktreesRoot } from "./git-worktree";
+import { git, gitOk, gitOutput, inTurn, resolveBase, worktreesRoot } from "./git-worktree";
+import { mergeGraphFile } from "./graph-merge";
 
 export function workspaceBranch(issueKey: string): string {
   return `issue/${issueKey.toUpperCase()}`;
@@ -26,12 +27,82 @@ async function identityArgs(dir: string): Promise<string[]> {
   return [...(name.trim() ? [] : ["-c", "user.name=Cockpit"]), ...(email.trim() ? [] : ["-c", "user.email=cockpit@localhost"])];
 }
 
+const words = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** A path a merge stopped at, with what each side has there and what both
+ *  started from, as the names git keeps them under. */
+interface Conflict {
+  path: string;
+  base?: string;
+  ours?: string;
+  theirs?: string;
+  /** A file, and not a link or another repository. */
+  file: boolean;
+}
+
+async function conflictsIn(worktree: string): Promise<Conflict[]> {
+  const found = new Map<string, Conflict>();
+  for (const line of (await gitOutput(worktree, ["ls-files", "--unmerged", "-z"])).split("\0")) {
+    const [, mode, name, stage, path] = /^(\d+) (\S+) ([123])\t([\s\S]+)$/.exec(line) ?? [];
+    if (!path) continue;
+    const conflict = found.get(path) ?? { path, file: true };
+    conflict[(["base", "ours", "theirs"] as const)[Number(stage) - 1]] = name;
+    conflict.file &&= mode.startsWith("100");
+    found.set(path, conflict);
+  }
+  return [...found.values()];
+}
+
+/** Settle a conflict in the graph with everything either side wrote. */
+async function settle(worktree: string, { path, base, ours, theirs, file }: Conflict): Promise<void> {
+  if (!ours || !theirs) {
+    // The other side removed it, or gave it another name. What is in it stays.
+    if (ours) await git(worktree, ["checkout", "HEAD", "--", path]);
+    else if (theirs) await git(worktree, ["checkout", "MERGE_HEAD", "--", path]);
+    else await git(worktree, ["rm", "--quiet", "--ignore-unmatch", "--", path]);
+    return;
+  }
+  if (!file) throw new Error(`${path} is not a file on both sides`);
+  const read = async (name: string | undefined) => (name ? gitOutput(worktree, ["cat-file", "blob", name]) : "");
+  const versions = { base: await read(base), ours: await read(ours), theirs: await read(theirs) };
+  writeFileSync(join(worktree, path), await mergeGraphFile(path, versions));
+  await git(worktree, ["add", "--", path]);
+}
+
+/**
+ * Finish a merge that git stopped at, when nothing but the graph is in the
+ * way. Graph files are notes on the code that every branch adds to, and a
+ * conflict in them is no reason to hold an issue whose code merged. Anything
+ * else is for a person to settle, and thrown with what it is.
+ */
+async function finishMerge(worktree: string, identity: string[], stopped: unknown): Promise<void> {
+  const conflicts = await conflictsIn(worktree);
+  if (conflicts.length === 0) throw stopped;
+  const code = conflicts.map((c) => c.path).filter((path) => !path.startsWith(".graphene/"));
+  if (code.length > 0) {
+    const more = code.length > 5 ? ` and ${code.length - 5} more` : "";
+    throw new Error(`both sides changed ${code.slice(0, 5).join(", ")}${more}`);
+  }
+  for (const conflict of conflicts) {
+    await settle(worktree, conflict).catch((err) => {
+      throw new Error(`the only conflicts are in .graphene/, and ${conflict.path} could not be settled: ${words(err)}`);
+    });
+  }
+  await git(worktree, [...identity, "commit", "--no-edit", "--no-verify"]).catch((err) => {
+    throw new Error(`the only conflicts were in .graphene/ and were settled, but git commit failed: ${words(err)}`);
+  });
+}
+
 /**
  * Bring a clean issue worktree up to date with the base before a new stage
  * works in it. The worktree is cut once and would otherwise stay on the base
  * as it was that day; a dirty one is someone's unfinished work and is left
- * alone. A merge that conflicts is aborted and reported rather than leaving
- * the worktree half-merged.
+ * alone. A merge that cannot be finished is aborted and reported rather than
+ * leaving the worktree half-merged.
+ *
+ * The project's checks are left out (`--no-verify`): they were there for each
+ * commit when it was made, and here nobody can answer one that refuses, or
+ * wait for one that takes its time.
  */
 async function refreshWorkspace(worktree: string, base: string): Promise<void> {
   const dirty = await git(worktree, ["status", "--porcelain"]).catch(() => "unreadable");
@@ -40,30 +111,10 @@ async function refreshWorkspace(worktree: string, base: string): Promise<void> {
   if (Number(behind) === 0) return;
   const identity = await identityArgs(worktree);
   try {
-    await git(worktree, [...identity, "merge", "--no-edit", base]);
+    await git(worktree, [...identity, "merge", "--no-edit", "--no-verify", base]).catch((err) => finishMerge(worktree, identity, err));
   } catch (err) {
-    // Graph files are generated documentation, and every branch that records
-    // what it learned edits the same node files as the base. A conflict there
-    // is not a code conflict, and holding the next stage on it wedges an
-    // issue whose code merged perfectly well. Keep this branch's graph and
-    // finish the merge; anything else is a real conflict and is aborted.
-    const conflicted = (await git(worktree, ["diff", "--name-only", "--diff-filter=U"]).catch(() => ""))
-      .split("\n")
-      .map((file) => file.trim())
-      .filter(Boolean);
-    if (conflicted.length > 0 && conflicted.every((file) => file.startsWith(".graphene/"))) {
-      try {
-        await git(worktree, ["checkout", "--ours", "--", ...conflicted]);
-        await git(worktree, ["add", "--", ...conflicted]);
-        await git(worktree, [...identity, "commit", "--no-edit"]);
-        return;
-      } catch {
-        // Fall through to the abort: a half-finished merge is worse than a
-        // reported failure.
-      }
-    }
     await gitOk(worktree, ["merge", "--abort"]);
-    throw new Error(`Could not bring ${worktree} up to date with ${base}: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`Could not bring ${worktree} up to date with ${base}: ${words(err)}`);
   }
 }
 

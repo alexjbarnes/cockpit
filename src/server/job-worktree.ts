@@ -208,7 +208,7 @@ function entries(output: string): string[] {
 /** The paths git would ignore in `dir`, whether or not they are there. */
 async function ignoredIn(dir: string, paths: string[]): Promise<string[]> {
   try {
-    return entries(await gitOutput(dir, ["check-ignore", "-z", "--stdin"], paths.map((p) => `${p}\0`).join("")));
+    return entries(await gitOutput(dir, ["check-ignore", "-z", "--stdin"], { input: paths.map((p) => `${p}\0`).join("") }));
   } catch (err) {
     // How it says that none of them are.
     if ((err as { code?: unknown }).code === 1) return [];

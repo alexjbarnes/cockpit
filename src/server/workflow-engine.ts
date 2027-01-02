@@ -501,7 +501,7 @@ export class WorkflowEngine {
       (err) => {
         if (this.live.get(key) !== live) return;
         this.live.delete(key);
-        this.flag(issue.key, work, `Its worktree could not be made: ${err instanceof Error ? err.message : String(err)}`);
+        this.flag(issue.key, work, `Its worktree is not ready: ${err instanceof Error ? err.message : String(err)}`);
         this.kick();
       },
     );
