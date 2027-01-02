@@ -7,81 +7,13 @@
 // the repository's history, and it outlives any one run, so the agent that
 // validates finds what the agent that built left.
 
-import { execFile } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Issue, IssueWorkspace, Project } from "@/types";
-import { getCockpitDir } from "./paths";
-
-/** Long enough for a fetch over a slow link; a hung git must not hold a slot for ever. */
-const GIT_TIMEOUT_MS = 120_000;
-
-export function workspaceRoot(): string {
-  return join(getCockpitDir(), "worktrees");
-}
+import { git, gitOk, inTurn, resolveBase, worktreesRoot } from "./git-worktree";
 
 export function workspaceBranch(issueKey: string): string {
   return `issue/${issueKey.toUpperCase()}`;
-}
-
-function git(repo: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile("git", ["-C", repo, ...args], { timeout: GIT_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) reject(new Error((stderr || err.message).trim().split("\n").slice(-3).join(" ")));
-      else resolve(stdout.trim());
-    });
-  });
-}
-
-/** Whether a git command succeeds, for the questions git answers by exit code. */
-function gitOk(repo: string, args: string[]): Promise<boolean> {
-  return git(repo, args).then(
-    () => true,
-    () => false,
-  );
-}
-
-// One git command tree at a time per repository. Two `worktree add`s racing
-// in one repository can each find the other's lock and fail.
-const queues = new Map<string, Promise<unknown>>();
-function inTurn<T>(repo: string, task: () => Promise<T>): Promise<T> {
-  const next = (queues.get(repo) ?? Promise.resolve()).then(task, task);
-  queues.set(
-    repo,
-    next.catch(() => {}),
-  );
-  return next;
-}
-
-/**
- * What an issue's branch starts from. The project's base branch as the remote
- * has it, when there is a remote and it could be fetched; else the local
- * branch of that name; and with no base branch named, whatever the remote
- * calls its default, or failing that the commit the repository is on.
- */
-async function resolveBase(repo: string, baseBranch: string | undefined): Promise<string> {
-  const hasRemote = await gitOk(repo, ["remote", "get-url", "origin"]);
-  if (baseBranch) {
-    if (hasRemote && !(await gitOk(repo, ["fetch", "origin", baseBranch]))) {
-      throw new Error(`Could not fetch "${baseBranch}" from origin in ${repo}`);
-    }
-    if (await gitOk(repo, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${baseBranch}`])) return `origin/${baseBranch}`;
-    if (await gitOk(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${baseBranch}`])) return baseBranch;
-    throw new Error(`The base branch "${baseBranch}" does not exist in ${repo}`);
-  }
-  if (hasRemote) {
-    if (!(await gitOk(repo, ["fetch", "origin"]))) {
-      throw new Error(`Could not fetch origin in ${repo}`);
-    }
-    const head = await git(repo, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).catch(() => "");
-    if (head) return head;
-    // A clone that never had its remote HEAD set: the branch the remote
-    // actually has beats whatever this checkout happens to be on.
-    for (const candidate of ["main", "master"]) {
-      if (await gitOk(repo, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${candidate}`])) return `origin/${candidate}`;
-    }
-  }
-  return "HEAD";
 }
 
 /** Git identity flags only for the halves a machine has not configured, so a
@@ -154,8 +86,8 @@ export function ensureWorkspace(project: Project, issue: Pick<Issue, "key" | "wo
     }
 
     const branch = workspaceBranch(issue.key);
-    const path = join(workspaceRoot(), `${basename(repo)}-${issue.key.toUpperCase()}`);
-    mkdirSync(workspaceRoot(), { recursive: true });
+    const path = join(worktreesRoot(), `${basename(repo)}-${issue.key.toUpperCase()}`);
+    mkdirSync(worktreesRoot(), { recursive: true });
     // Forget worktrees whose folders are gone, or git refuses the path as taken.
     await gitOk(repo, ["worktree", "prune"]);
     if (existsSync(join(path, ".git"))) {

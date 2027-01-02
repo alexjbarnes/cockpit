@@ -367,10 +367,13 @@ test("two issues are worked in their own worktrees, each with its own port, and 
   try {
     const { project } = await factory(page, harness, repo);
     await setRule(page, harness, project.id, "Refining", { ...PLAN_RULE, workspace: "worktree" });
+    // Nobody has told Claude Code to trust the project's folder, whose local
+    // settings it reads for a worktree of it too, and asks about first.
+    writeFileSync(path.join(harness.claudeDir, ".claude.json"), JSON.stringify({ theme: "dark", hasCompletedOnboarding: true }));
+    writeFileSync(path.join(repo, ".claude", "settings.local.json"), JSON.stringify({ env: { GREETING: "hello" } }));
 
     const keys = [await addIssue(page, harness, project.id, "First"), await addIssue(page, harness, project.id, "Second")];
     const tree = (key: string) => path.join(harness.configDir, "worktrees", `${path.basename(repo)}-${key}`);
-    for (const key of keys) harness.trustWorkDir(tree(key));
     harness.mock.setScript([
       TITLE,
       ...keys.flatMap((key) =>

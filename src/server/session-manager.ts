@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { v4 as uuidv4 } from "uuid";
 import { capBackgroundTasks, isTerminalTaskStatus, reconcileBackgroundTasks } from "@/lib/agent-tasks";
@@ -55,6 +55,7 @@ import type {
 import { debugLog, isDebugEnabled, logDiag, logRawLine } from "./debug-logger";
 import { getDefaults } from "./defaults";
 import { ONE_M_CREDITS_REQUIRED, type ParsedEvent, REQUEST_SETTLED, TURN_CONTINUES } from "./event-parser";
+import { checkoutOf, isCockpitWorktree } from "./git-worktree";
 import { getHarnessAdapter } from "./harness/registry";
 import { type HarnessProcess, type HarnessProcessCallbacks, type HarnessSpawnConfig, StartCancelledError } from "./harness/types";
 import type { PermissionAnswerer } from "./hook-router";
@@ -417,34 +418,6 @@ function enforceableSandbox(config: SandboxConfig): SandboxConfig {
     // would lose the one path its prompt tells it to write to.
     ...(config.jobStorageDir ? { jobStorageDir: config.jobStorageDir } : {}),
   };
-}
-
-/**
- * The checkout a directory belongs to: where its nearest .git entry lives,
- * the git dir that entry names, and whether it is a linked worktree (a .git
- * file) rather than a checkout's own .git directory.
- */
-function checkoutOf(dir: string): { root: string; gitDir: string; linked: boolean } | null {
-  let at = path.resolve(dir);
-  for (;;) {
-    const entry = path.join(at, ".git");
-    if (existsSync(entry)) {
-      try {
-        if (statSync(entry).isFile()) {
-          const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(entry, "utf-8"));
-          if (match) return { root: at, gitDir: path.resolve(at, match[1].trim()), linked: true };
-        } else {
-          return { root: at, gitDir: entry, linked: false };
-        }
-      } catch {
-        // A .git entry that cannot be read says nothing about the checkout.
-      }
-      return null;
-    }
-    const parent = path.dirname(at);
-    if (parent === at) return null;
-    at = parent;
-  }
 }
 
 /**
@@ -3794,6 +3767,12 @@ Additional Cockpit rules beyond the CLI's defaults:
     // an agent this spawn starts.
     session.agentsKilledBaselinePending = true;
     try {
+      // An adapter makes a folder that is not there, for a session in a new
+      // one. A worktree that has been removed would come back empty, and
+      // Claude Code would ask whether to trust it.
+      if (isCockpitWorktree(config.cwd) && !existsSync(config.cwd)) {
+        throw new Error(`The worktree this session worked in has been removed, so it cannot carry on there: ${config.cwd}`);
+      }
       handle = adapter.spawn(config);
     } catch (err) {
       session.spawning = false;
@@ -3845,11 +3824,11 @@ Additional Cockpit rules beyond the CLI's defaults:
         // can fix from here, so it goes out as its own signal and the client
         // offers the grant. Everything else is just an error.
         if (err instanceof UntrustedWorkspaceError) {
-          logDiag(sessionId, "spawn:untrusted-workspace", { cwd: err.cwd });
+          logDiag(sessionId, "spawn:untrusted-workspace", { folder: err.folder });
           // Still up, at a question nobody can answer. Trusting the directory
           // starts another.
           handle.kill();
-          this.emitSystem(session, sessionId, `__untrusted_dir::${err.cwd}`);
+          this.emitSystem(session, sessionId, `__untrusted_dir::${err.folder}`);
           session.info.status = "idle";
           session.emitter.emit("status", sessionId, "idle");
           return;

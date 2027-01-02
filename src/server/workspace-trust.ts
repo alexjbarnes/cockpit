@@ -1,6 +1,9 @@
+import { existsSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { rememberClaudeConfig } from "@/server/claude-config-guard";
 import { readClaudeUserConfig, updateClaudeUserConfig } from "@/server/claude-user-config";
+import { checkoutOf, isWithin, mainCheckoutOf } from "@/server/git-worktree";
 
 /**
  * Pre-accept the CLI's workspace-trust dialog for a directory cockpit is about
@@ -25,21 +28,38 @@ import { readClaudeUserConfig, updateClaudeUserConfig } from "@/server/claude-us
  * be one a reader can never catch half-done.
  */
 
+/**
+ * Where the CLI notes trust for a session in `dir`: at the top of the
+ * repository's main checkout, for a folder in that checkout or in a worktree of
+ * it. It keeps the repository's local settings there too, and once there are
+ * some it asks about that folder, whatever is noted on the one the session is
+ * in.
+ */
+export function trustedFolder(dir: string): string {
+  const at = existsSync(dir) ? realpathSync(dir) : path.resolve(dir);
+  const checkout = checkoutOf(at);
+  if (!checkout) return at;
+  const root = mainCheckoutOf(checkout) ?? checkout.root;
+  // Not a home folder kept in git, for the sake of one folder in it.
+  return isWithin(root, homedir()) ? at : root;
+}
+
 /** Whether the CLI already trusts `dir`, i.e. it will not raise its dialog. */
 export function isDirectoryTrusted(dir: string): boolean {
   const read = readClaudeUserConfig();
   if (!read) return false;
   const projects = read.data.projects as Record<string, { hasTrustDialogAccepted?: boolean }> | undefined;
-  return projects?.[path.resolve(dir)]?.hasTrustDialogAccepted === true;
+  return projects?.[trustedFolder(dir)]?.hasTrustDialogAccepted === true;
 }
 
 /**
  * Record trust for a directory, on the user's say-so.
  *
- * Two callers, both of which are that say-so: the "Trust this directory"
- * button on a session that could not start, and a scheduled job about to run
- * in a directory its author chose. Neither is cockpit deciding for itself, so
- * there is no fence here — the caller owns the decision.
+ * Three callers, all of which are that say-so: the "Trust this directory"
+ * button on a session that could not start, a scheduled job about to run in a
+ * directory its author chose, and a workflow's run in its project's folder or
+ * in a worktree of it. None is cockpit deciding for itself, so there is no
+ * fence here — the caller owns the decision.
  *
  * A job used to be fenced to cockpit's own scratchpads, on the reasoning that
  * a job's own cwd points at the user's real code. That was the wrong line: a
@@ -48,7 +68,7 @@ export function isDirectoryTrusted(dir: string): boolean {
  * directory is a far larger grant than trust already.
  */
 export function trustDirectory(dir: string): boolean {
-  const key = path.resolve(dir);
+  const key = trustedFolder(dir);
   const wrote = updateClaudeUserConfig((data) => {
     const projects = (data.projects ?? {}) as Record<string, Record<string, unknown>>;
     const existing = projects[key];

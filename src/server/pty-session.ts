@@ -2,6 +2,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { type IPty, spawn } from "node-pty";
 import { userEnv } from "./child-env";
 import { appendToBuffer } from "./terminal-buffer";
+import { isDirectoryTrusted, trustedFolder } from "./workspace-trust";
 
 const TEXT_TO_ENTER_DELAY_MS = 300;
 // Pause between the "clear line" write and typing the text. Sent back-to-back they
@@ -26,13 +27,14 @@ const REPL_SETTLE_MAX_MS = 2000;
 const REPL_POLL_MS = 50;
 
 /**
- * The CLI is sitting on its workspace-trust dialog for `cwd` and cockpit cannot
- * answer it. Typed so the session layer can offer the one-click grant instead
- * of surfacing a spawn failure nobody can act on.
+ * The CLI is sitting on its workspace-trust dialog and cockpit cannot answer
+ * it. Typed so the session layer can offer the one-click grant instead of
+ * surfacing a spawn failure nobody can act on. `folder` is the one a yes would
+ * be for, which is the whole repository's when the session is inside one.
  */
 export class UntrustedWorkspaceError extends Error {
-  constructor(readonly cwd: string) {
-    super(`The Claude CLI does not trust ${cwd}`);
+  constructor(readonly folder: string) {
+    super(`The Claude CLI does not trust ${folder}`);
     this.name = "UntrustedWorkspaceError";
   }
 }
@@ -252,6 +254,10 @@ export class PtySession {
    * transcript, no mention of trust, on a directory it had run in for weeks.
    */
   private async handleTrustDialog(): Promise<void> {
+    // It is known by its words, which a resumed conversation can quote on the
+    // same screen. A folder noted as trusted is not asked about, so there any
+    // such words are the conversation's.
+    if (isDirectoryTrusted(this.opts.cwd)) return;
     const deadline = Date.now() + TRUST_DIALOG_WINDOW_MS;
     while (Date.now() < deadline) {
       if (this.exited) return;
@@ -264,19 +270,20 @@ export class PtySession {
         // waits and then says so.
         await sleep(2000);
         if (this.exited || !this.trustDialogOnScreen()) return;
-        throw new UntrustedWorkspaceError(this.opts.cwd);
+        throw new UntrustedWorkspaceError(trustedFolder(this.opts.cwd));
       }
       if (this.cleanOutput().length > REPL_READY_MIN_BYTES) return;
       await sleep(200);
     }
   }
 
-  /** Whether the trust dialog is what is currently on screen. Matched
+  /** Whether the trust dialog is what is currently on screen. It asks about a
+   *  folder, or about a repository when that is not opened at its top. Matched
    *  space-blind: the TUI paints each row a character at a time with cursor
    *  moves between, so the ANSI-stripped screen keeps no spaces inside a row. */
   private trustDialogOnScreen(): boolean {
     const flat = this.cleanOutput().replace(/\s+/g, "").toLowerCase();
-    return flat.includes("yes,itrustthisfolder") || flat.includes("isthisaprojectyou");
+    return /yes,itrustthis(folder|repository|directory)/.test(flat) || flat.includes("isthisaprojectyou");
   }
 
   private async waitForReplReady(): Promise<void> {

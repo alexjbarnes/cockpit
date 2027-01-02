@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { onSessionAttention, onSessionQuestionAnswered, onSessionRequestResolved } from "@/server/session-attention";
 
@@ -149,6 +150,7 @@ vi.mock("@/server/transcript-watcher", () => {
 
 import type { ProgramStatusSnapshot } from "@/lib/program-status";
 import { ONE_M_CREDITS_REQUIRED, type ParsedEvent, REQUEST_SETTLED } from "@/server/event-parser";
+import { worktreesRoot } from "@/server/git-worktree";
 import { buildContent } from "@/server/harness/claude-stream-adapter";
 import { SessionManager } from "@/server/session-manager";
 import { getSessionPrefs, setSessionPrefs } from "@/server/session-prefs";
@@ -5900,6 +5902,29 @@ describe("SessionManager", () => {
 
       expect(s.compacting).toBe(false);
       expect(emitted).toContain("__compact::done");
+    });
+
+    // An adapter makes a missing folder, so this would start in an empty one.
+    it("does not start a session in a worktree of cockpit's that has been removed", async () => {
+      const { existsSync, mkdirSync } = await import("node:fs");
+      const gone = path.join(worktreesRoot(), "storefront-tidy-0f1e2d3c");
+      const session = manager.createSession(gone);
+      const s = (manager as any).sessions.get(session.id)!;
+      const errors: string[] = [];
+      s.emitter.on("error", (_id: string, err: string) => errors.push(err));
+      const mockSpawn = vi.mocked(spawn);
+      const before = mockSpawn.mock.calls.length;
+
+      (manager as any).spawnProcess(s, session.id, "carry on");
+      expect(errors).toEqual([`The worktree this session worked in has been removed, so it cannot carry on there: ${gone}`]);
+      expect(mockSpawn.mock.calls.length).toBe(before);
+      expect(existsSync(gone)).toBe(false);
+      expect(s.info.status).toBe("idle");
+      expect(s.harnessProcess).toBeNull();
+
+      mkdirSync(gone, { recursive: true });
+      (manager as any).spawnProcess(s, session.id, "carry on");
+      expect(mockSpawn.mock.calls.length).toBe(before + 1);
     });
 
     it("emits error on process error event", () => {

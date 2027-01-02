@@ -30,6 +30,9 @@ vi.mock("node:fs", () => ({
   statSync: () => ({ mode: 0o755, size: 100 }),
 }));
 
+const trust = vi.hoisted(() => ({ noted: false }));
+vi.mock("@/server/workspace-trust", () => ({ isDirectoryTrusted: () => trust.noted, trustedFolder: (dir: string) => `the top of ${dir}` }));
+
 import { PtySession } from "@/server/pty-session";
 
 function newSession(): PtySession {
@@ -154,8 +157,14 @@ describe("PtySession startup readiness", () => {
 describe("PtySession workspace trust", () => {
   const TRUST_DIALOG =
     "\x1b[?25l────────────\nAccessingworkspace:\n/tmp\n\nQuicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?\n\n❯No,exit\nYes,Itrustthisfolder\n\nEntertoconfirm·Esctocancel\n";
+  // Opened anywhere in a repository but at its top (CLI 2.1.357).
+  const TRUST_REPOSITORY_DIALOG =
+    "\x1b[?25l────────────\nTrustthisrepository?\n│/repo│\n│Openedfrom/repo/apps/web│\nFilesherecanruncodewithoutasking.\n\n❯No,exit\nYes,Itrustthisrepository\n\nentertoconfirm·esctocancel\n";
 
-  it("fails with a typed error naming the directory when the dialog will not clear", async () => {
+  it.each([
+    ["folder", TRUST_DIALOG],
+    ["repository", TRUST_REPOSITORY_DIALOG],
+  ])("fails with a typed error naming what to trust when the dialog about a %s will not clear", async (_what, dialog) => {
     vi.useFakeTimers();
     try {
       const session = newSession();
@@ -167,19 +176,37 @@ describe("PtySession workspace trust", () => {
       started.catch(() => {});
       await vi.advanceTimersByTimeAsync(0);
       mockPty.write.mockClear();
-      emit(TRUST_DIALOG);
+      emit(dialog);
       // 2s later the dialog is still on screen.
       await vi.advanceTimersByTimeAsync(2500);
-      emit(TRUST_DIALOG);
+      emit(dialog);
       await vi.advanceTimersByTimeAsync(100);
 
-      await expect(started).rejects.toMatchObject({ name: "UntrustedWorkspaceError", cwd: "/tmp" });
+      await expect(started).rejects.toMatchObject({ name: "UntrustedWorkspaceError", folder: "the top of /tmp" });
       // Nothing is typed at it. The highlight opens on "No, exit", so an Enter
       // here — which this used to send on seeing the word "trust" on screen —
       // chooses Exit: the CLI quit with code 1 and the session showed "claude
       // exited during startup" instead of asking about trust.
       expect(mockPty.write).not.toHaveBeenCalledWith("\r");
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A resumed conversation is painted on the same screen, and one about trust
+  // can quote the dialog word for word.
+  it("pays its words no heed in a folder that is already trusted", async () => {
+    vi.useFakeTimers();
+    trust.noted = true;
+    try {
+      const session = newSession();
+      const started = session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      emit(FIRST_BURST + TRUST_DIALOG + TRUST_REPOSITORY_DIALOG);
+      await vi.advanceTimersByTimeAsync(5000);
+      await expect(started).resolves.toBeUndefined();
+    } finally {
+      trust.noted = false;
       vi.useRealTimers();
     }
   });

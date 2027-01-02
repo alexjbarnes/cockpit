@@ -56,6 +56,18 @@ describe("a transcript the CLI moved", () => {
     expect(transcriptExists(sessionId, repo)).toBe(true);
   });
 
+  it("is looked for again when asked whether it exists, however lately it was not there", () => {
+    const sessionId = randomUUID();
+    mkdirSync(folderFor(repo), { recursive: true });
+    const home = path.join(folderFor(repo), `${sessionId}.jsonl`);
+    expect(getTranscriptPath(sessionId, repo)).toBe(home);
+
+    const written = writeTranscript(worktree, sessionId);
+    expect(getTranscriptPath(sessionId, repo), "a search is not repeated for a moment").toBe(home);
+    expect(transcriptExists(sessionId, repo)).toBe(true);
+    expect(getTranscriptPath(sessionId, repo)).toBe(written);
+  });
+
   it("is read from its new folder", async () => {
     const sessionId = randomUUID();
     writeTranscript(repo, sessionId);

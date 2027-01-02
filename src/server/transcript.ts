@@ -560,9 +560,13 @@ const movedTranscripts = new Map<string, string>();
 const missingAt = new Map<string, number>();
 const MISSING_RECHECK_MS = 2000;
 
+function searchKey(sessionId: string): string {
+  return `${path.join(getClaudeDir(), "projects")}\0${sessionId}`;
+}
+
 function findMovedTranscript(sessionId: string): string | null {
   const projectsDir = path.join(getClaudeDir(), "projects");
-  const key = `${projectsDir}\0${sessionId}`;
+  const key = searchKey(sessionId);
   const known = movedTranscripts.get(key);
   if (known !== undefined) {
     if (existsSync(known)) return known;
@@ -586,7 +590,11 @@ function findMovedTranscript(sessionId: string): string | null {
   return null;
 }
 
+/** Whether a session has a conversation on disk. Always looks, however lately a
+ *  search failed: a session wrongly said to have none is started as a new one,
+ *  and forgets what was in it. */
 export function transcriptExists(sessionId: string, cwd: string): boolean {
+  missingAt.delete(searchKey(sessionId));
   return existsSync(getTranscriptPath(sessionId, cwd));
 }
 

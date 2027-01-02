@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ensureWorkspace, removeWorkspace, workspaceBranch, workspaceRoot } from "@/server/issue-workspace";
+import { worktreesRoot } from "@/server/git-worktree";
+import { ensureWorkspace, removeWorkspace, workspaceBranch } from "@/server/issue-workspace";
 import { heldRunPorts, releaseRunPorts, reserveRunPort } from "@/server/run-ports";
 import type { Project } from "@/types";
 
@@ -45,7 +46,7 @@ describe("an issue's worktree", () => {
     const ws = await ensureWorkspace(project(), { key: "ck-7" });
     expect(ws.branch).toBe("issue/CK-7");
     expect(ws.base).toBe("HEAD");
-    expect(ws.path).toBe(path.join(workspaceRoot(), "cockpit-CK-7"));
+    expect(ws.path).toBe(path.join(worktreesRoot(), "cockpit-CK-7"));
     expect(git(ws.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe("issue/CK-7");
     expect(existsSync(path.join(ws.path, "README.md"))).toBe(true);
     expect(workspaceBranch("ck-7")).toBe("issue/CK-7");

@@ -3,7 +3,19 @@
 // into it, and the run reported "went idle without producing any assistant
 // message" with no transcript and no mention of trust. Cockpit creates those
 // directories, so it grants the trust up front.
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -60,10 +72,10 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-// Two callers, both of them the user's say-so: the "Trust this directory"
-// button on a session that could not start, and a scheduled job about to run
-// unattended in a directory its author chose. There is no fence — cockpit never
-// decides this for itself.
+// Every caller is the user's say-so: the "Trust this directory" button on a
+// session that could not start, and a scheduled job or a workflow's run about to
+// go unattended in a directory somebody chose for it. There is no fence —
+// cockpit never decides this for itself.
 describe("trustDirectory and isDirectoryTrusted", () => {
   it("reports an untrusted directory as untrusted, then trusted once granted", () => {
     writeConfig({ projects: {} });
@@ -146,6 +158,76 @@ describe("a granted trust is recorded at once", () => {
       trustedProjects: string[];
     };
     expect(snapshot.trustedProjects).toContain(dir);
+  });
+});
+
+// Told yes in its own dialog, Claude Code notes it at the top of the
+// repository's main checkout, wherever in the repository the session is. It
+// reads the repository's local settings from there, and with some there it asks
+// again however the folder of the session itself is marked.
+describe("where trust is noted for a folder in a git repository", () => {
+  let repo: string;
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "protocol.file.allow=always", ...args], { cwd });
+  /** The folders marked trusted once `dir` has been. */
+  function noted(dir: string): string[] {
+    writeConfig({ projects: {} });
+    expect(trustDirectory(dir), dir).toBe(true);
+    expect(isDirectoryTrusted(dir), dir).toBe(true);
+    expect(trustDirectory(dir), "once is enough").toBe(false);
+    return Object.keys(readConfig().projects ?? {});
+  }
+
+  beforeEach(() => {
+    root = realpathSync(root);
+    repo = path.join(root, "repo");
+    mkdirSync(path.join(repo, "apps/web"), { recursive: true });
+    writeFileSync(path.join(repo, "apps/web/index.ts"), "export {};\n");
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "init");
+  });
+
+  it("is the main checkout, for a folder in it or in a worktree of it", () => {
+    const worktree = path.join(root, "worktree");
+    git(repo, "worktree", "add", "-q", "-b", "side", worktree);
+    symlinkSync(repo, path.join(root, "link"));
+    for (const dir of [repo, `${repo}/`, "repo/apps/web", "worktree", "worktree/apps/web", "link", "link/apps/web"]) {
+      expect(noted(path.resolve(root, dir)), dir).toEqual([repo]);
+    }
+  });
+
+  it("is the checkout itself for a submodule, or a worktree of a bare repository", () => {
+    git(root, "clone", "-q", "--bare", repo, "bare.git");
+    git(repo, "submodule", "add", "-q", path.join(root, "bare.git"), "lib");
+    expect(noted(path.join(repo, "lib/apps/web"))).toEqual([path.join(repo, "lib")]);
+    git(path.join(root, "bare.git"), "worktree", "add", "-q", "-b", "side", path.join(root, "worktree"));
+    expect(noted(path.join(root, "worktree"))).toEqual([path.join(root, "worktree")]);
+  });
+
+  it("is never another repository that a folder merely says it belongs to", () => {
+    const worktree = path.join(root, "worktree");
+    git(repo, "worktree", "add", "-q", "-b", "side", worktree);
+    const stranger = path.join(root, "stranger");
+    mkdirSync(stranger);
+    for (const claim of ["worktree", "nothing"]) {
+      writeFileSync(path.join(stranger, ".git"), `gitdir: ${path.join(repo, ".git/worktrees", claim)}\n`);
+      expect(noted(stranger), claim).toEqual([stranger]);
+    }
+  });
+
+  it("is the folder when the repository is the user's home, or there is none", () => {
+    const home = process.env.HOME;
+    process.env.HOME = repo;
+    try {
+      expect(noted(path.join(repo, "apps/web"))).toEqual([path.join(repo, "apps/web")]);
+      process.env.HOME = path.join(repo, "apps");
+      expect(noted(path.join(repo, "apps/web"))).toEqual([path.join(repo, "apps/web")]);
+    } finally {
+      process.env.HOME = home;
+    }
+    mkdirSync(path.join(root, "plain"));
+    expect(noted(path.join(root, "plain"))).toEqual([path.join(root, "plain")]);
   });
 });
 
