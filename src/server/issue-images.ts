@@ -98,3 +98,15 @@ export function imagesForAgent(issue: Issue, markdown: string): string {
     return attachment?.url.startsWith("/") ? attachment.url : target;
   });
 }
+
+/** How many pictures stored with the issue `markdown` shows. One the issue
+ *  already had counts too: it is there to see, though nothing was copied. */
+export function countPictures(issue: Issue, markdown: string): number {
+  const shown = new Set<string>();
+  mapImageTargets(markdown, (target) => {
+    const id = attachmentIdFromHref(issue.key, target);
+    if (id && issue.attachments.some((a) => a.id === id)) shown.add(id);
+    return target;
+  });
+  return shown.size;
+}

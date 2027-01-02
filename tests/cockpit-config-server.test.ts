@@ -42,7 +42,7 @@ import {
 import { setNotificationSettings } from "@/server/notification-settings";
 import { getJobScheduler } from "@/server/singleton";
 import { setProjectWorkflow, workflowForProject } from "@/server/workflow-storage";
-import type { Project } from "@/types";
+import type { Issue, Project } from "@/types";
 import { ISSUE_STATUSES } from "@/types";
 
 /** A git repository with something committed. */
@@ -1655,6 +1655,13 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
     let projectA: { id: string; prefix: string };
     let projectB: { id: string; prefix: string };
 
+    /** The issue as it is kept, which a write's reply does not repeat. */
+    function stored(key: string): Issue {
+      const issue = getIssue(key);
+      if (!issue) throw new Error(`no such issue: ${key}`);
+      return issue;
+    }
+
     beforeAll(() => {
       registerRunContext(ISSUE_JOB_TOKEN, { jobId: "job-issues-1", jobName: "Issue Job", runId: "run-issues-1" });
       registerSessionContext(ISSUE_SESSION_TOKEN, ISSUE_SESSION_ID, ISSUE_SESSION_NAME);
@@ -1758,38 +1765,56 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           id: "fake-uuid",
           createdAt: 1,
           activity: [{ id: "x", createdAt: 1, actor: { kind: "user" }, kind: "created" }],
-        })) as {
-          created: {
-            key: string;
-            id: string;
-            status: string;
-            createdAt: number;
-            activity: { kind: string; actor: unknown }[];
-          };
-        };
+        })) as { created: { key: string; id: string; status: string; createdAt: number } };
         expect(result.created.key).toBe("ISSA-1");
         expect(result.created.status).toBe("Backlog");
         expect(result.created.id).not.toBe("fake-uuid");
         expect(result.created.createdAt).not.toBe(1);
-        expect(result.created.activity).toHaveLength(1);
-        expect(result.created.activity[0].kind).toBe("created");
-        expect(result.created.activity[0].actor).toEqual({ kind: "assistant" });
+        const { activity } = stored("ISSA-1");
+        expect(activity).toHaveLength(1);
+        expect(activity[0]).toMatchObject({ kind: "created", actor: { kind: "assistant" } });
+      });
+
+      it("answers with a summary of the issue, and not the description it was given", async () => {
+        const result = (await callToolParsed("create_issue", {
+          project: "ISSA",
+          title: "Summarised",
+          description: "The caller wrote this.",
+          status: "Refine Ready",
+          labels: ["chore"],
+        })) as { created: { key: string } };
+        const { id, projectId, createdAt, updatedAt, description } = stored(result.created.key);
+        expect(result).toEqual({
+          created: {
+            id,
+            key: result.created.key,
+            projectId,
+            title: "Summarised",
+            status: "Refine Ready",
+            labels: ["chore"],
+            order: null,
+            createdAt,
+            updatedAt,
+            commentCount: 0,
+            attachmentCount: 0,
+          },
+        });
+        expect(description).toBe("The caller wrote this.");
       });
 
       it("stores title, description and comment text literally, with no HTML escaping", async () => {
         const result = (await callToolParsed("create_issue", {
           project: "ISSA",
-          title: "Onboard Spiller & Tait <beta>",
+          title: "Onboard Smith & Sons <beta>",
           description: "A & B < C",
-        })) as { created: { key: string; title: string; description: string } };
-        expect(result.created.title).toBe("Onboard Spiller & Tait <beta>");
-        expect(result.created.description).toBe("A & B < C");
+        })) as { created: { key: string; title: string } };
+        expect(result.created.title).toBe("Onboard Smith & Sons <beta>");
 
-        const commented = (await callToolParsed("add_issue_comment", {
-          key: result.created.key,
-          body: "x & y <z>",
-        })) as { added: { body: string } };
-        expect(commented.added.body).toBe("x & y <z>");
+        await callToolParsed("add_issue_comment", { key: result.created.key, body: "x & y <z>" });
+        const issue = stored(result.created.key);
+        expect(issue.title).toBe("Onboard Smith & Sons <beta>");
+        expect(issue.description).toBe("A & B < C");
+        expect(issue.comments[0].body).toBe("x & y <z>");
       });
 
       it("can start at a status the project has, and refuses one it does not", async () => {
@@ -1862,8 +1887,8 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           title: "Filed by a job",
           author: { kind: "user" },
           actor: { kind: "assistant" },
-        })) as { created: { activity: { actor: unknown }[] } };
-        expect(result.created.activity[0].actor).toEqual({
+        })) as { created: { key: string } };
+        expect(stored(result.created.key).activity[0].actor).toEqual({
           kind: "job",
           jobId: "job-issues-1",
           jobName: "Issue Job",
@@ -1876,8 +1901,12 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           project: "ISSA",
           title: "Filed by a session",
           author: { kind: "assistant" },
-        })) as { created: { activity: { actor: unknown }[] } };
-        expect(result.created.activity[0].actor).toEqual({ kind: "session", sessionId: ISSUE_SESSION_ID, sessionName: ISSUE_SESSION_NAME });
+        })) as { created: { key: string } };
+        expect(stored(result.created.key).activity[0].actor).toEqual({
+          kind: "session",
+          sessionId: ISSUE_SESSION_ID,
+          sessionName: ISSUE_SESSION_NAME,
+        });
       });
     });
 
@@ -1916,54 +1945,78 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
     });
 
     describe("update_issue", () => {
-      it("changes only the fields given, and appends one activity entry per changed field", async () => {
+      it("changes only the fields given, appends one activity entry for each, and answers with what each was and is", async () => {
         const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Original", description: "d" })) as {
-          created: { key: string; activity: unknown[] };
+          created: { key: string };
         };
         const key = created.created.key;
-        const beforeCount = created.created.activity.length;
+        const beforeCount = stored(key).activity.length;
 
-        const result = (await callToolParsed("update_issue", {
-          key,
+        const result = await callToolParsed("update_issue", {
+          key: key.toLowerCase(),
           title: "Updated title",
           status: "Refine Ready",
-          priority: 2,
+          priority: 0,
           labels: ["bug", "urgent"],
-        })) as {
-          before: { title: string };
-          after: { title: string; status: string; priority: number; labels: string[]; activity: unknown[] };
-        };
+        });
 
-        expect(result.before.title).toBe("Original");
-        expect(result.after.title).toBe("Updated title");
-        expect(result.after.status).toBe("Refine Ready");
-        expect(result.after.priority).toBe(2);
-        expect(result.after.labels).toEqual(["bug", "urgent"]);
+        expect(result).toEqual({
+          key,
+          changed: {
+            title: { from: "Original", to: "Updated title" },
+            status: { from: "Backlog", to: "Refine Ready" },
+            priority: { from: null, to: 0 },
+            labels: { from: null, to: ["bug", "urgent"] },
+          },
+        });
+        const issue = stored(key);
+        expect(issue).toMatchObject({
+          title: "Updated title",
+          status: "Refine Ready",
+          priority: 0,
+          labels: ["bug", "urgent"],
+          description: "d",
+        });
         // title + status + priority + labels changed = 4 new activity entries.
-        expect(result.after.activity.length).toBe(beforeCount + 4);
+        expect(issue.activity.length).toBe(beforeCount + 4);
+
+        // Only this call's own change, not the ones the log already holds.
+        expect(await callToolParsed("update_issue", { key, title: "Updated title", priority: 3, labels: [] })).toEqual({
+          key,
+          changed: { priority: { from: 0, to: 3 }, labels: { from: ["bug", "urgent"], to: [] } },
+        });
       });
 
-      it("updates the description", async () => {
+      it("updates the description, and says only that it changed", async () => {
         const created = (await callToolParsed("create_issue", {
           project: "ISSA",
           title: "Description update test",
           description: "old",
         })) as { created: { key: string } };
-        const result = (await callToolParsed("update_issue", { key: created.created.key, description: "new" })) as {
-          after: { description: string };
-        };
-        expect(result.after.description).toBe("new");
+        const key = created.created.key;
+        expect(await callToolParsed("update_issue", { key, description: "new" })).toEqual({ key, changed: { description: true } });
+        expect(stored(key).description).toBe("new");
       });
 
-      it("is a no-op when no recognised field is given, and adds no activity noise", async () => {
-        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "No-op test" })) as {
-          created: { key: string; activity: unknown[]; updatedAt: number };
+      it("says so when nothing changed, and adds no activity noise", async () => {
+        const created = (await callToolParsed("create_issue", { project: "ISSA", title: "No-op test", description: "d" })) as {
+          created: { key: string };
         };
-        const result = (await callToolParsed("update_issue", { key: created.created.key })) as {
-          after: { activity: unknown[]; updatedAt: number };
-        };
-        expect(result.after.activity.length).toBe(created.created.activity.length);
-        expect(result.after.updatedAt).toBe(created.created.updatedAt);
+        const key = created.created.key;
+        const before = stored(key);
+
+        expect(await callToolParsed("update_issue", { key, status: "Backlog", title: "No-op test", description: "d" })).toEqual({
+          key,
+          changed: {},
+          note: "The issue already had what was given, so nothing changed.",
+        });
+        // A field under a name it does not have is not a value already there.
+        expect(await callToolParsed("update_issue", { key, state: "Refine Ready" })).toEqual({
+          key,
+          changed: {},
+          note: "No field to change was given, so nothing changed.",
+        });
+        expect(stored(key)).toEqual(before);
       });
 
       it("refuses an invalid status rather than silently corrupting the issue", async () => {
@@ -2024,13 +2077,15 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Attribution test" })) as {
           created: { key: string };
         };
-        const result = (await callToolAsParsed(ISSUE_SESSION_TOKEN, "update_issue", {
+        await callToolAsParsed(ISSUE_SESSION_TOKEN, "update_issue", {
           key: created.created.key,
           title: "Changed by session",
           actor: { kind: "assistant" },
-        })) as { after: { activity: { actor: unknown }[] } };
-        const last = result.after.activity[result.after.activity.length - 1];
-        expect(last.actor).toEqual({ kind: "session", sessionId: ISSUE_SESSION_ID, sessionName: ISSUE_SESSION_NAME });
+        });
+        expect(stored(created.created.key).activity.at(-1)).toMatchObject({
+          field: "title",
+          actor: { kind: "session", sessionId: ISSUE_SESSION_ID, sessionName: ISSUE_SESSION_NAME },
+        });
       });
     });
 
@@ -2150,14 +2205,20 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Comment test" })) as {
           created: { key: string };
         };
-        const result = (await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_comment", {
-          key: created.created.key,
+        const key = created.created.key;
+        const result = await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_comment", {
+          key,
           body: "Investigated, looks like a race.",
           author: { kind: "user" },
-        })) as { added: { body: string; author: unknown }; issue: { comments: unknown[] } };
-        expect(result.added.body).toBe("Investigated, looks like a race.");
-        expect(result.added.author).toEqual({ kind: "job", jobId: "job-issues-1", jobName: "Issue Job", runId: "run-issues-1" });
-        expect(result.issue.comments).toHaveLength(1);
+        });
+        const [comment, ...more] = stored(key).comments;
+        expect(more).toEqual([]);
+        expect(comment).toMatchObject({
+          body: "Investigated, looks like a race.",
+          author: { kind: "job", jobId: "job-issues-1", jobName: "Issue Job", runId: "run-issues-1" },
+        });
+        // The comment's id, and not the text the caller wrote.
+        expect(result).toEqual({ key, added: { comment: comment.id, pictures: 0 } });
       });
 
       it("shows a picture named by its file in the comment, and gives an agent the stored file back", async () => {
@@ -2168,19 +2229,24 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         const src = join(process.env.COCKPIT_CONFIG_DIR as string, "comment-shot.png");
         writeFileSync(src, "png bytes");
 
-        const result = (await callToolParsed("add_issue_comment", { key, body: `Done.\n\n![Phone width](${src})` })) as {
-          added: { body: string };
-          issue: { attachments: Array<{ id: string; url: string; title: string; inline?: boolean }>; activity: Array<{ kind: string }> };
-        };
-        const [attachment] = result.issue.attachments;
+        const result = await callToolParsed("add_issue_comment", { key, body: `Done.\n\n![Phone width](${src})` });
+        const issue = stored(key);
+        const [attachment] = issue.attachments;
         expect(attachment).toMatchObject({ title: "Phone width", inline: true });
-        expect(result.added.body).toBe(`Done.\n\n![Phone width](/api/issues/${key}/attachments/${attachment.id})`);
-        expect(result.issue.activity.map((a) => a.kind)).toEqual(["created", "commented"]);
+        expect(issue.comments[0].body).toBe(`Done.\n\n![Phone width](/api/issues/${key}/attachments/${attachment.id})`);
+        expect(issue.activity.map((a) => a.kind)).toEqual(["created", "commented"]);
+        expect(result).toEqual({ key, added: { comment: issue.comments[0].id, pictures: 1 } });
         rmSync(src);
         expect(readFileSync(attachment.url, "utf-8")).toBe("png bytes");
 
         const read = (await callToolParsed("get_issue", { key })) as { comments: Array<{ body: string }> };
         expect(read.comments[0].body).toBe(`Done.\n\n![Phone width](${attachment.url})`);
+
+        // Shown again by the next comment: nothing more is stored, and the
+        // agent is still told its picture is there.
+        const again = await callToolParsed("add_issue_comment", { key, body: `As above: ![Phone width](${attachment.url})` });
+        expect(stored(key).attachments).toHaveLength(1);
+        expect(again).toEqual({ key, added: { comment: stored(key).comments[1].id, pictures: 1 } });
       });
 
       it("refuses a comment whose picture is missing, and adds nothing", async () => {
@@ -2269,31 +2335,27 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         };
         const key = created.created.key;
 
-        const result = (await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_questions", {
+        const src = join(process.env.COCKPIT_CONFIG_DIR as string, "schema.png");
+        writeFileSync(src, "png bytes");
+
+        const result = await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_questions", {
           key,
-          body: "Some decisions:",
+          body: `Some decisions:\n\n![The schema](${src})`,
           questions: QUESTIONS,
-        })) as {
-          added: { body: string; questions: unknown[]; author: unknown };
-          issue: { comments: unknown[]; activity: Array<{ kind: string }> };
-        };
-        expect(result.added.body).toBe("Some decisions:");
-        expect(result.added.questions).toEqual(QUESTIONS);
-        expect(result.added.author).toEqual({ kind: "job", jobId: "job-issues-1", jobName: "Issue Job", runId: "run-issues-1" });
-        expect(result.issue.activity.map((a) => a.kind)).toEqual(["created", "questions_asked"]);
+        });
+        const asked = stored(key);
+        const [comment] = asked.comments;
+        expect(comment).toMatchObject({
+          body: `Some decisions:\n\n![The schema](/api/issues/${key}/attachments/${asked.attachments[0].id})`,
+          author: { kind: "job", jobId: "job-issues-1", jobName: "Issue Job", runId: "run-issues-1" },
+        });
+        expect(comment.questions).toEqual(QUESTIONS);
+        expect(asked.activity.map((a) => a.kind)).toEqual(["created", "questions_asked"]);
+        // The comment's id and counts, and not the questions the caller wrote.
+        expect(result).toEqual({ key, added: { comment: comment.id, questions: 2, pictures: 1 } });
 
         // The reader answers through the UI; the agent sees it with get_issue.
-        const asked = getIssue(key);
-        expect(asked).toBeDefined();
-        const commentId = asked?.comments[0].id as string;
-        saveIssue(
-          answerIssueQuestions(
-            asked as NonNullable<typeof asked>,
-            commentId,
-            { "Which database?": "SQLite", "Ship it now?": "Yes" },
-            { kind: "user" },
-          ),
-        );
+        saveIssue(answerIssueQuestions(asked, comment.id, { "Which database?": "SQLite", "Ship it now?": "Yes" }, { kind: "user" }));
         const read = (await callToolParsed("get_issue", { key })) as {
           comments: Array<{ answers?: Record<string, string>; answeredAt?: number }>;
           activity: Array<{ kind: string }>;
@@ -2301,6 +2363,9 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(read.comments[0].answers).toEqual({ "Which database?": "SQLite", "Ship it now?": "Yes" });
         expect(read.comments[0].answeredAt).toBeTypeOf("number");
         expect(read.activity.map((a) => a.kind)).toEqual(["created", "questions_asked", "questions_answered"]);
+
+        const more = await callToolParsed("add_issue_questions", { key, questions: QUESTIONS.slice(1) });
+        expect(more).toEqual({ key, added: { comment: stored(key).comments[1].id, questions: 1, pictures: 0 } });
       });
 
       it("requires a key and a non-empty question set", async () => {
@@ -2380,10 +2445,8 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       });
 
       it("writes as the skill it runs, with a link back to its session", async () => {
-        const commented = (await callToolAsParsed(STAGE_TOKEN, "add_issue_comment", { key: own, body: "Looked into it." })) as {
-          added: { author: unknown };
-        };
-        expect(commented.added.author).toEqual({
+        await callToolAsParsed(STAGE_TOKEN, "add_issue_comment", { key: own, body: "Looked into it." });
+        expect(stored(own).comments[0].author).toEqual({
           kind: "workflow",
           workStatus: "Refining",
           skill: "plan-issue",
@@ -2403,26 +2466,27 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         expect(((await callToolParsed("get_issue", { key: own })) as { status: string }).status).toBe("Refining");
 
         // Other fields are its to change, and a status it already has is no move.
-        const titled = (await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: own, title: "Retitled", status: "Refining" })) as {
-          after: { title: string; status: string };
-        };
-        expect(titled.after).toMatchObject({ title: "Retitled", status: "Refining" });
+        expect(await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: own, title: "Retitled", status: "Refining" })).toEqual({
+          key: own,
+          changed: { title: { from: "The stage's issue", to: "Retitled" } },
+        });
+        expect(stored(own)).toMatchObject({ title: "Retitled", status: "Refining" });
 
-        const moved = (await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: own, status: "Plan Review" })) as {
-          after: { status: string; activity: { actor: { kind: string } }[] };
-        };
-        expect(moved.after.status).toBe("Plan Review");
-        expect(moved.after.activity.at(-1)?.actor.kind).toBe("workflow");
+        // The move that ends its work, which the reply shows has landed.
+        expect(await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: own, status: "Plan Review" })).toEqual({
+          key: own,
+          changed: { status: { from: "Refining", to: "Plan Review" } },
+        });
+        expect(stored(own).status).toBe("Plan Review");
+        expect(stored(own).activity.at(-1)?.actor.kind).toBe("workflow");
       });
 
       it("cannot move any other issue, though it can comment on one", async () => {
         const refused = (await callToolAsParsed(STAGE_TOKEN, "update_issue", { key: other, status: "Done" })) as { error: string };
         expect(refused.error).toContain(`can only change that issue's status`);
         expect(((await callToolParsed("get_issue", { key: other })) as { status: string }).status).toBe("Backlog");
-        const commented = (await callToolAsParsed(STAGE_TOKEN, "add_issue_comment", { key: other, body: "Related." })) as {
-          added: unknown;
-        };
-        expect(commented.added).toBeTruthy();
+        await callToolAsParsed(STAGE_TOKEN, "add_issue_comment", { key: other, body: "Related." });
+        expect(stored(other).comments.map((c) => c.body)).toEqual(["Related."]);
       });
 
       it("has nothing to move to when no agent works in its status any more", async () => {
@@ -2685,18 +2749,19 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         });
 
         it("are given to an issue as it is created or changed, though not by a workflow's own agent", async () => {
-          type Issue = { key: string; workflowId?: string; workflow?: string; error?: string };
+          type Reply = { key: string; workflow?: string; error?: string };
           const { created } = (await callToolParsed("create_issue", {
             project: "ISSB",
             title: "Onboard Example Supplies",
             workflow: "Onboard",
             status: "Validation",
-          })) as { created: Issue };
-          expect(created.workflowId).toBeTruthy();
+          })) as { created: Reply };
+          expect(created.workflow).toBe("Onboard");
+          expect(stored(created.key).workflowId).toBeTruthy();
           expect(await callToolParsed("get_issue", { key: created.key })).toMatchObject({ workflow: "Onboard" });
-          const listed = (await callToolParsed("list_issues", { project: "ISSB" })) as Issue[];
+          const listed = (await callToolParsed("list_issues", { project: "ISSB" })) as Reply[];
           expect(listed.find((i) => i.key === created.key)?.workflow).toBe("Onboard");
-          expect(((await callToolParsed("create_issue", { project: "ISSB", title: "No", workflow: "Nope" })) as Issue).error).toMatch(
+          expect(((await callToolParsed("create_issue", { project: "ISSB", title: "No", workflow: "Nope" })) as Reply).error).toMatch(
             /It has: Feature, Onboard/,
           );
 
@@ -2710,7 +2775,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
             sessionId: "s",
           });
           const asAgent = async (args: Record<string, unknown>) =>
-            (await callToolAsParsed("stage-token-onboard", "update_issue", { key: created.key, ...args })) as Issue;
+            (await callToolAsParsed("stage-token-onboard", "update_issue", { key: created.key, ...args })) as Reply;
           expect((await asAgent({ status: "Plan Review" })).error).toContain('It can move it to: "Done", "Onboarding".');
           expect((await asAgent({ workflow: "Feature" })).error).toBe(
             "An agent a workflow started cannot change the workflow of an issue.",
@@ -2718,11 +2783,14 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
           // Naming the one it has is no change.
           expect((await asAgent({ workflow: "Onboard" })).error).toBeUndefined();
 
-          const moved = (await callToolParsed("update_issue", { key: created.key, workflow: null })) as { after: Issue };
-          expect(moved.after.workflowId).toBeUndefined();
+          expect(await callToolParsed("update_issue", { key: created.key, workflow: null })).toEqual({
+            key: created.key,
+            changed: { workflow: { from: "Onboard", to: "Feature" } },
+          });
+          expect(stored(created.key).workflowId).toBeUndefined();
           expect(await callToolParsed("get_issue", { key: created.key })).toMatchObject({ workflow: "Feature" });
           expect(
-            ((await callToolParsed("list_issues", { project: "ISSB" })) as Issue[]).find((i) => i.key === created.key),
+            ((await callToolParsed("list_issues", { project: "ISSB" })) as Reply[]).find((i) => i.key === created.key),
           ).not.toHaveProperty("workflow");
         });
       });
@@ -2731,6 +2799,43 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         for (const name of ["list_reusable_workflows", "get_reusable_workflow", "update_reusable_workflow", "delete_reusable_workflow"]) {
           const denied = (await callToolAsParsed(ISSUE_JOB_TOKEN, name, { reusable: "Frontend" })) as { error: string };
           expect(denied.error, name).toBe(`${name} is only available to: assistant, session`);
+        }
+      });
+    });
+
+    describe("what a write answers with", () => {
+      const WRITES = [
+        ["update_issue", { status: "Refining", description: "Rewritten." }],
+        ["add_issue_comment", { body: "Done." }],
+        ["add_issue_questions", { questions: [{ question: "Ship it?", options: [{ label: "Yes" }, { label: "No" }] }] }],
+        ["add_issue_attachment", { url: "https://example.test/shot.png", title: "Shot" }],
+      ] as const;
+
+      it("is the same few lines on an issue with a long history as on a new one", async () => {
+        const make = async (title: string, description: string) =>
+          ((await callToolParsed("create_issue", { project: "ISSA", title, description })) as { created: { key: string } }).created.key;
+        const fresh = await make("New", "Short.");
+        const long = await make("Worked on for weeks", "The requirement, at length.\n".repeat(400));
+        for (let i = 0; i < 20; i++) {
+          await callToolParsed("add_issue_comment", { key: long, body: "What an earlier agent found.\n".repeat(50) });
+        }
+
+        for (const [name, args] of WRITES) {
+          const reply = async (key: string) => (await callTool(name, { key, ...args })) as string;
+          const text = await reply(long);
+          expect(text.length, name).toBeLessThan(200);
+          const alike = (key: string, from: string) => from.replace(key, "KEY").replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "ID");
+          expect(alike(long, text), name).toBe(alike(fresh, await reply(fresh)));
+        }
+      });
+
+      it("is said in the tool's description, with where to find the issue itself", async () => {
+        const list = await mcpPost({ jsonrpc: "2.0", id: 73, method: "tools/list", params: {} });
+        const { tools } = (list.body as { result: { tools: { name: string; description: string }[] } }).result;
+        for (const [name] of WRITES) {
+          expect(tools.find((t) => t.name === name)?.description, name).toMatch(
+            / Returns .+\. For the issue as it now stands, call get_issue\.$/,
+          );
         }
       });
     });
@@ -2775,16 +2880,16 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
 
         const longer = `${body}One more.\n`;
         const updated = await call("update_issue", { key, status: "Refining", descriptionFile: put("finding-2.md", longer) });
-        expect(updated).toMatchObject({
-          before: { key, status: "Refine Ready" },
-          after: { key, status: "Refining" },
-          descriptionFile: { characters: longer.length },
+        expect(updated).toEqual({
+          key,
+          changed: { description: true, status: { from: "Refine Ready", to: "Refining" } },
+          descriptionFile: { path: join(dir, "finding-2.md"), characters: longer.length },
         });
         expect(getIssue(key)?.description).toBe(longer);
 
         const commented = await call("add_issue_comment", { key, bodyFile: file });
-        expect(commented).toMatchObject({ added: { author: { kind: "session" } }, bodyFile: from, issue: { key, commentCount: 1 } });
-        expect(getIssue(key)?.comments[0]).toMatchObject({ id: commented.added.id, body });
+        expect(commented).toEqual({ key, added: { comment: expect.any(String), pictures: 0 }, bodyFile: from });
+        expect(getIssue(key)?.comments[0]).toMatchObject({ id: commented.added.comment, body });
 
         const planned = await call("set_issue_plan", { key, contentFile: file });
         expect(planned).toEqual({ written: { version: 1 }, contentFile: from });
@@ -2795,7 +2900,8 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         const created = await call("create_issue", { project: "ISSA", title: "Pictures from a file" });
         const key = created.created.key as string;
         const picture = put("shot.png", "png bytes");
-        await call("add_issue_comment", { key, bodyFile: put("comment.md", `Done.\n\n![Phone width](${picture})`) });
+        const reply = await call("add_issue_comment", { key, bodyFile: put("comment.md", `Done.\n\n![Phone width](${picture})`) });
+        expect(reply.added.pictures).toBe(1);
         const issue = getIssue(key);
         expect(issue?.comments[0].body).toBe(`Done.\n\n![Phone width](/api/issues/${key}/attachments/${issue?.attachments[0].id})`);
       });
@@ -2911,30 +3017,29 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         // deletes on the next message. Deleting it here is the real scenario.
         const src = join(process.env.COCKPIT_CONFIG_DIR as string, "transient-shot.png");
         writeFileSync(src, "png-bytes");
-        const result = (await callToolParsed("add_issue_attachment", {
-          key: created.created.key,
-          url: src,
-          title: "Mobile viewport, before fix",
-        })) as { added: { url: string; title: string }; issue: { attachments: unknown[] } };
+        const key = created.created.key;
+        const result = await callToolParsed("add_issue_attachment", { key, url: src, title: "Mobile viewport, before fix" });
         rmSync(src);
 
-        expect(result.added.url).not.toBe(src);
-        expect(result.added.url).toContain(join("issue-attachments", created.created.key));
-        expect(readFileSync(result.added.url, "utf-8")).toBe("png-bytes");
-        expect(result.added.title).toBe("Mobile viewport, before fix");
-        expect(result.issue.attachments).toHaveLength(1);
+        const [attachment, ...more] = stored(key).attachments;
+        expect(more).toEqual([]);
+        expect(attachment.url).not.toBe(src);
+        expect(attachment.url).toContain(join("issue-attachments", key));
+        expect(readFileSync(attachment.url, "utf-8")).toBe("png-bytes");
+        expect(attachment.title).toBe("Mobile viewport, before fix");
+        expect(result).toEqual({ key, added: { attachments: 1, ids: [attachment.id] } });
       });
 
       it("stores a remote url verbatim, with nothing to copy", async () => {
         const created = (await callToolParsed("create_issue", { project: "ISSA", title: "Remote attachment" })) as {
           created: { key: string };
         };
-        const result = (await callToolParsed("add_issue_attachment", {
+        await callToolParsed("add_issue_attachment", {
           key: created.created.key,
           url: "https://example.com/shot.png",
           title: "Remote",
-        })) as { added: { url: string } };
-        expect(result.added.url).toBe("https://example.com/shot.png");
+        });
+        expect(stored(created.created.key).attachments[0].url).toBe("https://example.com/shot.png");
       });
 
       it("attaches several files in one call, as one activity entry", async () => {
@@ -2946,21 +3051,22 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         const b = join(process.env.COCKPIT_CONFIG_DIR as string, "batch-b.png");
         writeFileSync(a, "a-bytes");
         writeFileSync(b, "b-bytes");
-        const result = (await callToolParsed("add_issue_attachment", {
+        await callToolParsed("add_issue_attachment", { key, url: "https://example.com/first.png", title: "First" });
+        const result = await callToolParsed("add_issue_attachment", {
           key,
           attachments: [
             { url: a, title: "A" },
             { url: b, title: "B" },
           ],
-        })) as {
-          added: { url: string; title: string }[];
-          issue: { attachments: unknown[]; activity: { kind: string }[] };
-        };
-        expect(result.added.map((x) => x.title)).toEqual(["A", "B"]);
-        expect(result.issue.attachments).toHaveLength(2);
-        expect(readFileSync(result.added[0].url, "utf-8")).toBe("a-bytes");
+        });
+        const issue = stored(key);
+        const batch = issue.attachments.slice(1);
+        expect(batch.map((x) => x.title)).toEqual(["A", "B"]);
+        expect(readFileSync(batch[0].url, "utf-8")).toBe("a-bytes");
         // One act, one entry: the noise a screenshot set used to make.
-        expect(result.issue.activity.filter((x) => x.kind === "attachment_added")).toHaveLength(1);
+        expect(issue.activity.filter((x) => x.kind === "attachment_added")).toHaveLength(2);
+        // The ids of this call's own, in the order they were given.
+        expect(result).toEqual({ key, added: { attachments: 2, ids: batch.map((x) => x.id) } });
       });
 
       it("refuses a local path that does not exist rather than storing a dead link", async () => {
@@ -3080,17 +3186,15 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         const got = (await callToolAsParsed(ISSUE_JOB_TOKEN, "get_issue", { key: created.created.key })) as { key: string };
         expect(got.key).toBe(created.created.key);
 
-        const updated = (await callToolAsParsed(ISSUE_JOB_TOKEN, "update_issue", { key: created.created.key, priority: 1 })) as {
-          after: { priority: number };
-        };
-        expect(updated.after.priority).toBe(1);
+        await callToolAsParsed(ISSUE_JOB_TOKEN, "update_issue", { key: created.created.key, priority: 1 });
+        expect(stored(created.created.key).priority).toBe(1);
 
-        const attached = (await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_attachment", {
+        await callToolAsParsed(ISSUE_JOB_TOKEN, "add_issue_attachment", {
           key: created.created.key,
           url: "https://example.test/shot.png",
           title: "Screenshot",
-        })) as { added: { url: string } };
-        expect(attached.added.url).toBe("https://example.test/shot.png");
+        });
+        expect(stored(created.created.key).attachments[0].url).toBe("https://example.test/shot.png");
       });
 
       it("a session caller can reach every issue tool", async () => {
@@ -3107,12 +3211,12 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         const got = (await callToolAsParsed(ISSUE_SESSION_TOKEN, "get_issue", { key: created.created.key })) as { key: string };
         expect(got.key).toBe(created.created.key);
 
-        const attached = (await callToolAsParsed(ISSUE_SESSION_TOKEN, "add_issue_attachment", {
+        await callToolAsParsed(ISSUE_SESSION_TOKEN, "add_issue_attachment", {
           key: created.created.key,
           url: "https://example.test/shot2.png",
           title: "Screenshot 2",
-        })) as { added: { url: string } };
-        expect(attached.added.url).toBe("https://example.test/shot2.png");
+        });
+        expect(stored(created.created.key).attachments[0].url).toBe("https://example.test/shot2.png");
       });
     });
 

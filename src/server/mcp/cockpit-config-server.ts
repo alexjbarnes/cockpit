@@ -12,7 +12,7 @@ import { readClaudeUserConfig, updateClaudeUserConfig } from "@/server/claude-us
 import { getDefaults, setDefaults } from "@/server/defaults";
 import { addInboxMessage } from "@/server/inbox";
 import { downloadInboxImages, removeInboxImages } from "@/server/inbox-images";
-import { embedImages, imagesForAgent } from "@/server/issue-images";
+import { countPictures, embedImages, imagesForAgent } from "@/server/issue-images";
 import { readIssuePlan, writeIssuePlan } from "@/server/issue-plan";
 import {
   addIssueAttachments,
@@ -438,9 +438,17 @@ function describeWorkflowStatuses(statuses: Record<string, WorkflowStatusRule>):
 /** What an issue's workflow reads as once it has been removed. */
 const REMOVED_WORKFLOW = "a removed workflow";
 
-/** The name of the workflow an issue was given instead of its project's main one. */
-function givenWorkflow(issue: Issue): string | undefined {
-  return issue.workflowId ? (workflowForIssue(issue)?.name ?? REMOVED_WORKFLOW) : undefined;
+/**
+ * What an update changed, by field: what each was and what it is now, as the
+ * activity log has just recorded it, with null for nothing set. A description
+ * is only said to have changed, since it can be long and the caller wrote it.
+ */
+function changedFields(before: Issue, after: Issue): Record<string, unknown> {
+  const changed: Record<string, unknown> = {};
+  for (const { field, from, to } of after.activity.slice(before.activity.length)) {
+    if (field) changed[field] = field === "description" ? true : { from: from ?? null, to: to ?? null };
+  }
+  return changed;
 }
 
 /**
@@ -1024,7 +1032,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "create_issue",
     description:
-      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one. It starts in the "Backlog" status unless `status` names another status on the project\'s board. To file several issues, or long ones, call this once for each with the text in a file (`descriptionFile`), rather than reaching this server from a script.',
+      'Create a new issue under a project (its id or prefix, e.g. "CK"). Its key (e.g. "CK-13") is assigned automatically — there is no field to set one. It starts in the "Backlog" status unless `status` names another status on the project\'s board. To file several issues, or long ones, call this once for each with the text in a file (`descriptionFile`), rather than reaching this server from a script. Returns its key and a summary, without the description.',
     inputSchema: {
       type: "object",
       properties: {
@@ -1050,7 +1058,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "update_issue",
     description:
-      "Update an existing issue's title, description, status, workflow, priority and/or labels, found by its key. Only the fields you pass are changed; everything else is left alone. Every changed field is appended to the issue's activity log, attributed to you automatically.",
+      "Update an existing issue's title, description, status, workflow, priority and/or labels, found by its key. Only the fields you pass are changed; everything else is left alone. Every changed field is appended to the issue's activity log, attributed to you automatically. Returns each field that changed with its old and new value (for the description, only that it changed), or says that nothing did. For the issue as it now stands, call get_issue.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1120,7 +1128,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "add_issue_comment",
     description:
-      "Add a comment to an issue, found by its key. The author is attributed automatically from your session/job/assistant identity — there is no author field to set. To show a picture in it, write a markdown image whose target is the absolute path of the file, with a caption that says what it shows: `![Settings at phone width](/tmp/shots/settings-phone.png)`. The file is copied into the issue and shown where you wrote it, and the reader can open it full size. PNG, JPEG, GIF or WebP. Screenshots of what you built belong in the comment that hands the work over, so it can be judged from the issue.",
+      "Add a comment to an issue, found by its key. The author is attributed automatically from your session/job/assistant identity — there is no author field to set. To show a picture in it, write a markdown image whose target is the absolute path of the file, with a caption that says what it shows: `![Settings at phone width](/tmp/shots/settings-phone.png)`. The file is copied into the issue and shown where you wrote it, and the reader can open it full size. PNG, JPEG, GIF or WebP. Screenshots of what you built belong in the comment that hands the work over, so it can be judged from the issue. Returns the new comment's id and how many of its pictures are stored with the issue. For the issue as it now stands, call get_issue.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1134,7 +1142,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "add_issue_questions",
     description:
-      "Ask a person a set of questions on an issue, as a comment they answer in place. It renders like the questions a session asks: two to four options per question, each with an optional description, and the reader can write their own answer. Up to ten questions. The answers are saved on the comment, so read the issue again with get_issue to see them. `body` is the markdown lead-in above the card and may be empty. A workflow run that asks this way should stop without moving the issue: Cockpit holds that stage out of the queue and starts it again when the answers are saved.",
+      "Ask a person a set of questions on an issue, as a comment they answer in place. It renders like the questions a session asks: two to four options per question, each with an optional description, and the reader can write their own answer. Up to ten questions. The answers are saved on the comment, so read the issue again with get_issue to see them. `body` is the markdown lead-in above the card and may be empty. A workflow run that asks this way should stop without moving the issue: Cockpit holds that stage out of the queue and starts it again when the answers are saved. Returns the new comment's id and how many questions and pictures it has. For the issue as it now stands, call get_issue.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1173,7 +1181,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "add_issue_attachment",
     description:
-      "Attach files to an issue, found by its key — the ui-reviewer agent's screenshots are the main use. Give one file as `url` and `title`, or several as `attachments`, which are recorded as one activity entry rather than one each. A url may be a remote URL or a local/cockpit-served path.",
+      "Attach files to an issue, found by its key — the ui-reviewer agent's screenshots are the main use. Give one file as `url` and `title`, or several as `attachments`, which are recorded as one activity entry rather than one each. A url may be a remote URL or a local/cockpit-served path. Returns how many were attached and their ids. For the issue as it now stands, call get_issue.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2488,9 +2496,7 @@ async function handleToolCall(
         const workflow = args.workflow === undefined ? undefined : issueWorkflow(project, args.workflow);
         const issue = buildIssue({ projectId: project.id, title, description, status, priority, labels, workflow }, actor);
         saveIssue(issue);
-        const reply = file
-          ? { created: issueSummary(issue, issue.workflowId && workflow?.name), descriptionFile: file }
-          : { created: issue };
+        const reply = { created: issueSummary(issue, issue.workflowId && workflow?.name), descriptionFile: file };
         return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }
       case "update_issue": {
@@ -2572,13 +2578,18 @@ async function handleToolCall(
         if (updated !== issue) saveIssue(updated);
         // Its new workflow may have an agent for the status it is already in.
         if (updated.workflowId !== issue.workflowId) getWorkflowEngine()?.kick();
-        const reply = file
-          ? {
-              before: issueSummary(issue, givenWorkflow(issue)),
-              after: issueSummary(updated, givenWorkflow(updated)),
-              descriptionFile: file,
-            }
-          : { before: issue, after: updated };
+        // Told apart, so that a field sent under the wrong name does not read
+        // as one that already had its value.
+        const unchanged =
+          Object.keys(patch).length === 0
+            ? "No field to change was given, so nothing changed."
+            : "The issue already had what was given, so nothing changed.";
+        const reply = {
+          key: updated.key,
+          changed: changedFields(issue, updated),
+          note: updated === issue ? unchanged : undefined,
+          descriptionFile: file,
+        };
         return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }
       case "reorder_issue": {
@@ -2721,9 +2732,11 @@ async function handleToolCall(
         const updated = addIssueComment(embedded.issue, embedded.markdown, actor);
         saveIssue(updated);
         const comment = updated.comments[updated.comments.length - 1];
-        const reply = file
-          ? { added: { ...comment, body: undefined }, bodyFile: file, issue: issueSummary(updated) }
-          : { added: comment, issue: updated };
+        const reply = {
+          key: updated.key,
+          added: { comment: comment.id, pictures: countPictures(updated, comment.body) },
+          bodyFile: file,
+        };
         return { content: [{ type: "text", text: JSON.stringify(reply, null, 2) }] };
       }
       case "add_issue_questions": {
@@ -2759,7 +2772,12 @@ async function handleToolCall(
           };
         }
         const comment = updated.comments[updated.comments.length - 1];
-        return { content: [{ type: "text", text: JSON.stringify({ added: comment, issue: updated }, null, 2) }] };
+        const added = {
+          comment: comment.id,
+          questions: comment.questions?.length ?? 0,
+          pictures: countPictures(updated, comment.body),
+        };
+        return { content: [{ type: "text", text: JSON.stringify({ key: updated.key, added }, null, 2) }] };
       }
       case "add_issue_attachment": {
         const key = typeof args.key === "string" ? args.key.trim() : "";
@@ -2801,10 +2819,9 @@ async function handleToolCall(
         const stored = wanted.map((a) => ({ title: a.title, url: persistAttachmentFile(issue.key, a.url) }));
         const updated = addIssueAttachments(issue, stored, actor);
         saveIssue(updated);
-        const added = updated.attachments.slice(issue.attachments.length);
-        // One file reads as one attachment, as it always has; a batch is a list.
+        const ids = updated.attachments.slice(issue.attachments.length).map((a) => a.id);
         return {
-          content: [{ type: "text", text: JSON.stringify({ added: singleUrl ? added[0] : added, issue: updated }, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify({ key: updated.key, added: { attachments: ids.length, ids } }, null, 2) }],
         };
       }
       default:

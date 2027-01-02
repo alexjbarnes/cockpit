@@ -8,7 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { embedImages, INLINE_IMAGE_MAX_BYTES, imagesForAgent } from "@/server/issue-images";
+import { countPictures, embedImages, INLINE_IMAGE_MAX_BYTES, imagesForAgent } from "@/server/issue-images";
 import { addIssueAttachment, buildIssue, buildProject, saveIssue, saveProject } from "@/server/issue-storage";
 import { getIssueAttachmentsRoot } from "@/server/paths";
 import type { Issue } from "@/types";
@@ -154,5 +154,22 @@ describe("imagesForAgent", () => {
     const id = remote.attachments[0].id;
     const md = `![a](/api/issues/CK-1/attachments/${id}) ![b](/api/issues/CK-1/attachments/unknown) ![c](https://example.com/c.png)`;
     expect(imagesForAgent(remote, md)).toBe(md);
+  });
+});
+
+describe("countPictures", () => {
+  it("counts each picture a text shows once, whether it was copied in for it or already there", () => {
+    const first = embedImages(issue, `![Before](${shot("before.png")})`);
+    const after = shot("after.png");
+    const second = embedImages(first.issue, `![Before](${first.issue.attachments[0].url}) ![After](${after}) ![After, again](${after})`);
+    expect(second.issue.attachments).toHaveLength(2);
+    expect(countPictures(second.issue, second.markdown)).toBe(2);
+  });
+
+  it("counts nothing that is not one of the issue's own, or is only written about", () => {
+    const stored = embedImages(issue, `![x](${shot("x.png")})`);
+    const id = stored.issue.attachments[0].id;
+    const others = `![a](https://example.com/a.png) ![b](/api/issues/CK-1/attachments/gone) ![c](/api/issues/CK-2/attachments/${id})`;
+    expect(countPictures(stored.issue, `${others} \`${stored.markdown}\``)).toBe(0);
   });
 });

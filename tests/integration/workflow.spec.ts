@@ -114,10 +114,15 @@ async function setRule(page: Page, harness: Harness, projectId: string, status: 
   expect(res.ok(), await res.text()).toBe(true);
 }
 
-async function addIssue(page: Page, harness: Harness, projectId: string, title: string, status = "Refining"): Promise<string> {
-  const created = await page.request.post(`${harness.cockpitUrl}/api/issues`, {
-    data: { projectId, title, description: "We need a greeting file." },
-  });
+async function addIssue(
+  page: Page,
+  harness: Harness,
+  projectId: string,
+  title: string,
+  status = "Refining",
+  description = "We need a greeting file.",
+): Promise<string> {
+  const created = await page.request.post(`${harness.cockpitUrl}/api/issues`, { data: { projectId, title, description } });
   const { issue } = await created.json();
   const moved = await page.request.put(`${harness.cockpitUrl}/api/issues/${issue.key}`, { data: { status } });
   expect(moved.ok()).toBe(true);
@@ -184,7 +189,10 @@ test("an issue moved to an agent's status is planned by a session running the re
 
   try {
     const { project } = await factory(page, harness, repo);
-    const key = await addIssue(page, harness, project.id, "Add a greeting", "Backlog");
+    // Long enough that a move answered with the issue would be saved to a file,
+    // out of the agent's sight.
+    const description = `We need a greeting file.\n\n${"It should greet whoever opens it.\n".repeat(1000)}`;
+    const key = await addIssue(page, harness, project.id, "Add a greeting", "Backlog", description);
     harness.mock.setScript([
       TITLE,
       ...conversation(
@@ -215,7 +223,7 @@ test("an issue moved to an agent's status is planned by a session running the re
     const [run] = await readRuns(page, harness, key);
     expect(run).toMatchObject({ workStatus: "Refining", skill: "plan-issue", from: "Refining", to: "Plan Review" });
     const issue = await readIssue(page, harness, key);
-    expect(issue.description).toBe("We need a greeting file.");
+    expect(issue.description).toBe(description);
     const moves = issue.activity.filter((a) => a.field === "status").map((a) => [a.to, a.actor.kind, a.actor.skill]);
     expect(moves).toEqual([
       ["Refining", "user", undefined],
@@ -232,6 +240,10 @@ test("an issue moved to an agent's status is planned by a session running the re
     // It tried a status it may not use, and was told which it can.
     expect(sent).toContain("cannot move it to");
     expect(sent).toContain("It can move it to:");
+    // It can see that its move landed, and was not sent the issue again with it.
+    const landed = JSON.stringify({ key, changed: { status: { from: "Refining", to: "Plan Review" } } }, null, 2);
+    expect(sent).toContain(JSON.stringify(landed).slice(1, -1));
+    expect(sent).not.toContain("It should greet whoever opens it.");
 
     // A person is who it waits for next, without an inbox message for every
     // move, and the run's session is not in the session list.
