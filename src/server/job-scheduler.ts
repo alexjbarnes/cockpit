@@ -1,20 +1,23 @@
 import { mkdirSync } from "node:fs";
 import { v4 as uuidv4 } from "uuid";
+import { describeBase, describeLeft, isWorktreeKept } from "@/lib/run-worktree";
 import { checkClaudeUserConfig } from "@/server/claude-config-guard";
 import { configuredMcpServerNames } from "@/server/mcp-discovery";
 import { isConfiguredMcpServer } from "@/server/mcp-server-names";
 import { getJobScratchpadDir } from "@/server/paths";
 import { issueRunsWorkflow } from "@/server/workflow-storage";
 import { trustDirectory } from "@/server/workspace-trust";
-import type { AfterJobsSchedule, IssueStatusSchedule, JobRun, ScheduledJob } from "@/types";
+import type { AfterJobsSchedule, IssueStatusSchedule, JobRun, JobRunWorktree, ScheduledJob } from "@/types";
 import { startAgentRun } from "./agent-run";
 import { findMissedRun, getJobSchedules, isTimeBasedSchedule, matchesCron, scheduleToCron } from "./cron-utils";
 import { logDiag } from "./debug-logger";
+import { isWithin } from "./git-worktree";
 import { addInboxMessage } from "./inbox";
 import { type IssueStatusChangeEvent, onIssueStatusChange } from "./issue-events";
 import { loadIssues, loadProjects } from "./issue-storage";
 import { acquireJobLock, clearStaleLocks, forceReleaseJobLock, releaseJobLock } from "./job-lock";
-import { getLatestRun, loadJobs, loadRuns, pruneAllRuns, saveRun } from "./job-storage";
+import { getJob, getLatestRun, getRun, loadJobs, loadRuns, pruneAllRuns, saveRun } from "./job-storage";
+import { changedSince, leftInWorktree, planJobWorktree, removeJobWorktree, settleJobWorktree } from "./job-worktree";
 import { checkJobModel } from "./provider-catalog";
 import { INBOX_TOOL_NAME } from "./run-permissions";
 import type { SessionManager } from "./session-manager";
@@ -25,6 +28,10 @@ const DEFAULT_JOB_MAX_RETRIES = 1;
 
 /** Pause before a retry so a fresh session isn't spawned the instant the last one died. */
 const RETRY_BACKOFF_MS = 5_000;
+
+/** How many worktrees with work left in them are kept for a job. Each is a
+ *  whole checkout, so a job that leaves one every time would fill the disk. */
+const KEPT_WORKTREES = 5;
 
 const JOB_PROMPT_HEADER = [
   "You are running as an autonomous scheduled job. There is no human operator in this session.",
@@ -47,7 +54,24 @@ const JOB_PROMPT_HEADER = [
   "```",
 ].join("\n");
 
-function buildJobPrompt(job: ScheduledJob): string {
+/** What a run needs to know about a worktree it would otherwise take for the
+ *  job's folder. */
+function worktreeLines(run: JobRun, worktree: JobRunWorktree): string[] {
+  return [
+    `Working directory: ${run.cwd}`,
+    `This is a git worktree made for this run alone, on the new branch ${worktree.branch}, started from ${describeBase(worktree.base)}.`,
+    `It was made from ${worktree.folder}, where other people and sessions are working: change nothing there. Where the task names`,
+    "that folder, do the work here instead. You do not need to make a worktree yourself.",
+    "It is removed when the run ends if everything in it is committed and pushed, and any file git ignores goes with it. If not, it",
+    "is kept and the user is told what was left. Commit and push what the task asks for and nothing more, and delete any file you",
+    "made only to do the work.",
+    "Git will not switch to a branch that is checked out in another folder. To push to one, use git push origin HEAD:<branch>.",
+    `Files git ignores, such as .env and node_modules, are here only if the repository's .worktreeinclude lists them. Copy another you`,
+    `need from ${worktree.folder}, or install it.`,
+  ];
+}
+
+function buildJobPrompt(job: ScheduledJob, run: JobRun): string {
   const parts = [JOB_PROMPT_HEADER, ""];
 
   if (job.bypassPermissions) {
@@ -74,6 +98,8 @@ function buildJobPrompt(job: ScheduledJob): string {
       );
     }
   }
+
+  if (run.worktree) parts.push("", ...worktreeLines(run, run.worktree));
 
   if (job.cwd) {
     const storageDir = getJobScratchpadDir(job.id);
@@ -126,11 +152,27 @@ function dependenciesMet(job: ScheduledJob, busy: (jobId: string) => boolean): b
   return waits.some((s) => s.jobIds.length > 0 && s.jobIds.every((id) => succeededSince(id, since)));
 }
 
+function newRun(job: ScheduledJob, id: string, cwd: string): JobRun {
+  return {
+    id,
+    jobId: job.id,
+    sessionId: "",
+    status: "running",
+    startedAt: Date.now(),
+    toolsUsed: [],
+    messageCount: 0,
+    prompt: job.prompt,
+    cwd,
+  };
+}
+
 export class JobScheduler {
   private sessionManager: SessionManager;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastFiredAt = new Map<string, Date>();
   private runningJobs = new Map<string, JobRun>();
+  /** Runs whose worktree is being made: on record, with no session yet. */
+  private preparingRuns = new Map<string, JobRun>();
   /** Jobs started and not yet past their last attempt, the wait before a
    *  retry included, counted per start. */
   private activeJobs = new Map<string, number>();
@@ -171,12 +213,16 @@ export class JobScheduler {
   }
 
   getRunningJobs(): Map<string, JobRun> {
-    return new Map(this.runningJobs);
+    return new Map([...this.preparingRuns, ...this.runningJobs]);
+  }
+
+  private isRunning(jobId: string): boolean {
+    return this.runningJobs.has(jobId) || this.preparingRuns.has(jobId);
   }
 
   /** Running, or started and waiting to retry. */
   private isBusy(jobId: string): boolean {
-    return this.runningJobs.has(jobId) || this.activeJobs.has(jobId);
+    return this.isRunning(jobId) || this.activeJobs.has(jobId);
   }
 
   async triggerJob(jobId: string): Promise<JobRun> {
@@ -198,10 +244,9 @@ export class JobScheduler {
    * restore a wiped config. Empty for a job that runs with no servers of its
    * own, which is most of them.
    */
-  private missingJobMcpServers(job: ScheduledJob): string[] {
+  private missingJobMcpServers(job: ScheduledJob, cwd: string): string[] {
     const required = job.mcpServers ?? [];
     if (required.length === 0) return [];
-    const cwd = job.cwd || getJobScratchpadDir(job.id);
     checkClaudeUserConfig();
     const configured = configuredMcpServerNames(cwd);
     return required.filter((name) => !isConfiguredMcpServer(name, configured));
@@ -264,7 +309,7 @@ export class JobScheduler {
     // read (see claude-config-guard). When a wipe has taken them and the guard
     // cannot put them back, the run stops here, naming them, rather than
     // running without gmail or conduit and reporting success.
-    const missingServers = this.missingJobMcpServers(job);
+    const missingServers = this.missingJobMcpServers(job, job.cwd || getJobScratchpadDir(job.id));
     if (missingServers.length > 0) {
       const reason = `MCP server(s) the job needs are configured nowhere: ${missingServers.join(", ")}. Check ~/.claude.json and the job's own server list.`;
       const run: JobRun = {
@@ -325,7 +370,7 @@ export class JobScheduler {
   }
 
   stopJob(jobId: string): JobRun {
-    const run = this.runningJobs.get(jobId);
+    const run = this.runningJobs.get(jobId) ?? this.preparingRuns.get(jobId);
     if (!run) throw new Error("Job is not currently running");
     // Guard against the cleanup timeout having already fired.
     // cleanup ALWAYS sets completedAt (line 469), so this is a race-free signal.
@@ -337,11 +382,15 @@ export class JobScheduler {
     run.completedAt = Date.now();
     run.durationMs = run.completedAt - run.startedAt;
 
-    // Count transcript BEFORE destroySession -- destroySession stops the watcher
-    const transcriptCount = countTranscriptMessages(run.sessionId, run.cwd);
+    // One whose worktree is still being made has no session to end.
+    const preparing = this.preparingRuns.has(jobId);
+    if (!preparing) {
+      // Count transcript BEFORE destroySession -- destroySession stops the watcher
+      const transcriptCount = countTranscriptMessages(run.sessionId, run.cwd);
 
-    this.sessionManager.destroySession(run.sessionId);
-    if (transcriptCount > run.messageCount) run.messageCount = transcriptCount;
+      this.sessionManager.destroySession(run.sessionId);
+      if (transcriptCount > run.messageCount) run.messageCount = transcriptCount;
+    }
 
     saveRun(run);
 
@@ -353,8 +402,11 @@ export class JobScheduler {
       runId: run.id,
     });
 
-    this.runningJobs.delete(jobId);
-    releaseJobLock(jobId);
+    // The lock of one being prepared is let go once git has finished with it.
+    if (!preparing) {
+      this.runningJobs.delete(jobId);
+      releaseJobLock(jobId);
+    }
 
     // Resolve the executeJob Promise. If cleanup already resolved it
     // (via the guard), this is a no-op (Promise can only settle once).
@@ -390,6 +442,11 @@ export class JobScheduler {
           run.durationMs = now - run.startedAt;
           saveRun(run);
           forceReleaseJobLock(job.id);
+        }
+        // Whatever stopped the server came before the run's worktree had been
+        // seen to.
+        if (run.worktree && !run.worktree.left && !run.worktree.removedAt) {
+          this.settleWorktree(run).catch((err) => logDiag(job.id, "job:worktree-settle-failed", { runId: run.id, error: String(err) }));
         }
       }
     }
@@ -436,7 +493,7 @@ export class JobScheduler {
 
     for (const job of jobs) {
       if (!job.enabled) continue;
-      if (this.runningJobs.has(job.id)) continue;
+      if (this.isRunning(job.id)) continue;
 
       const lastFired = this.lastFiredAt.get(job.id);
       // A job that has never run counts missed times from when it was last
@@ -496,7 +553,7 @@ export class JobScheduler {
     const jobs = loadJobs();
     for (const job of jobs) {
       if (!job.enabled) continue;
-      if (this.runningJobs.has(job.id)) continue;
+      if (this.isRunning(job.id)) continue;
 
       const sched = getJobSchedules(job).find(
         (s): s is IssueStatusSchedule =>
@@ -550,6 +607,7 @@ export class JobScheduler {
       allowedTools: job.allowedTools ?? [],
       bypassPermissions: !!job.bypassPermissions,
       inboxOutput: !!job.inboxOutput,
+      worktree: job.worktree === true,
       maxDurationMinutes: job.maxDurationMinutes ?? 30,
     });
 
@@ -560,22 +618,83 @@ export class JobScheduler {
     }
     logDiag(job.id, "job:lock-acquired", { runId });
 
-    const jobCwd = job.cwd || getJobScratchpadDir(job.id);
     mkdirSync(getJobScratchpadDir(job.id), { recursive: true });
+    if (job.worktree === true) return this.executeInWorktree(job, runId, opts);
+    const run = newRun(job, runId, job.cwd || getJobScratchpadDir(job.id));
+    return this.runSession(job, run, () => this.reportRun(job, run, opts));
+  }
+
+  /**
+   * A run in a git worktree of its own. It is on record, and can be stopped,
+   * from before the worktree is made, which takes as long as a fetch and a
+   * checkout do. It is over once the worktree has been seen to.
+   */
+  private async executeInWorktree(job: ScheduledJob, runId: string, opts?: { suppressFailureAlert?: boolean }): Promise<JobRun> {
+    const run = newRun(job, runId, job.cwd);
+    this.preparingRuns.set(job.id, run);
+    saveRun(run);
+    let made = false;
+    let problem: string | undefined;
+    try {
+      const plan = await planJobWorktree(job, runId);
+      run.worktree = plan.worktree;
+      run.cwd = plan.cwd;
+      // Before it is made, so that one a restart cuts short is found.
+      saveRun(run);
+      await plan.make();
+      made = true;
+      const missing = this.missingJobMcpServers(job, run.cwd);
+      if (missing.length > 0) {
+        problem = `MCP server(s) the job needs are not in its worktree: ${missing.join(", ")}. The .mcp.json that has them is not committed on ${plan.worktree.base}.`;
+      }
+    } catch (err) {
+      problem = `Its worktree could not be made: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    this.preparingRuns.delete(job.id);
+
+    if (run.status === "stopped" || problem) {
+      if (made && run.worktree) await removeJobWorktree(run.worktree).catch(() => {});
+      // It never worked in one.
+      delete run.worktree;
+      run.cwd = job.cwd;
+      if (run.status !== "stopped") {
+        run.status = "failure";
+        run.error = problem;
+        run.completedAt = Date.now();
+        run.durationMs = run.completedAt - run.startedAt;
+      }
+      logDiag(job.id, "job:worktree-not-used", { runId, status: run.status, problem });
+      saveRun(run);
+      releaseJobLock(job.id);
+      this.reportRun(job, run, opts);
+      return run;
+    }
+
+    logDiag(job.id, "job:worktree-made", { runId, ...run.worktree });
+    saveRun(run);
+    await this.runSession(job, run);
+    await this.settleWorktree(run);
+    this.reportRun(job, run, opts);
+    return run;
+  }
+
+  /** Start the run's session in `run.cwd`. Settles once the run is over and
+   *  the session has gone. */
+  private runSession(job: ScheduledJob, run: JobRun, ended?: () => void): Promise<JobRun> {
     // The CLI's trust dialog is one cockpit cannot answer — it would type the
     // prompt into it and die, reporting only "went idle without producing any
     // assistant message". A job runs unattended, so there is nobody to answer
     // it either: whichever directory the job's author pointed it at, that
     // choice is the trust decision, and it is a smaller grant than the agent
     // and tools they already scheduled to run there.
-    if (trustDirectory(jobCwd)) {
-      logDiag(job.id, "job:scratchpad-trusted", { runId, cwd: jobCwd });
+    if (trustDirectory(run.cwd)) {
+      logDiag(job.id, "job:scratchpad-trusted", { runId: run.id, cwd: run.cwd });
     }
     const { done } = startAgentRun<JobRun>(this.sessionManager, {
-      log: { prefix: "job", fields: { jobId: job.id, runId } },
-      cwd: jobCwd,
+      log: { prefix: "job", fields: { jobId: job.id, runId: run.id } },
+      cwd: run.cwd,
       sessionName: `[job] ${job.name}`,
-      prompt: buildJobPrompt(job),
+      prompt: buildJobPrompt(job, run),
       session: {
         bypassPermissions: !!job.bypassPermissions,
         // The job's own switch, never the session default: a default switched on
@@ -586,7 +705,9 @@ export class JobScheduler {
         runtime: job.runtime,
         // Only an inbox-reporting job gets a run context, and with it the job
         // caller's confinement on the cockpit MCP server.
-        ...(job.inboxOutput ? { runContext: { jobId: job.id, jobName: job.name, runId, notifyProviders: job.notifyProviders } } : {}),
+        ...(job.inboxOutput
+          ? { runContext: { jobId: job.id, jobName: job.name, runId: run.id, notifyProviders: job.notifyProviders } }
+          : {}),
       },
       model: job.model,
       contextSize: job.contextSize,
@@ -596,38 +717,13 @@ export class JobScheduler {
         : { kind: "allowlist", allowedTools: job.allowedTools || [], mcpToolFilters: job.mcpToolFilters, inboxTool: !!job.inboxOutput },
       mcpServers: job.mcpServers || [],
       maxDurationMinutes: job.maxDurationMinutes || 30,
-      record: (session) => ({
-        id: runId,
-        jobId: job.id,
-        sessionId: session.id,
-        status: "running",
-        startedAt: Date.now(),
-        toolsUsed: [],
-        messageCount: 0,
-        prompt: job.prompt,
-        cwd: jobCwd,
-      }),
+      record: (session) => Object.assign(run, { sessionId: session.id }),
       save: saveRun,
-      started: (run, settle) => {
-        this.runningJobs.set(job.id, run);
+      started: (started, settle) => {
+        this.runningJobs.set(job.id, started);
         this.jobResolvers.set(job.id, settle);
       },
-      ended: (run) => {
-        // A `failure` alert is suppressed on attempts that will be retried (the retry
-        // wrapper passes suppressFailureAlert); the final attempt still alerts. A
-        // `timeout` is terminal and never retried, so it always alerts.
-        if (run.status === "timeout" || (run.status === "failure" && !opts?.suppressFailureAlert)) {
-          addInboxMessage({
-            title: `Job failed: ${job.name}`,
-            body: `**Status:** ${run.status}\n\n${run.error || "Job failed with no error message"}`,
-            priority: "error",
-            jobId: job.id,
-            jobName: job.name,
-            runId: run.id,
-            notifyProviders: job.notifyProviders,
-          });
-        }
-      },
+      ended,
       released: () => {
         this.runningJobs.delete(job.id);
         releaseJobLock(job.id);
@@ -638,5 +734,112 @@ export class JobScheduler {
       },
     });
     return done;
+  }
+
+  /** Tell the user what they need to know of a run that is over: that it
+   *  failed, or that it left work where nobody would look for it. */
+  private reportRun(job: ScheduledJob, run: JobRun, opts?: { suppressFailureAlert?: boolean }): void {
+    const kept = isWorktreeKept(run.worktree) && run.worktree?.left;
+    const left = kept
+      ? `Its worktree ${kept.problem ? `could not be cleared away (${kept.problem})` : `was kept, with ${describeLeft(kept)}`}. [Open the run](/jobs/${job.id}/runs/${run.id})`
+      : "";
+    const about = { jobId: job.id, jobName: job.name, runId: run.id, notifyProviders: job.notifyProviders };
+    // A `failure` alert is suppressed on attempts that will be retried (the retry
+    // wrapper passes suppressFailureAlert); the final attempt still alerts. A
+    // `timeout` is terminal and never retried, so it always alerts.
+    if (run.status === "timeout" || (run.status === "failure" && !opts?.suppressFailureAlert)) {
+      addInboxMessage({
+        title: `Job failed: ${job.name}`,
+        body: `**Status:** ${run.status}\n\n${run.error || "Job failed with no error message"}${left ? `\n\n${left}` : ""}`,
+        priority: "error",
+        ...about,
+      });
+    } else if (run.status === "success" && left) {
+      addInboxMessage({ title: `Job left work behind: ${job.name}`, body: left, priority: "warning", ...about });
+    }
+  }
+
+  /** See to a run's worktree now that the run is over. */
+  private async settleWorktree(run: JobRun): Promise<void> {
+    const worktree = run.worktree;
+    if (!worktree) return;
+    const known = !!getJob(run.jobId);
+    if (known && worktree.commit) {
+      await settleJobWorktree(worktree);
+    } else {
+      // Never finished, so nobody has worked in it, or its job has since been
+      // deleted and there is nowhere to say what it holds.
+      await removeJobWorktree(worktree).catch(() => {});
+      worktree.removedAt = Date.now();
+    }
+    logDiag(run.jobId, "job:worktree-settled", { runId: run.id, left: worktree.left, removed: !!worktree.removedAt });
+    if (!known) return;
+    saveRun(run);
+    if (worktree.left) await this.trimKeptWorktrees(run.jobId);
+  }
+
+  /** Clear away the oldest of the worktrees a job has left behind, past the
+   *  number that are kept. Not one that somebody has gone on working in. */
+  private async trimKeptWorktrees(jobId: string): Promise<void> {
+    const kept = loadRuns(jobId)
+      .filter((r) => isWorktreeKept(r.worktree))
+      .sort((a, b) => b.startedAt - a.startedAt);
+    for (const run of kept.slice(KEPT_WORKTREES)) {
+      const worktree = run.worktree as JobRunWorktree;
+      // A minute for what the session was still writing as it closed.
+      const endedAt = (run.completedAt ?? run.startedAt) + 60_000;
+      try {
+        if (this.sessionsIn(worktree).length > 0 || (await changedSince(worktree, endedAt))) continue;
+        await removeJobWorktree(worktree);
+        worktree.removedAt = Date.now();
+        saveRun(run);
+        logDiag(jobId, "job:worktree-trimmed", { runId: run.id, left: worktree.left });
+      } catch (err) {
+        logDiag(jobId, "job:worktree-trim-failed", { runId: run.id, error: String(err) });
+      }
+    }
+  }
+
+  /** The sessions with a CLI up in a worktree. */
+  private sessionsIn(worktree: JobRunWorktree): string[] {
+    return this.sessionManager
+      .listActiveSessions()
+      .filter((s) => isWithin(worktree.path, s.worktreeCwd ?? s.cwd))
+      .map((s) => s.id);
+  }
+
+  /** A run as it stands. What its worktree holds is looked at again, since
+   *  somebody may have dealt with it since the run ended. */
+  async currentRun(jobId: string, runId: string): Promise<JobRun | undefined> {
+    const run = getRun(jobId, runId);
+    const worktree = run?.worktree;
+    if (!run || !worktree || !isWorktreeKept(worktree)) return run;
+    try {
+      const left = await leftInWorktree(worktree);
+      if (left) worktree.left = left;
+      else worktree.removedAt = Date.now();
+      saveRun(run);
+    } catch (err) {
+      logDiag(jobId, "job:worktree-unreadable", { runId, error: String(err) });
+    }
+    return run;
+  }
+
+  /** Take away the worktree a run left behind, and what is in it, because the
+   *  user said to. */
+  async removeRunWorktree(jobId: string, runId: string): Promise<JobRun> {
+    const run = getRun(jobId, runId);
+    const worktree = run?.worktree;
+    if (!run || !worktree) throw new Error("This run has no worktree");
+    if (worktree.removedAt) return run;
+    if (!worktree.left) throw new Error("The run is still working in its worktree");
+    for (const id of this.sessionsIn(worktree)) {
+      const slept = this.sessionManager.hibernateSession(id, { manual: true });
+      if (!slept.ok) throw new Error(`A session is open in the worktree. ${slept.reason}`);
+    }
+    await removeJobWorktree(worktree);
+    worktree.removedAt = Date.now();
+    saveRun(run);
+    return run;
   }
 }

@@ -387,6 +387,9 @@ export interface ScheduledJob {
   bypassPermissions?: boolean;
   /** Runs the job's Bash in the sandbox, under the shared SandboxRules. Off by default. */
   sandbox?: boolean;
+  /** Gives each run a git worktree of its own, made from the repository `cwd`
+   *  is in, instead of working in `cwd` itself. Off by default. */
+  worktree?: boolean;
   maxDurationMinutes?: number;
   /** Extra attempts after a `failure` run (not `timeout`/`stopped`). Defaults to 1. */
   maxRetries?: number;
@@ -424,6 +427,34 @@ export interface JobRun {
   /** Deterministic configuration failure (e.g. model gone from the provider
    *  catalog): failed before the CLI spawned and is never retried. */
   configFailure?: boolean;
+  /** The worktree the run had to itself, when its job gives each run one. */
+  worktree?: JobRunWorktree;
+}
+
+/** A git worktree one run of a job worked in. */
+export interface JobRunWorktree {
+  path: string;
+  branch: string;
+  /** What the branch was started from, as the repository names it, and the
+   *  commit that was. Empty until the worktree has been made. */
+  base: string;
+  commit: string;
+  /** The job's folder, and the repository's main checkout. */
+  folder: string;
+  repo: string;
+  /** What the run left that nothing else has, which is why it was kept. */
+  left?: WorktreeLeft;
+  /** When it was taken away. Absent while it is there. */
+  removedAt?: number;
+}
+
+export interface WorktreeLeft {
+  /** Files changed or added and not committed. */
+  files: number;
+  /** Commits no remote has. */
+  commits: number;
+  /** Why it is still there, when it could not be looked at or taken away. */
+  problem?: string;
 }
 
 // Inbox

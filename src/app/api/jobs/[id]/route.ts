@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isWorktreeKept } from "@/lib/run-worktree";
 import { validateSession } from "@/server/auth";
-import { deleteJob, getJob, saveJob } from "@/server/job-storage";
+import { deleteJob, getJob, loadRuns, saveJob } from "@/server/job-storage";
 import { getJobScheduler } from "@/server/singleton";
 
 function authenticate(req: NextRequest): boolean {
@@ -18,7 +19,8 @@ export function GET(req: NextRequest, { params }: { params: Promise<{ id: string
     if (!job) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
-    return NextResponse.json({ job });
+    const keptWorktrees = loadRuns(id).filter((run) => isWorktreeKept(run.worktree)).length;
+    return NextResponse.json({ job, keptWorktrees });
   });
 }
 

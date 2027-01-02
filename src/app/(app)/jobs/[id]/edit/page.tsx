@@ -21,6 +21,7 @@ import {
   versionsForAlias,
 } from "@/lib/models";
 import { isPositiveNumberField, parseNumberField } from "@/lib/number-field";
+import type { WorktreeSupport } from "@/lib/run-worktree";
 import { cn } from "@/lib/utils";
 import { describeSchedule, getJobSchedules } from "@/server/cron-utils";
 import type {
@@ -67,6 +68,13 @@ function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (
       />
     </button>
   );
+}
+
+/** What the worktree switch does as it is set, given what one would start from. */
+function worktreeHint(on: boolean, base: string | undefined): string {
+  if (!on) return "Runs work in this folder itself, along with anything unfinished in it.";
+  const from = base === "HEAD" ? "the commit this folder is on" : `the latest ${base ?? "base branch"}`;
+  return `Each run works in a new git worktree, started from ${from}, so it neither sees nor touches unfinished changes here. It is removed afterwards unless it holds uncommitted or unpushed work. Files git ignores, such as .env, are left out unless a .worktreeinclude file lists them.`;
 }
 
 function ScheduleEntry({
@@ -260,6 +268,8 @@ export default function JobEditPage() {
 
   const [name, setName] = useState("");
   const [cwd, setCwd] = useState(initialCwd || "");
+  const [worktree, setWorktree] = useState(false);
+  const [worktreeSupport, setWorktreeSupport] = useState<WorktreeSupport | null>(null);
   const [prompt, setPrompt] = useState("");
   const [enabled, setEnabled] = useState(true);
 
@@ -329,6 +339,27 @@ export default function JobEditPage() {
         setSandboxSupport({ supported: false, networkIsolation: false, platform: "", reason: "Could not check sandbox support" }),
       );
   }, []);
+
+  // A worktree is made of the folder's repository, so the choice comes and goes
+  // with the folder, which may be on its way in a letter at a time.
+  useEffect(() => {
+    let stale = false;
+    const timer = setTimeout(() => {
+      fetch(`/api/jobs/worktree?cwd=${encodeURIComponent(cwd)}`)
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+        .catch((): WorktreeSupport => ({ available: false, problem: "Could not check whether the folder is in a git repository" }))
+        .then((data: WorktreeSupport) => {
+          if (!stale) setWorktreeSupport(data);
+        });
+    }, 250);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [cwd]);
+
+  // What stands in its way is nobody's concern until it is switched on.
+  const worktreeProblem = worktree ? worktreeSupport?.problem : undefined;
 
   const effortLevels = (() => {
     if (!isBuiltinProvider && customProviderModel) return customProviderModel.effortLevels;
@@ -444,6 +475,7 @@ export default function JobEditPage() {
   const applyJob = useCallback((job: ScheduledJob, isDuplicate: boolean) => {
     setName(isDuplicate ? `${job.name} (copy)` : job.name);
     setCwd(job.cwd);
+    setWorktree(job.worktree ?? false);
     setPrompt(job.prompt);
     setEnabled(job.enabled);
     setSchedules(getJobSchedules(job));
@@ -557,6 +589,7 @@ export default function JobEditPage() {
     const body = {
       name,
       cwd,
+      worktree,
       prompt,
       enabled,
       schedules,
@@ -662,6 +695,17 @@ export default function JobEditPage() {
                   }}
                   onCancel={() => setShowDirPicker(false)}
                 />
+              </div>
+            )}
+            {(worktreeSupport?.available || worktree) && (
+              <div className="flex items-center justify-between gap-4 pt-2" data-testid="job-worktree-row">
+                <div>
+                  <label className="text-sm font-medium">Give each run its own worktree</label>
+                  <p className={cn("text-xs", worktreeProblem ? "text-destructive" : "text-muted-foreground")}>
+                    {worktreeProblem ?? worktreeHint(worktree, worktreeSupport?.base)}
+                  </p>
+                </div>
+                <Toggle checked={worktree} onChange={setWorktree} />
               </div>
             )}
           </CardContent>

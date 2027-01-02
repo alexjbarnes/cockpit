@@ -10,6 +10,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useJobRuns } from "@/hooks/use-jobs";
 import { findModelById } from "@/lib/models";
+import { isWorktreeKept, keptWorktreesToo } from "@/lib/run-worktree";
 import { describeAllSchedules, getJobSchedules } from "@/server/cron-utils";
 import type { ScheduledJob } from "@/types";
 
@@ -100,6 +101,7 @@ export default function JobDetailPage() {
   const router = useRouter();
 
   const [job, setJob] = useState<ScheduledJob | null>(null);
+  const [keptWorktrees, setKeptWorktrees] = useState(0);
   const [loading, setLoading] = useState(true);
   const [triggering, setTriggering] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -120,6 +122,7 @@ export default function JobDetailPage() {
       }
       const data = await res.json();
       setJob(data.job);
+      setKeptWorktrees(data.keptWorktrees ?? 0);
     } finally {
       setLoading(false);
     }
@@ -227,6 +230,12 @@ export default function JobDetailPage() {
                   <span className="text-right font-mono text-xs truncate">{job.cwd}</span>
                 </>
               )}
+              {job.worktree && (
+                <>
+                  <span className="text-muted-foreground">Worktree</span>
+                  <span className="text-right">A new one for each run</span>
+                </>
+              )}
               <span className="text-muted-foreground">Permissions</span>
               <span className="text-right">
                 {job.bypassPermissions ? "Bypass all" : `${(job.allowedTools || []).length} tools allowed`}
@@ -257,7 +266,10 @@ export default function JobDetailPage() {
                   onClick={() => router.push(`/jobs/${id}/runs/${run.id}`)}
                 >
                   {runStatusBadge(run.status)}
-                  <span className="text-xs text-muted-foreground flex-1">{new Date(run.startedAt).toLocaleString()}</span>
+                  <span className="text-xs text-muted-foreground flex-1">
+                    {new Date(run.startedAt).toLocaleString()}
+                    {isWorktreeKept(run.worktree) && <span className="block text-amber-600 dark:text-amber-400">Worktree kept</span>}
+                  </span>
                   {run.durationMs != null && <span className="text-xs text-muted-foreground">{formatDuration(run.durationMs)}</span>}
                 </button>
               ))}
@@ -275,7 +287,9 @@ export default function JobDetailPage() {
             <DialogHeader>
               <DialogTitle>Delete Job</DialogTitle>
             </DialogHeader>
-            <p className="text-sm text-muted-foreground mb-4">Delete this job and all run history? This cannot be undone.</p>
+            <p className="text-sm text-muted-foreground mb-4">
+              Delete this job and all run history{keptWorktreesToo(keptWorktrees)}? This cannot be undone.
+            </p>
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={() => setConfirmDelete(false)}>
                 Cancel

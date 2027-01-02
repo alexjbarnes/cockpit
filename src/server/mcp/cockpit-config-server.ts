@@ -34,6 +34,7 @@ import {
   saveProject,
 } from "@/server/issue-storage";
 import { buildJob, deleteJob, getJob, getLatestRun, getRun, loadJobs, saveJob } from "@/server/job-storage";
+import { worktreeSupport } from "@/server/job-worktree";
 import { discoverMcpServerNames } from "@/server/mcp-discovery";
 import { getNotificationSettings, setNotificationSettings, updateNotificationSettings } from "@/server/notification-settings";
 import { addProvider, deleteProvider, getProviders, updateProvider } from "@/server/providers";
@@ -108,6 +109,7 @@ const JOB_UPDATE_FIELDS = [
   "mcpToolFilters",
   "bypassPermissions",
   "sandbox",
+  "worktree",
   "maxDurationMinutes",
   "maxRetries",
   "retentionDays",
@@ -573,6 +575,11 @@ const WORKFLOW_STATUSES_SCHEMA = {
   },
 };
 
+const JOB_WORKTREE_DESCRIPTION =
+  "Give each run a git worktree of its own instead of working in cwd, which must then be in a git repository. It starts from the latest base branch, so a run neither sees nor touches unfinished changes in cwd, and jobs on one repository can run at once. Defaults to false. " +
+  "It is removed when the run ends, unless it holds work that is not committed or not pushed: then it is kept and the run says so. " +
+  "Anything git ignores is missing from it unless the repository's .worktreeinclude lists it, and a skill or script the job uses has to be on the base branch.";
+
 const TOOL_DEFINITIONS = [
   {
     name: "list_jobs",
@@ -587,7 +594,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "get_job_options",
     description:
-      "The menu for create_job/update_job: every pickable model (with its valid contextSizes and thinkingLevels), MCP server names, notification targets, valid runtimes, the defaults applied to omitted fields, and field semantics. Call this before creating or reconfiguring a job. Pass cwd to include that project's .mcp.json servers.",
+      "The menu for create_job/update_job: every pickable model (with its valid contextSizes and thinkingLevels), MCP server names, notification targets, valid runtimes, the defaults applied to omitted fields, and field semantics. Call this before creating or reconfiguring a job. Pass cwd to include that project's .mcp.json servers, and to learn whether its runs can have a worktree.",
     inputSchema: {
       type: "object",
       properties: { cwd: { type: "string", description: "Project directory whose .mcp.json servers should be included" } },
@@ -636,6 +643,7 @@ const TOOL_DEFINITIONS = [
           description:
             "Run the job's Bash in the OS sandbox under the shared sandbox rules. Defaults to false. A sandboxed job's commands can only reach the domains those rules allow, so leave it off for a job that needs other network access.",
         },
+        worktree: { type: "boolean", description: JOB_WORKTREE_DESCRIPTION },
         maxDurationMinutes: { type: "number", description: "Kill the run after this long. Defaults to 30." },
         maxRetries: { type: "number", description: "Extra attempts after a failure run (not timeout/stopped). Defaults to 1." },
         retentionDays: { type: "number", description: "How long run records are kept. Defaults to 90." },
@@ -700,6 +708,7 @@ const TOOL_DEFINITIONS = [
             "a refusal is usually one missing or too-narrow allowedTools entry, so fix that entry instead. Turn this on only when the user asked for it.",
         },
         sandbox: { type: "boolean", description: "Run the job's Bash in the OS sandbox under the shared sandbox rules." },
+        worktree: { type: "boolean", description: JOB_WORKTREE_DESCRIPTION },
         maxDurationMinutes: { type: "number" },
         maxRetries: { type: "number", description: "Extra attempts after a failure run (not timeout/stopped). Defaults to 1." },
         retentionDays: { type: "number" },
@@ -716,7 +725,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "delete_job",
-    description: "Delete a scheduled job by ID",
+    description:
+      "Delete a scheduled job by ID, with its run history and any worktree its runs left work in (get_job_transcript says what a run left).",
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" }, ids: { type: "array", items: { type: "string" } } },
@@ -1557,9 +1567,11 @@ async function handleToolCall(
             maxRetries: 1,
             retentionDays: 90,
             bypassPermissions: false,
+            worktree: false,
             skipIfMissed: false,
             inboxOutput: false,
           },
+          ...(typeof args.cwd === "string" ? { worktree: await worktreeSupport(args.cwd) } : {}),
           notes: [
             'model: Anthropic ids are bare ("opus"); every other provider is "<providerId>:<modelId>". Omit model to run on the default.',
             "thinkingLevels: Anthropic models accept all levels; any other model only the thinkingLevels listed on its models entry (absent = none).",
@@ -1615,6 +1627,7 @@ async function handleToolCall(
                   completedAt: run.completedAt,
                   durationMs: run.durationMs,
                   error: run.error,
+                  ...(run.worktree ? { worktree: run.worktree } : {}),
                   totalMessages: messages.length,
                   returnedMessages: tail.length,
                   messages: tail.map((m) => ({

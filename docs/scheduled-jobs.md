@@ -16,7 +16,8 @@ Anything you want Claude to do on a recurring basis without starting a session m
 The Jobs page lists your jobs. Add one with:
 
 - Name. Used in the dashboard and run history.
-- Working directory. Where Claude runs (defaults to your home).
+- Working directory. Where Claude runs. Leave it empty for a scratch folder of the job's own.
+- Give each run its own worktree. Offered when the working directory is in a git repository. Off by default. See [A worktree for each run](#a-worktree-for-each-run).
 - Schedule. Either **Simple** (hourly, daily, weekly, or monthly, at a chosen time and day) or a raw **Cron** expression, or **After jobs** to run when other jobs finish (see [Chaining jobs](#chaining-jobs)). A single job can hold more than one schedule. Cockpit shows the next 3 fire times so you can sanity-check.
 - Prompt. The instruction Claude runs on each fire.
 - Model, context size, and thinking level. Same options as interactive sessions, including custom [providers](settings.md#providers).
@@ -35,6 +36,24 @@ Jobs run unattended, so each one is scoped tighter than an interactive session.
 ### Working directory
 
 The cwd determines which project's `.claude/` config applies. Hooks, skills, agents, CLAUDE.md memory, and MCP servers are all picked up from the directory the job runs in. Two jobs in two directories see two different configurations, even on the same Claude account.
+
+### A worktree for each run
+
+A job normally works in its folder as it finds it, along with any changes you have not finished there. With **Give each run its own worktree** on, each run gets a new git worktree instead: a separate checkout of the same repository, on a branch of its own (`job/<name>-<run>`). The run neither sees nor touches what is unfinished in the folder, and several jobs can work on one repository at once.
+
+- It starts from the latest base branch: the one set for the repository's project in Settings → Projects, else the remote's default. The remote is fetched first, and a run that cannot fetch fails and says why. In a repository with no remote it starts from the commit the folder is on.
+- It is in `~/.cockpit/worktrees/`. If the job's folder is inside the repository rather than at the top of it, the run works in the same place in the worktree.
+- It is removed when the run ends, unless it holds work that is not committed or not pushed. Then it is kept, the run says what is in it, and an inbox message tells you. Open the run to carry on in its session or to remove the worktree. Its branch stays if it has commits that are nowhere else.
+- A retry starts again in a new worktree.
+- Cockpit keeps the last five that a job's runs left work in. Older ones are removed, except any that somebody has worked in since. Deleting the job removes them all.
+- A run's transcript is there after its worktree has gone, and Continue Session then opens in the job's folder.
+
+The worktree has what is committed on the base branch, so commit and push any skill or script the job uses. What git ignores is not in it:
+
+- Claude Code still reads `.claude/settings.local.json` from the repository's main folder.
+- To have other files copied in, such as `.env`, list them in a `.worktreeinclude` file at the top of the repository. It takes `.gitignore` patterns, and only files git ignores are copied. This is the same file Claude Code uses for its own worktrees.
+- The run is told where the job's folder is, so its prompt can say to install dependencies or copy something else it needs.
+- Files git ignores do not count as work left behind, and go with the worktree. A job that keeps files between runs should use its storage folder, which its prompt names.
 
 ### Tool permissions
 
@@ -103,7 +122,7 @@ Click a run to open the transcript in the same chat view used for live sessions.
 
 ## Failure handling
 
-Failed runs (Claude errored, hit a permission denial, ran out of context) are flagged in the run list. Open the transcript to see what happened and adjust the prompt or schedule.
+Failed runs (Claude errored, hit a permission denial, ran out of context) are flagged in the run list. Open the transcript to see what happened and adjust the prompt or schedule. If a run had [a worktree of its own](#a-worktree-for-each-run) and left work in it, the alert says so.
 
 A job whose model has been delisted from its provider's catalog fails before the CLI even spawns, with an inbox alert naming the model. Cockpit never substitutes a different model on its own, because an unattended run silently switching to a paid model is worse than a failed run. Pick a new model on the job to get it running again.
 

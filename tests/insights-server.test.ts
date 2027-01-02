@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { parseInsightsQuery } from "@/lib/insights/query";
 import { assembleInsights, defaultInsightsDeps, getInsights, type InsightsDeps } from "@/server/insights";
+import { buildProject, saveProject } from "@/server/issue-storage";
+import { buildJob, saveJob, saveRun } from "@/server/job-storage";
 import { TelemetryDb } from "@/server/telemetry/db";
 import type { RawInsights } from "@/server/telemetry/insights-sql";
 import { loadSqlite } from "@/server/telemetry/sqlite";
@@ -165,6 +167,38 @@ describe.skipIf(!sqlite)("Insights payloads", () => {
     expect(turn.turn?.rows.some((r) => "usage" in r)).toBe(false);
     const missing = await payload<InsightsTurn>("turn", { session: SEED.anthropic.id, turn: "e".repeat(32) });
     expect(missing.turn).toBeNull();
+  });
+
+  it("counts a run in its own worktree towards its job's project, and opens it where it still can", async () => {
+    // Ahead of the next test: the jobs are looked up once a minute.
+    live.sessions = [];
+    const folder = "/home/dev/repos/storefront";
+    saveProject(buildProject({ name: "Storefront", prefix: "SF", repoPath: folder }));
+    const job = buildJob({ name: "Tidy", schedules: [{ type: "simple", frequency: "daily" }], prompt: "p", cwd: folder });
+    saveJob(job);
+    const worktree = {
+      path: "/c/worktrees/storefront-tidy-1",
+      branch: "job/tidy-1",
+      base: "origin/main",
+      commit: "abc",
+      folder,
+      repo: folder,
+    };
+    const run = {
+      jobId: job.id,
+      status: "success" as const,
+      startedAt: Date.now(),
+      toolsUsed: [],
+      messageCount: 0,
+      prompt: "p",
+      cwd: worktree.path,
+    };
+    saveRun({ ...run, id: "r1", sessionId: "in-worktree-1", worktree: { ...worktree, left: { files: 1, commits: 0 } } });
+    saveRun({ ...run, id: "r2", sessionId: "in-worktree-2", worktree: { ...worktree, removedAt: 1 } });
+
+    const names = await defaultInsightsDeps().nameSessions(["in-worktree-1", "in-worktree-2"]);
+    expect(names.get("in-worktree-1")).toMatchObject({ cwd: worktree.path, project: { label: "Storefront" }, job: { name: "Tidy" } });
+    expect(names.get("in-worktree-2")).toMatchObject({ cwd: folder, project: { label: "Storefront" } });
   });
 
   it("looks sessions, providers and prices up in cockpit's own config", async () => {

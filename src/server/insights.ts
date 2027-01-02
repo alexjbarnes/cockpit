@@ -11,6 +11,7 @@
 import { effortLabel, projectForSession, purposeKey, purposeLabel } from "@/lib/insights/labels";
 import { addMoney, cacheHitRate, emptyMoney, type PriceSource, priceUsage, totalTokens } from "@/lib/insights/pricing";
 import { bucketIndex } from "@/lib/insights/stats";
+import { runSessionFolder } from "@/lib/run-worktree";
 import type {
   InsightsMoney,
   InsightsPayload,
@@ -385,17 +386,27 @@ function providerIn(setting: string | undefined, model: string): string | undefi
 }
 
 const namingCache = new TtlCache<SessionNaming>();
-const jobCache = new TtlCache<Map<string, { id: string; name: string; cwd: string }>>();
+interface JobNaming {
+  id: string;
+  name: string;
+  cwd: string;
+  /** For a run in a worktree of its own: the folder its session opens in, and
+   *  the job's, which is the one that belongs to a project. */
+  worktree?: { opensIn: string; folder: string };
+}
+const jobCache = new TtlCache<Map<string, JobNaming>>();
 const NAMING_TTL_MS = 60_000;
 
 /** Every scheduled job's runs, by the session each ran in. */
-function jobsBySession(): Map<string, { id: string; name: string; cwd: string }> {
+function jobsBySession(): Map<string, JobNaming> {
   const cached = jobCache.get("all");
   if (cached) return cached;
-  const out = new Map<string, { id: string; name: string; cwd: string }>();
+  const out = new Map<string, JobNaming>();
   for (const job of loadJobs()) {
     for (const run of loadRuns(job.id)) {
-      if (run.sessionId) out.set(run.sessionId, { id: job.id, name: job.name, cwd: run.cwd });
+      if (!run.sessionId) continue;
+      const worktree = run.worktree && { opensIn: runSessionFolder(run), folder: run.worktree.folder };
+      out.set(run.sessionId, { id: job.id, name: job.name, cwd: run.cwd, ...(worktree ? { worktree } : {}) });
     }
   }
   jobCache.set("all", out, NAMING_TTL_MS);
@@ -421,8 +432,8 @@ export function defaultInsightsDeps(): InsightsDeps {
       for (const id of missing) {
         const info = live.get(id) ?? scanned.get(id);
         const job = jobs.get(id);
-        const cwd = info?.cwd || job?.cwd || undefined;
-        const project = projectForSession(projects, cwd);
+        const cwd = job?.worktree?.opensIn ?? (info?.cwd || job?.cwd || undefined);
+        const project = projectForSession(projects, job?.worktree?.folder ?? cwd);
         const naming: SessionNaming = {
           id,
           // A job run's transcript name is its prompt, so the job's own name goes first.

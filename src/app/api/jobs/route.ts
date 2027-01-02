@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isWorktreeKept } from "@/lib/run-worktree";
 import { validateSession } from "@/server/auth";
-import { buildJob, getLatestRun, loadJobs, saveJob } from "@/server/job-storage";
+import { buildJob, latestOf, loadJobs, loadRuns, saveJob } from "@/server/job-storage";
 import { getJobScheduler } from "@/server/singleton";
 
 function authenticate(req: NextRequest): boolean {
@@ -13,12 +14,14 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
   const jobs = loadJobs().map((job) => {
-    const latest = getLatestRun(job.id);
+    const runs = loadRuns(job.id);
+    const latest = latestOf(runs);
     return {
       ...job,
       lastRunStatus: latest?.status,
       lastRunAt: latest?.startedAt,
       lastRunError: latest?.error,
+      keptWorktrees: runs.filter((run) => isWorktreeKept(run.worktree)).length,
     };
   });
   return NextResponse.json({ jobs });

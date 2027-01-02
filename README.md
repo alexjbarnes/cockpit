@@ -21,7 +21,7 @@ Cockpit runs the real Claude Code CLI on a server, which can be your laptop or a
 - **Issue tracker.** Projects and issues on a board. Sessions and agents pick them up.
 - **Workflows.** Say what happens at each status of a project's board: an agent works on the issue by running a skill from the project's own repo, or it waits for you. Issues waiting for an agent wait in its own status. One plans it, you review the plan, one builds it, another checks it, you review the work, and it is merged. A project can have several workflows, chosen per issue, so an investigation takes a shorter path than a feature. You choose the skill, the model and thinking level, what each agent may use, and how many issues are worked at once. An agent can set all of it up for you through Cockpit's tools.
 - **Plan review.** Read a plan properly before it is built. Select text to comment on it, strike it or replace it, send it back, and see what changed in the next version. For a session's plan and for an issue's.
-- **Scheduled jobs.** Unattended runs on a schedule, when an issue changes status, or after other jobs. Each has its own model, tools, MCP servers and time budget.
+- **Scheduled jobs.** Unattended runs on a schedule, when an issue changes status, or after other jobs. Each has its own model, tools, MCP servers and time budget, and can give every run a git worktree of its own.
 - **Inbox.** Job results land here, and on your phone through Telegram, ntfy or web push.
 - **Cockpit Assistant.** Set Cockpit up by asking: jobs, providers, MCP servers, settings. Every change waits for your approval.
 - **Your phone.** Install Cockpit as an app. Sessions can notify you when they finish or need you, and you can approve from the notification.

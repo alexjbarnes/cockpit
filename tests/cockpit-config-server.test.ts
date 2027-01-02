@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +44,20 @@ import { getJobScheduler } from "@/server/singleton";
 import { setProjectWorkflow, workflowForProject } from "@/server/workflow-storage";
 import type { Project } from "@/types";
 import { ISSUE_STATUSES } from "@/types";
+
+/** A git repository with something committed. */
+function makeRepo(): string {
+  const repo = mkdtempSync(join(tmpdir(), "cockpit-test-repo-"));
+  writeFileSync(join(repo, "README.md"), "hello\n");
+  for (const args of [
+    ["init", "-q", "-b", "main"],
+    ["add", "."],
+    ["commit", "-q", "-m", "init"],
+  ]) {
+    execFileSync("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", ...args], { cwd: repo });
+  }
+  return repo;
+}
 
 const HOST = "127.0.0.1";
 let server: CockpitMcpServer;
@@ -362,13 +377,14 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
         name: "fully-specified",
         schedules: [{ type: "simple", frequency: "daily", time: "17:00" }],
         prompt: "Scrape the forecast.",
-        cwd: "/tmp",
+        cwd: makeRepo(),
         enabled: false,
         model: "claude-opus-5",
         contextSize: "1m",
         thinkingLevel: "max",
         bypassPermissions: true,
         sandbox: true,
+        worktree: true,
         maxDurationMinutes: 45,
         maxRetries: 3,
         retentionDays: 30,
@@ -407,6 +423,7 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       expect(created.created.retentionDays).toBe(90);
       expect(created.created.bypassPermissions).toBe(false);
       expect(created.created.sandbox).toBe(false);
+      expect(created.created.worktree).toBe(false);
       expect(created.created.inboxOutput).toBe(false);
       expect(created.created.skipIfMissed).toBe(false);
       expect(created.created.enabled).toBe(true);
@@ -427,6 +444,30 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       }
       const jobs = (await callToolParsed("list_jobs")) as { name: string }[];
       expect(jobs.some((j) => j.name === "bad-schedule-job")).toBe(false);
+    });
+
+    it("gives a job's runs a worktree only where one can be made, and says why not", async () => {
+      const repo = makeRepo();
+      const plain = mkdtempSync(join(tmpdir(), "cockpit-test-plain-"));
+      const base = { name: "tidy", schedules: [{ type: "simple", frequency: "daily" }], prompt: "p" };
+
+      const options = async (cwd?: string) => (await callToolParsed("get_job_options", cwd ? { cwd } : {})) as Record<string, unknown>;
+      expect((await options(repo)).worktree).toEqual({ available: true, base: "HEAD" });
+      expect((await options(plain)).worktree).toMatchObject({ available: false });
+      expect(await options()).not.toHaveProperty("worktree");
+      expect((await options()).defaults).toMatchObject({ worktree: false });
+
+      const refused = (await callToolParsed("create_job", { ...base, cwd: plain, worktree: true })) as { error?: string };
+      expect(refused.error).toMatch(/not in a git repository/);
+
+      const { created } = (await callToolParsed("create_job", { ...base, cwd: plain })) as { created: { id: string } };
+      const alone = (await callToolParsed("update_job", { id: created.id, worktree: true })) as { error?: string };
+      expect(alone.error).toMatch(/not in a git repository/);
+      const both = (await callToolParsed("update_job", { id: created.id, worktree: true, cwd: repo })) as {
+        after: Record<string, unknown>;
+      };
+      expect(both.after).toMatchObject({ worktree: true, cwd: repo });
+      await callToolParsed("delete_job", { id: created.id });
     });
 
     it("create_job refuses to make a job with no name, schedule or prompt", async () => {
@@ -1214,6 +1255,26 @@ describe("cockpit-config MCP server (in-process HTTP)", () => {
       expect(result.totalMessages).toBe(2);
       expect(result.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
       expect(result.messages[1].text).toContain("found three farms");
+    });
+
+    it("says what a run left in its worktree", async () => {
+      const jobId = await jobWithRun("transcript-worktree", "sess-worktree-1", "success");
+      const plain = (await callToolParsed("get_job_transcript", { id: jobId })) as Record<string, unknown>;
+      expect(plain).not.toHaveProperty("worktree");
+
+      const worktree = {
+        path: "/w",
+        branch: "job/x-1",
+        base: "origin/main",
+        commit: "abc",
+        folder: CWD,
+        repo: CWD,
+        left: { files: 2, commits: 0 },
+      };
+      const run = { id: "run-w", jobId, sessionId: "sess-worktree-1", status: "success" as const, startedAt: Date.now() + 1000 };
+      saveRun({ ...run, toolsUsed: [], messageCount: 0, prompt: "p", cwd: "/w", worktree });
+      const result = (await callToolParsed("get_job_transcript", { id: jobId })) as Record<string, unknown>;
+      expect(result.worktree).toEqual(worktree);
     });
 
     it("honours tailMessages and reports how many it held back", async () => {

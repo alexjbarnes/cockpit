@@ -9,6 +9,7 @@ const DOMAIN_LABELS: Record<string, Record<string, string>> = {
     contextSize: "Context size",
     thinkingLevel: "Thinking level",
     bypassPermissions: "Bypass permissions",
+    worktree: "Own worktree for each run",
     maxDurationMinutes: "Max duration",
     retentionDays: "Retention days",
     skipIfMissed: "Skip if missed",

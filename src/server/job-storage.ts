@@ -4,6 +4,7 @@ import { join, resolve, sep } from "node:path";
 import { splitLegacyModel } from "@/lib/models";
 import { assertValidCronExpression } from "@/server/cron-utils";
 import { allowedStatusesFor, getProject } from "@/server/issue-storage";
+import { removeJobWorktree, worktreeRefusal } from "@/server/job-worktree";
 import { getCockpitDir, getJobsScratchpadRoot } from "@/server/paths";
 import type { JobRun, JobSchedule, Project, ScheduledJob } from "@/types";
 import { SIMPLE_SCHEDULE_FREQUENCIES } from "@/types";
@@ -40,6 +41,7 @@ export function buildJob(input: JobInput): ScheduledJob {
     mcpToolFilters: input.mcpToolFilters,
     bypassPermissions: input.bypassPermissions ?? false,
     sandbox: input.sandbox ?? false,
+    worktree: input.worktree ?? false,
     maxDurationMinutes: input.maxDurationMinutes ?? 30,
     maxRetries: input.maxRetries,
     retentionDays: input.retentionDays ?? 90,
@@ -198,11 +200,25 @@ function assertValidDependencies(job: ScheduledJob, jobs: ScheduledJob[]): void 
   }
 }
 
+/**
+ * A worktree can only be made of a folder in a git repository. Asked when the
+ * setting or the folder changes and not on every save, so a job whose folder
+ * has since gone can still be disabled or renamed.
+ */
+function assertValidWorktree(job: ScheduledJob, stored: ScheduledJob | undefined): void {
+  if (!job.worktree) return;
+  if (job.worktree !== true) throw new Error("worktree must be true or false");
+  if (stored?.worktree === true && stored.cwd === job.cwd) return;
+  const refused = worktreeRefusal(job.cwd);
+  if (refused) throw new Error(refused);
+}
+
 export function saveJob(job: ScheduledJob): void {
   assertValidSchedules(job.schedules);
   const jobs = loadJobs();
   assertValidDependencies(job, jobs);
   const idx = jobs.findIndex((j) => j.id === job.id);
+  assertValidWorktree(job, jobs[idx]);
   if (idx >= 0) {
     jobs[idx] = job;
   } else {
@@ -247,6 +263,12 @@ export function deleteJob(id: string): boolean {
   }
   ensureDir(prefsDir());
   writeFileSync(jobsFile(), JSON.stringify({ jobs: filtered }, null, 2) + "\n");
+
+  // Nothing will be left to say what is in them, or that they are there. A run
+  // still going sees to its own when it ends.
+  for (const { worktree } of loadRuns(id)) {
+    if (worktree?.left && !worktree.removedAt) removeJobWorktree(worktree).catch(() => {});
+  }
 
   const rf = runsFile(id);
   try {
@@ -320,18 +342,22 @@ export function saveRun(run: JobRun): void {
   writeFileSync(runsFile(run.jobId), JSON.stringify({ runs }, null, 2) + "\n");
 }
 
+/** Drop the runs past their time or number. Not one whose worktree is still
+ *  there, which nothing else would say. */
 function pruneRuns(runs: JobRun[], maxCount: number, maxAgeDays: number): void {
   const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
+  const holds = (run: JobRun) => !!run.worktree && !run.worktree.removedAt;
 
   for (let i = runs.length - 1; i >= 0; i--) {
-    if (runs[i].startedAt < cutoff) {
+    if (runs[i].startedAt < cutoff && !holds(runs[i])) {
       runs.splice(i, 1);
     }
   }
 
   if (runs.length > maxCount) {
     runs.sort((a, b) => b.startedAt - a.startedAt);
-    runs.length = maxCount;
+    const kept = runs.filter((run, i) => i < maxCount || holds(run));
+    runs.splice(0, runs.length, ...kept);
   }
 }
 
@@ -348,10 +374,13 @@ export function pruneAllRuns(): void {
   }
 }
 
-export function getLatestRun(jobId: string): JobRun | undefined {
-  const runs = loadRuns(jobId);
+export function latestOf(runs: JobRun[]): JobRun | undefined {
   if (runs.length === 0) return undefined;
   return runs.reduce((latest, r) => (r.startedAt > latest.startedAt ? r : latest));
+}
+
+export function getLatestRun(jobId: string): JobRun | undefined {
+  return latestOf(loadRuns(jobId));
 }
 
 export function getRecentFailureCount(): number {

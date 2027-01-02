@@ -63,6 +63,8 @@ export function makeSessions() {
     sendDuringTurn: vi.fn((_id: string, _text: string) => Promise.resolve(true)),
     mcpToggle: vi.fn((_id: string, _name: string, _on: boolean) => Promise.resolve()),
     hasRunningProcess: vi.fn(() => true),
+    listActiveSessions: vi.fn((): Array<{ id: string; cwd: string; worktreeCwd?: string }> => []),
+    hibernateSession: vi.fn((_id: string, _opts?: { manual?: boolean }): { ok: true } | { ok: false; reason: string } => ({ ok: true })),
     subscribe: hook("event"),
     onStatus: hook("status"),
     onError: hook("error"),

@@ -12,6 +12,7 @@ import { useJobs } from "@/hooks/use-jobs";
 import { useScrollRestoration } from "@/hooks/use-scroll-restoration";
 import { type JobDisplayStatus, jobDisplayStatus } from "@/lib/job-display";
 import { describeProviderModel } from "@/lib/models";
+import { keptWorktreesToo } from "@/lib/run-worktree";
 import { describeAllSchedules, describeSchedule, getJobSchedules, getNextRunTimeAny, hasTimeBasedSchedule } from "@/server/cron-utils";
 import type { Provider, ScheduledJob } from "@/types";
 
@@ -19,6 +20,8 @@ type JobWithStatus = ScheduledJob & {
   lastRunStatus?: string;
   lastRunAt?: number;
   lastRunError?: string;
+  /** Worktrees its runs left work in, which go when it is deleted. */
+  keptWorktrees?: number;
 };
 
 function statusBadge(status: JobDisplayStatus) {
@@ -433,7 +436,10 @@ export default function JobsPage() {
           <DialogHeader>
             <DialogTitle>Delete Job</DialogTitle>
           </DialogHeader>
-          <p className="text-sm text-muted-foreground mb-4">Delete this job and all its run history? This cannot be undone.</p>
+          <p className="text-sm text-muted-foreground mb-4">
+            Delete this job and all its run history
+            {keptWorktreesToo((jobs as JobWithStatus[]).find((j) => j.id === confirmDelete)?.keptWorktrees ?? 0)}? This cannot be undone.
+          </p>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setConfirmDelete(null)}>
               Cancel

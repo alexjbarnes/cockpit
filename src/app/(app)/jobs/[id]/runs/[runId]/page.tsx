@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ChevronDown, ChevronRight, ChevronUp, FileText, Loader2, MessageSquare, Square, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, ChevronUp, FileText, Loader2, MessageSquare, Square, Trash2, X } from "lucide-react";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AgentTranscriptProvider } from "@/components/agent-transcript-modal";
@@ -9,7 +9,9 @@ import { MessageBubble } from "@/components/message-bubble";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import type { ChatMessage, JobRun, JobRunToolUse } from "@/types";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { describeBase, describeLeft, isWorktreeKept, runSessionFolder } from "@/lib/run-worktree";
+import type { ChatMessage, JobRun, JobRunToolUse, JobRunWorktree } from "@/types";
 
 const MAX_PROMPT_LINES = 8;
 
@@ -88,6 +90,99 @@ function ToolEntry({ tool }: { tool: JobRunToolUse }) {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+/** What became of the worktree a run had, once the run was over. */
+function worktreeOutcome(worktree: JobRunWorktree): string {
+  const { left, removedAt } = worktree;
+  const held = left ? describeLeft(left) : "";
+  if (removedAt) {
+    const gone = held ? `The run left ${held}. The worktree has since been removed.` : "It was removed when the run ended.";
+    return `${gone} The session continues in the job's folder.`;
+  }
+  if (!left) return "";
+  if (left.problem) return `The worktree could not be cleared away: ${left.problem}`;
+  if (!held) return "The run's worktree is still here. Everything in it has since been committed and pushed.";
+  return `The run left ${held}, so its worktree was kept. Continue the session to finish the work, or remove the worktree.`;
+}
+
+function RunWorktree({ run, onRemoved }: { run: JobRun; onRemoved: (run: JobRun) => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const worktree = run.worktree;
+  if (!worktree) return null;
+  const kept = isWorktreeKept(worktree);
+  const outcome = worktreeOutcome(worktree);
+
+  async function remove() {
+    setRemoving(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/jobs/${run.jobId}/runs/${run.id}/worktree`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Could not remove the worktree (HTTP ${res.status})`);
+      onRemoved(data.run);
+      setConfirming(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove the worktree");
+    } finally {
+      setRemoving(false);
+    }
+  }
+
+  return (
+    <div className="space-y-2" data-testid="run-worktree">
+      <p className="text-xs text-muted-foreground break-words">
+        A worktree of <span className="font-mono break-all">{worktree.repo}</span>
+        {worktree.base && (
+          <>
+            , started from {describeBase(worktree.base)} at <span className="font-mono">{worktree.commit.slice(0, 7)}</span>
+          </>
+        )}
+        . {!kept && outcome}
+      </p>
+      {kept && (
+        <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-2.5 text-xs" data-testid="run-worktree-kept">
+          <p className="break-words">
+            {outcome}
+            {worktree.left?.commits ? (
+              <>
+                {" "}
+                Its branch is <span className="font-mono break-all">{worktree.branch}</span>.
+              </>
+            ) : null}
+          </p>
+          <Button variant="outline" size="sm" onClick={() => setConfirming(true)}>
+            <Trash2 className="h-3 w-3 mr-1" />
+            Remove Worktree
+          </Button>
+        </div>
+      )}
+      <Dialog open={confirming} onOpenChange={setConfirming}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Remove Worktree</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground mb-4">
+            {worktree.left?.files
+              ? "What is not committed in it will be lost. This cannot be undone."
+              : "Nothing in it will be lost that is not committed."}
+            {worktree.left?.commits ? ` Its commits stay on the branch ${worktree.branch}.` : ""}
+          </p>
+          {error && <p className="text-sm text-destructive mb-4">{error}</p>}
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setConfirming(false)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={remove} disabled={removing}>
+              {removing ? "Removing..." : "Remove"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -270,19 +365,25 @@ export default function RunDetailPage() {
           <div>
             <span className="text-muted-foreground">Working Directory:</span> <span className="font-mono text-xs break-all">{run.cwd}</span>
           </div>
+          <RunWorktree run={run} onRemoved={setRun} />
           <div className="pt-2 flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => setShowTranscript(true)}>
-              <FileText className="h-3 w-3 mr-1" />
-              View Transcript
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => router.push(`/sessions/${run.sessionId}?cwd=${encodeURIComponent(run.cwd)}`)}
-            >
-              <MessageSquare className="h-3 w-3 mr-1" />
-              Continue Session
-            </Button>
+            {/* A run that never got as far as a session has none to show. */}
+            {run.sessionId && (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setShowTranscript(true)}>
+                  <FileText className="h-3 w-3 mr-1" />
+                  View Transcript
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => router.push(`/sessions/${run.sessionId}?cwd=${encodeURIComponent(runSessionFolder(run))}`)}
+                >
+                  <MessageSquare className="h-3 w-3 mr-1" />
+                  Continue Session
+                </Button>
+              </>
+            )}
             {run.status === "running" && (
               <Button variant="destructive" size="sm" onClick={handleStop} disabled={stopping}>
                 {stopping ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Square className="h-3 w-3 mr-1" />}

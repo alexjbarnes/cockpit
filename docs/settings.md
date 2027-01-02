@@ -182,6 +182,7 @@ Cockpit config paths are under `COCKPIT_CONFIG_DIR` (default `~/.cockpit`); Clau
 | `~/.cockpit/scheduled-jobs.json` | Scheduled job definitions |
 | `~/.cockpit/job-runs/` | Scheduled job run history |
 | `~/.cockpit/job-locks/` | Scheduled job locks |
+| `~/.cockpit/worktrees/` | Git worktrees made for workflow issues and scheduled job runs |
 | `~/.cockpit/telemetry.db` | Recorded telemetry, when switched on |
 | `~/.claude/cockpit/pinned_sessions.json` | Pinned session list |
 | `~/.claude/plans/` | Plan files written by Claude |
