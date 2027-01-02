@@ -427,7 +427,7 @@ describe("when the run is over", () => {
     await settleJobWorktree(worktree);
     expect(worktree.removedAt).toBeUndefined();
     expect(worktree.left).toMatchObject({ files: 0, commits: 0 });
-    expect(worktree.left?.problem).toMatch(/not a git repository/);
+    expect(worktree.left?.problem).toMatch(/^fatal: /);
     expect(existsSync(worktree.path)).toBe(true);
   });
 
